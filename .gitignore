@@ -5,6 +5,10 @@ dist/
 *.log
 *.pyc
 
+# Local engine environment
+.venv/
+__pycache__/
+
 # Rust
 target/
 src-tauri/gen/
