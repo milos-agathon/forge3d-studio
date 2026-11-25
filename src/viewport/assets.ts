@@ -12,7 +12,9 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { clone } from "three/addons/utils/SkeletonUtils.js";
 import { embeddedGltf, trackGltfDocument } from "./gltfDocument.ts";
 
+const MAX_PENDING_ASSET_BYTES = 128 * 1024 * 1024;
 const bytesByPath = new Map<string, ArrayBuffer>();
+let pendingAssetBytes = 0;
 const scenesByPath = new Map<string, Promise<Group>>();
 const nodesByPath = new Map<string, Promise<string[]>>();
 
@@ -27,16 +29,26 @@ export function base64ToArrayBuffer(base64: string): ArrayBuffer {
 export function putAssetBytes(path: string, buffer: ArrayBuffer): void {
   forgetAssetPath(path);
   bytesByPath.set(path, buffer);
-  // Bounded: relinking many assets must not keep every file's bytes alive.
-  while (bytesByPath.size > 64) {
+  pendingAssetBytes += buffer.byteLength;
+  // Bound raw bytes even if the viewport never consumes them (failed/stale
+  // imports, WebGL init failure). One 128 MiB file fits; two do not.
+  while (pendingAssetBytes > MAX_PENDING_ASSET_BYTES) {
     const oldest = bytesByPath.keys().next();
     if (oldest.done) break;
-    bytesByPath.delete(oldest.value);
+    releaseAssetBytes(oldest.value);
   }
 }
 
-export function forgetAssetPath(path: string): void {
+/** Drop one path's raw bytes and account for them. */
+function releaseAssetBytes(path: string): void {
+  const bytes = bytesByPath.get(path);
+  if (!bytes) return;
+  pendingAssetBytes -= bytes.byteLength;
   bytesByPath.delete(path);
+}
+
+export function forgetAssetPath(path: string): void {
+  releaseAssetBytes(path);
   scenesByPath.delete(path);
   nodesByPath.delete(path);
 }
@@ -45,6 +57,7 @@ export function forgetAssetPath(path: string): void {
  *  disposed by the viewport, and these maps would otherwise keep them alive. */
 export function clearAssetCaches(): void {
   bytesByPath.clear();
+  pendingAssetBytes = 0;
   scenesByPath.clear();
   nodesByPath.clear();
 }
@@ -120,7 +133,11 @@ function loadSceneGroup(
   let pending = scenesByPath.get(path);
   if (!pending) {
     const bytes = bytesByPath.get(path);
-    const request = bytes ? parseGltf(bytes, path) : read(path).then((buffer) => parseGltf(buffer, path));
+    // Raw bytes are a handoff, not a cache: the parsed scene is the cache.
+    releaseAssetBytes(path);
+    const request = bytes
+      ? parseGltf(bytes, path)
+      : read(path).then((buffer) => parseGltf(buffer, path));
     scenesByPath.set(path, request);
     void request.catch(() => { if (scenesByPath.get(path) === request) scenesByPath.delete(path); });
     pending = request;
