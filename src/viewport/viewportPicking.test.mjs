@@ -6,7 +6,7 @@ import * as forge from "@forge3d/web";
 import { Color } from "three";
 import { buildObjects, updateFaces } from "./viewportObjects.ts";
 import { framebufferProjection, terrainInput } from "./forge3dWebMapping.ts";
-import { strokeNearPixel, canvasPixel, measurePixelDepth, pickEditor, pickSurfaces, terrainRayMetres } from "./viewportPicking.ts";
+import { strokeNearPixel, canvasPixel, measurePixelDepth, surfacePositionAtDepth, pickEditor, pickSurfaces, terrainRayMetres } from "./viewportPicking.ts";
 import { terrainHitElevation } from "./editorTrianglePicking.ts";
 import { ViewportModel } from "./viewportState.ts";
 import { readFileSync } from "node:fs";
@@ -16,6 +16,22 @@ const center = [50, 50];
 const placement = { translation: [0, 0, 0], scale: 1 };
 const cube = { id: "cube", geometry: new BoxGeometry(2, 2, 2) };
 const facing = new Camera({ position: [0, 0, 5], target: [0, 0, 0], near: .1, far: 30 });
+
+test("a multisample depth resolves to the centre of the visible face", () => {
+  const camera = new Camera({ position: [0, 8, 4], target: [0, 0, 0], near: .05, far: 2000 });
+  const upper = new PlaneGeometry(4, 4).rotateX(-Math.PI / 2).translate(0, .8, 0);
+  const lower = upper.clone().translate(0, -.4, 0);
+  for (const height of [.8, .4]) {
+    const ray = camera.screenRay(50.625, 50.875, viewport);
+    const point = new Vector3(...ray.origin).addScaledVector(new Vector3(...ray.direction),
+      (height - ray.origin[1]) / ray.direction[1]);
+    const measured = camera.worldToScreen(point.toArray(), viewport).depth;
+    const resolved = surfacePositionAtDepth(camera, viewport, center, { meshes: [upper, lower] }, measured);
+    assert.ok(resolved && Math.abs(resolved[1] - height) < 1e-7);
+    const projected = camera.worldToScreen(resolved, viewport);
+    assert.ok(Math.abs(projected.x - 50.5) < 1e-8 && Math.abs(projected.y - 50.5) < 1e-8);
+  }
+});
 
 const identityTerrain = {objectScale:1, translation:[0,0,0]};
 function cursorCamera({position, target, up=[0,1,0], near=.05, far=2000, aspect=1}) {
@@ -191,7 +207,7 @@ test("flattened indexed cube shares the submitted camera origin at four billion 
     kind:{type:"mesh",source:{type:"primitive",primitive:{type:"cube",size:2}}} };
   const scene = buildObjects(forge,[object],new Map([[object.id,object]]),origin,new Color(),{mode:"solid",exposure:1.35});
   updateFaces(scene,facing.position);
-  const surface = scene.records.get(object.id).surface;
+  const surface = scene.records.get(object.id).draws[0].surface;
   const result = pickSurfaces(facing, viewport, center, origin, { mesh:surface }, 3);
   const hit = result.hit ?? result.mesh;
   assert.deepEqual(hit.worldPosition, origin.translation);

@@ -47,12 +47,12 @@ export async function verifyStudioSource(origin, revision, role) {
     }
     return [path, hash(expected)];
   }));
-  const runtime = role === "field" ? {} : await verifyRuntimeAssets(origin);
+  const runtime = role === "field" ? {} : await verifyRuntimeAssets(origin, download, { historical: true });
   return { sourceRevision, modules: Object.fromEntries(entries), runtime };
 }
 
-export async function verifyRuntimeAssets(origin, fetchAsset = download) {
-  const archive = await runtimeArchivePath();
+export async function verifyRuntimeAssets(origin, fetchAsset = download, options) {
+  const archive = await runtimeArchivePath(options);
   const scratch = await mkdtemp(join(tmpdir(), "vp01-runtime-"));
   try {
     await exec("tar", ["-xf", archive, "-C", scratch, "package/dist"]);

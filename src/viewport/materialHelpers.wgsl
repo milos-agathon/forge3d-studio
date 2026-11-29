@@ -14,10 +14,22 @@ struct Vertex {
   @location(0) color: vec4<f32>,
   @location(1) distance: f32,
 }
-@vertex fn surface(@location(0) p: vec3<f32>, @location(1) color: vec4<f32>) -> Vertex {
-  return Vertex(frame.projection * vec4(p, 1.), color, 0.);
+struct SurfaceVertex {
+  @builtin(position) position: vec4f,
+  @location(0) color: vec4f,
+  @location(1) uv: vec2f,
+  @location(2) alpha: f32,
+  @location(3) @interpolate(flat) coverage: vec2f,
 }
-@fragment fn surfaceColor(v: Vertex) -> @location(0) vec4<f32> {
+@group(1) @binding(0) var baseColor: texture_2d<f32>;
+@group(1) @binding(1) var baseSampler: sampler;
+@vertex fn surface(@location(0) p: vec3f, @location(1) color: vec4f,
+                  @location(2) uv: vec2f, @location(3) alpha: vec3f) -> SurfaceVertex {
+  return SurfaceVertex(frame.projection * vec4(p, 1.), color, uv, alpha.x, alpha.yz);
+}
+@fragment fn surfaceColor(v: SurfaceVertex) -> @location(0) vec4f {
+  let alpha = v.alpha * textureSample(baseColor, baseSampler, v.uv).a;
+  if (v.coverage.y == 1. && alpha < v.coverage.x) || (v.coverage.y == 2. && alpha <= 0.) { discard; }
   return v.color;
 }
 

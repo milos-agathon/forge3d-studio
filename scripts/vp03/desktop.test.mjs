@@ -8,8 +8,14 @@ import { gateStudio } from "./desktop.mjs";
 
 test("the first document can instrument the runtime while Studio's entry is held", async () => {
   const requests = [];
+  let resetDependency = true;
   const upstream = createServer((req, res) => {
     requests.push(req.url);
+    if (req.url === "/forge3d-web/dependency.js" && resetDependency) {
+      resetDependency = false;
+      req.socket.destroy();
+      return;
+    }
     res.end(req.url);
   });
   upstream.listen(0, "127.0.0.1");
@@ -23,7 +29,7 @@ test("the first document can instrument the runtime while Studio's entry is held
     gate.startRuntime();
     assert.equal(await runtime, "/forge3d-web/index.js");
     assert.equal(await get("/forge3d-web/dependency.js"), "/forge3d-web/dependency.js");
-    assert.deepEqual(requests, ["/", "/forge3d-web/index.js", "/forge3d-web/dependency.js"]);
+    assert.deepEqual(requests, ["/", "/forge3d-web/index.js", "/forge3d-web/dependency.js", "/forge3d-web/dependency.js"]);
     gate.start();
     assert.equal(await entry, "/src/main.tsx");
   } finally {

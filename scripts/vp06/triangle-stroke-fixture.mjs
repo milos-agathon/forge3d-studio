@@ -51,6 +51,8 @@ export function triangleStrokeFixture() {
     const vertices = [v(-.075,318.575),v(.075,318.575),v(0,318.425),
       ...strip(-1.4,-.04),...strip(.04,1.4)];
     if (material === 0) {
+      // A below-ground face that covers both the centre and the MSAA samples.
+      vertices.push(...[[507,343],[510,343],[508.5,339]].map(([x,y]) => vertexAtPixel(x,y,-.05)));
       // Every vertex is below terrain. Extending either strip's plane into
       // the gap instead gives a positive height at the centre of (508,353).
       for (const sign of [-1,1]) {
@@ -87,7 +89,7 @@ export function transformedTriangleFixture(skinned) {
   const accessors = [{bufferView:0,type:"VEC3",componentType:5126,count:3,min:bounds(Math.min),max:bounds(Math.max)}];
   const nodes = [{mesh:0}], attributes = {POSITION:0};
   if (skinned) {
-    // A separate root joint stays at its bind pose across the Studio move.
+    // A separate root joint must follow the cloned instance's Studio move.
     nodes[0].skin = 0;
     nodes.push({name:"Joint"});
     chunks.push(Buffer.alloc(12),Buffer.from(new Float32Array([1,0,0,0, 1,0,0,0, 1,0,0,0]).buffer));

@@ -74,7 +74,13 @@ async function studio(cdp) {
   report.background = {};
 
   await cdp.evaluate(`{
-    const probe = window.clickProbe = { picks: [], calls: [] };
+    const probe = window.clickProbe = { picks: [], calls: [], pointerEvents: [] };
+    for (const type of ["pointerdown", "pointerup", "pointercancel"]) {
+      document.addEventListener(type, event => {
+        probe.pointerEvents.push({ type, x: event.clientX, y: event.clientY, target: event.target.className });
+        if (probe.pointerEvents.length > 6) probe.pointerEvents.shift();
+      }, true);
+    }
     const host = ${D}.terrainViewport, pick = host.pick.bind(host);
     host.pick = async (frame, pixel) => {
       const submission = host.diagnosticSubmission, hold = probe.hold;
@@ -148,15 +154,25 @@ async function studio(cdp) {
     const mouse = (type, x, buttons) => cdp.send("Input.dispatchMouseEvent", { type, x, y, buttons, modifiers,
       ...(type === "mouseMoved" ? {} : { button:"left", clickCount:1 }) });
     await mouse("mouseMoved", x-travel, 0);
+    if (travel) await cdp.evaluate(raf);
     await mouse("mousePressed", x-travel, 1);
-    if (travel) await mouse("mouseMoved", x, 1);
+    if (travel) {
+      await mouse("mouseMoved", x, 1);
+      await cdp.evaluate(raf);
+    }
     await mouse("mouseReleased", x, 0);
     if (duringPick) {
       await duringPick();
       await until(cdp, "!!clickProbe.release");
       await cdp.evaluate("clickProbe.release()");
     }
-    if (!ignored) await until(cdp, "clickProbe.picks.length === " + (before.picks + 1));
+    if (!ignored) {
+      try { await until(cdp, "clickProbe.picks.length === " + (before.picks + 1)); }
+      catch (error) {
+        report.pointerFailure = { label, pixel, travel, events: await cdp.evaluate("clickProbe.pointerEvents") };
+        throw error;
+      }
+    }
     if (stale === "open") {
       await openFile(replacement);
       const opened = await project();
@@ -815,24 +831,34 @@ async function editorControl(cdp) {
   const overTerrainAndBackground = entries => entries.map(([label,pixel,id]) => ({
     label,pixel,id,y:id === T ? 0 : .8,alone:id === T ? null : id,
   }));
-  const rasterCases = overTerrainAndBackground([
+  const rasterCases = [...overTerrainAndBackground([
     ["flattened imported triangle",[466,325],panel.id],["combined triangle morphs",[615,325],panel.id],
     ["vacated triangle position",[498,325],T],["centred stroke",[442,318],panel.id],
     ["sample-covered strokes",[464,318],panel.id],["uncovered next to stroke",[467,318],T],
     ["centred point",[442,353],panel.id],["sample-covered points",[464,353],panel.id],
     ["uncovered next to point",[467,353],T],
-    ["opaque triangle between samples",[458,318],T],["masked triangle between samples",[483,318],T],
-    ["opaque triangle strips across samples",[458,353],panel.id],["masked triangle strips across samples",[483,353],panel.id],
+    ["opaque triangle between samples",[458,318],T],
+    ["masked triangle between samples",[483,318],T],
+    ["opaque triangle strips across samples",[458,353],panel.id],
+    ["masked triangle strips across samples",[483,353],panel.id],
     ["opaque face with zero stored alpha",[534,379],panel.id],
-    ["large-coordinate line",[498,242],panel.id],["large-coordinate point",[499,258],panel.id],
-    ["CPU-projected line position",[539,242],T],["CPU-projected point position",[540,258],T],
+    ["large-coordinate line",[498,242],panel.id],
+    ["large-coordinate point",[499,258],panel.id],
+    ["CPU-projected line position",[539,242],T],
+    ["CPU-projected point position",[540,258],T],
+  ]),
+    {label:"terrain occluding triangle at pixel centre",pixel:[508,341],id:T,y:0,alone:panel.id,rearY:-.05},
+    // The strips slope from Y=-.075 to just below ground. Their planes
+    // reach about +.005 on the centre ray, through the gap in coverage.
+    {label:"terrain occluding sloped strips",pixel:[508,353],id:T,y:0,alone:panel.id,rearY:[-.08,.01]},
+  ];
+  const skinCases = overTerrainAndBackground([
+    ["vacated bind-pose face after Inspector move",[466,325],T],
+    ["visible face after Inspector move",[615,325],panel.id],
   ]);
-  // Across this pixel the strips slope from Y=-.075 to just below ground.
-  // Their planes reach about +.005 on the centre ray used for diagnostics.
-  rasterCases.push({label:"terrain occluding sloped strips",pixel:[508,353],id:T,y:0,alone:panel.id,rearY:[-.08,.01]});
-  const skinCases = overTerrainAndBackground([["visible face after Inspector move",[466,325],panel.id]]);
   const surveyCases = overTerrainAndBackground([
-    ["outside submitted triangle",[478,325],T],["inside submitted triangle",[360,325],panel.id],
+    ["outside submitted triangle",[478,325],T],
+    ["inside submitted triangle",[360,325],panel.id],
   ]);
   const bakedColours = new Map();
   for (const [representation,pose] of [
@@ -861,9 +887,10 @@ async function editorControl(cdp) {
     await writeFile(assetPath,glb);
     const asset = {id:maskAsset,kind:"glb",name:name + ".glb",path:assetPath,byteSize:glb.length};
     await writeFile(projectPath,json({...masked,assets:[...masked.assets,asset]}));
-    const cases = {raster:rasterCases,skinned:skinCases,survey:surveyCases}[representation]
-      ?? (pose ? posedCases : thin ? thinCases : stacked ? overlappingCases : singleFaceCases);
     for (const pref of ["auto","three"]) {
+      const webgpu = pref === "auto";
+      const ordinaryCases = pose ? posedCases : thin ? thinCases : stacked ? overlappingCases : singleFaceCases;
+      const cases = raster ? rasterCases : survey ? surveyCases : skinned ? skinCases : ordinaryCases;
       await cdp.evaluate(`localStorage.setItem("studio.viewport.renderer",${json(pref)})`);
       await openBryce(cdp,projectPath);
       await cdp.evaluate(`${D}.setOrbitPose([0,8,4],[0,0,0])`);
@@ -880,10 +907,17 @@ async function editorControl(cdp) {
         return count === ${raster ? 9 : thin ? 4 : stacked ? 2 : 1} && runtime?.objects.get("${T}")?.children.some(c=>c.userData.forgeTerrain);
       })()`;
       await until(cdp,ready);
+      if (pref === "auto") await until(cdp,`${S}?.visibleIds.includes("${panel.id}") && ${S}.visibleIds.includes("${T}")`);
       if (skinned) {
         await cdp.evaluate(raf);
-        await cdp.evaluate(`document.querySelector('[data-object-id="${panel.id}"]').click()`);
+        await observeSelection();
+        const originalPixel = skinCases[0].pixel;
+        await cdp.click(await coords(originalPixel));
+        await until(cdp,"selectionCalls.length === 1");
         await until(cdp,`document.querySelector('[data-object-id="${panel.id}"]').getAttribute("aria-selected") === "true"`);
+        await record("skinned face before Inspector move",originalPixel,panel.id,[panel.id],[[panel.id]],undefined,
+          webgpu ? "forge3d-web (editor enabled)" : "three.js");
+        assert.ok(Math.abs(report.clicks.at(-1).actual.worldPosition[1] - .8) < .01);
         await cdp.evaluate(`document.querySelector('button[title^="Object:"]')?.click()`);
         const input = `[...document.querySelectorAll(".group-label")].find(el => el.textContent.trim() === "Translation")
           ?.previousElementSibling?.querySelector("input")`;
@@ -902,15 +936,19 @@ async function editorControl(cdp) {
       const visible = async (id,on) => {
         await cdp.evaluate(`document.querySelector('[data-object-id="${id}"] button.tree-action').click()`);
         await until(cdp,`${D}.frame.objects.find(o=>o.id==="${id}").visible === ${on}`);
+        if (pref === "auto") await until(cdp,`!!${S} && ${S}.visibleIds.includes("${id}") === ${on}`);
         await cdp.evaluate(raf);
       };
       const capture = async () => {
-        const pixels = [];
-        for (const {pixel} of cases) {
-          const [x,y] = await coords(pixel);
-          pixels.push([...decodePng(await cdp.screenshot({x:Math.floor(x),y:Math.floor(y),width:1,height:1})).data]);
-        }
-        return pixels;
+        const points = await Promise.all(cases.map(async ({pixel}) => (await coords(pixel)).map(Math.floor)));
+        const x = Math.min(...points.map(p => p[0])), y = Math.min(...points.map(p => p[1]));
+        const width = 1 + Math.max(...points.map(p => p[0])) - x;
+        const height = 1 + Math.max(...points.map(p => p[1])) - y;
+        const { data } = decodePng(await cdp.screenshot({x,y,width,height}));
+        return points.map(([px,py]) => {
+          const offset = 4 * ((py-y) * width + px-x);
+          return [...data.subarray(offset,offset+4)];
+        });
       };
       await cdp.evaluate(raf);
       const both = await capture();
@@ -921,6 +959,9 @@ async function editorControl(cdp) {
       await visible(panel.id,true);
       const mesh = await capture();
       if (raster) {
+        (report.rasterCoverage ??= {})[pref] = cases.map(({ label, pixel }, i) => ({
+          label, pixel, both: both[i], ground: ground[i], background: background[i], mesh: mesh[i],
+        }));
         for (const [control,pair] of [[3,4],[6,7],[0,11],[0,12]]) {
           assert.deepEqual(both[pair],both[control],"all samples match the centred opaque control");
           assert.deepEqual(both[pair],mesh[pair],"fully covered pixel with and without terrain");
@@ -937,7 +978,8 @@ async function editorControl(cdp) {
       if (pref === "auto") await until(cdp,`${S}?.visibleIds.includes("${T}")`);
       await cdp.evaluate(raf);
       assert.deepEqual(await capture(),both);
-      await observeSelection();
+      if (skinned) await cdp.evaluate("selectionCalls.length = 0");
+      else await observeSelection();
       const checkHit = async (label,pixel,id,y,backend) => {
         await cdp.click(await coords(pixel));
         await until(cdp,"selectionCalls.length === 1");
@@ -945,7 +987,7 @@ async function editorControl(cdp) {
         const ids = id ? [id] : [];
         await record(representation === "cutout" ? label : name + ": " + label,pixel,id,ids,[ids],undefined,backend);
         const row = report.clicks.at(-1);
-        if (Array.isArray(y)) assert.ok(row.actual.worldPosition[1] >= y[0] && row.actual.worldPosition[1] <= y[1],label + " hit height");
+        if (id && Array.isArray(y)) assert.ok(row.actual.worldPosition[1] >= y[0] && row.actual.worldPosition[1] <= y[1],label + " hit height");
         else if (id) assert.ok(Math.abs(row.actual.worldPosition[1] - y) < (checkBackground && id === panel.id ? .01 : 1e-6), label + " hit height");
         if (id === T) assert.equal(row.actual.elevation,2000);
         return row;
@@ -958,21 +1000,22 @@ async function editorControl(cdp) {
           assert.notDeepEqual(ground[i],mesh[i]);
           assert.deepEqual(both[i],id === T ? ground[i] : mesh[i]);
         }
-        const backend = pref === "auto" ? (id === T ? "forge3d-web (editor enabled)" : "three.js (WebGPU terrain)") : "three.js";
+        const backend = pref === "auto" ? "forge3d-web (editor enabled)" : "three.js";
         const row = await checkHit(label,pixel,id,y,backend);
         row.colours = {both:both[i],ground:ground[i],mesh:mesh[i],background:background?.[i]};
       }
       await visible(T,false);
+      const backend = pref === "auto" ? "forge3d-web (editor enabled)" : "three.js";
       if (checkBackground) {
-        if (survey) await checkHit("clear transform gizmo",[60,80],null,undefined,"three.js");
+        if (survey) await checkHit("clear transform gizmo",[60,80],null,undefined,backend);
         for (const {label,pixel,alone,rearY,y} of cases) {
-          await checkHit(label + " with terrain hidden",pixel,alone,rearY ?? y,"three.js");
+          await checkHit(label + " with terrain hidden",pixel,alone,rearY ?? y,backend);
         }
       } else if (stacked) {
         assert.deepEqual(mesh[0],mesh[1], "the exposed rear and opaque front share the same colour");
-        await checkHit("exposed rear copy",cases[0].pixel,panel.id,-.8,"three.js");
+        await checkHit("exposed rear copy",cases[0].pixel,panel.id,-.8,backend);
       } else {
-        await checkHit("background through cutout",cases[0].pixel,null,undefined,"three.js");
+        await checkHit("background through cutout",cases[0].pixel,null,undefined,backend);
       }
     }
   }

@@ -1,8 +1,10 @@
 import * as THREE from "three";
-import type { MaterialInput, VectorLayers } from "@forge3d/web";
+import type { Camera, MaterialInput, VectorLayers } from "@forge3d/web";
 import { objectParentWorld, localMatrix, scatterGeometry, runtimeMatrix, worldXAxis, type Triple, type UniformTransform } from "./forge3dWebMapping.ts";
 import { buildCameraGizmo, buildLightGizmo, primitiveGeometry } from "./viewportGeometry.ts";
 import type { ViewportFrame, ViewportObject } from "./viewportState";
+import { auxiliaryUvAttributes, physicalUvAttributes, reliefUvAttributes, specularUvAttributes, type ImportedPrimitive, type ThinPrimitive } from "./gltfPrimitives.ts";
+import { rasterizedPrimitive } from "./viewportRasterPrimitives.ts";
 
 type WebModule = typeof import("@forge3d/web");
 type Segment = [Triple, Triple];
@@ -16,15 +18,24 @@ export interface DisplayedObject {
   segments: Segment[];
   helperColor: Triple;
   opacity: number;
-  surface?: { id: string; geometry: THREE.BufferGeometry; kind: "cube" | "mesh" | "light" };
-  scatter?: { local: THREE.BufferGeometry; transforms: Float32Array; inverse: THREE.Matrix4;
+  draws: DisplayedDraw[];
+}
+
+export interface DisplayedDraw {
+  object: ViewportObject;
+  bounds: THREE.Box3;
+  sortCenter?: Triple;
+  imported?: { node: string; origin: Triple; thin?: ThinPrimitive };
+  modelViewSource?: { positions: ReturnType<THREE.BufferGeometry["getAttribute"]>; world: THREE.Matrix4; placement: UniformTransform };
+  surface: { id: string; geometry: THREE.BufferGeometry; kind: "cube" | "mesh" | "light" };
+  scatter: { local: THREE.BufferGeometry; transforms: Float32Array; inverse: THREE.Matrix4;
     doubleSided: boolean; backFacing?: boolean; material: MaterialInput; tint: [number,number,number,number] };
 }
 
 // The pinned scatter pipeline draws both windings. Test outward faces against
 // the object-local eye before upload so mirroring preserves Field's front faces.
 // Flattened geometry already has its linear part baked.
-function frontIndices(geometry: THREE.BufferGeometry, eye: THREE.Vector3) {
+function frontIndices(geometry: THREE.BufferGeometry, eye: THREE.Vector3, back?: number[]) {
   const index = geometry.index!, positions = geometry.attributes.position;
   const a = new THREE.Vector3(), ab = new THREE.Vector3(), ac = new THREE.Vector3(), toEye = new THREE.Vector3();
   const visible: number[] = [];
@@ -34,15 +45,19 @@ function frontIndices(geometry: THREE.BufferGeometry, eye: THREE.Vector3) {
     ab.fromBufferAttribute(positions, ib).sub(a);
     ac.fromBufferAttribute(positions, ic).sub(a);
     if (ab.cross(ac).dot(toEye.copy(eye).sub(a)) > 0) visible.push(ia, ib, ic);
+    else back?.push(ia, ib, ic);
   }
   return visible;
 }
 
 export function buildObjects(module: WebModule, objects: ViewportObject[], hierarchy: Map<string, ViewportObject>,
   placement: UniformTransform, clay: THREE.Color, settings: Pick<ViewportFrame["settings"], "mode" | "exposure">,
-  groups?: Map<string, THREE.Group>) {
+  groups?: Map<string, THREE.Group>, imports?: ReadonlyMap<string, readonly ImportedPrimitive[]>) {
   const solid = settings.mode === "solid";
   const records = new Map<string, DisplayedObject>();
+  const clayMaterial: MaterialInput = { id: "import-clay", baseColor: [clay.r, clay.g, clay.b, 1],
+    metallic: 0, roughness: .62, alphaMode: "opaque", doubleSided: true,
+    displayToneMapping: "aces", environmentLighting: true };
   for (const object of objects) {
     const { id, kind } = object;
     const ancestor = object.parent ? objectParentWorld(object.parent, hierarchy) : undefined;
@@ -53,8 +68,38 @@ export function buildObjects(module: WebModule, objects: ViewportObject[], hiera
     const relative = runtimeMatrix(world, placement);
     const record: DisplayedObject = { object, parent, world, axis: ancestor?.singular ? undefined : worldXAxis(parent),
       center: new THREE.Vector3().setFromMatrixPosition(relative).toArray(), bounds: new THREE.Box3(),
-      segments: [], helperColor: [1,1,1], opacity: 1 };
+      segments: [], helperColor: [1,1,1], opacity: 1, draws: [] };
     records.set(id, record);
+    if (kind.type === "mesh" && kind.source.type === "gltf") {
+      for (const primitive of imports?.get(id) ?? []) {
+        const placed = world.clone().multiply(primitive.matrix);
+        const origin = new THREE.Vector3().setFromMatrixPosition(placed).toArray();
+        const useClay = solid && !primitive.thin;
+        let material = useClay ? clayMaterial : primitive.material;
+        if (material.thicknessFactor) {
+          const volumeScale = new THREE.Vector3().setFromMatrixScale(placed).divideScalar(placement.scale).toArray();
+          material = { ...material, volumeScale, attenuationDistance: material.attenuationDistance &&
+            material.attenuationDistance / placement.scale };
+        }
+        const geometry = primitive.geometry.clone();
+        if (useClay) {
+          geometry.deleteAttribute("color");
+          if (primitive.instanceTint) {
+            // Field keeps the mesh's instance tint when it swaps in the clay material.
+            const count = geometry.getAttribute("position").count;
+            const color = new THREE.Float32BufferAttribute(new Float32Array(count * 4), 4);
+            for (let i = 0; i < count; i++) color.setXYZW(i, ...primitive.instanceTint, 1);
+            geometry.setAttribute("color", color);
+          }
+        }
+        const sortCenter = primitive.sortCenter && new THREE.Vector3(...primitive.sortCenter).applyMatrix4(relative).toArray();
+        addDraw(record, geometry, material, runtimeMatrix(placed, placement), "mesh",
+          !!material.doubleSided, !!ancestor?.singular || object.scale.includes(0),
+          { node: primitive.node, origin, thin: primitive.thin }, sortCenter,
+          { positions: primitive.geometry.getAttribute("position"), world: placed, placement });
+      }
+      continue;
+    }
     let geometry: THREE.BufferGeometry | undefined, material: MaterialInput | undefined;
     let surfaceKind: "cube" | "mesh" | "light" = "mesh";
     let doubleSided = false;
@@ -95,32 +140,75 @@ export function buildObjects(module: WebModule, objects: ViewportObject[], hiera
       });
     }
     if (!geometry || !material) continue;
-    geometry.computeBoundingBox();
-    record.bounds.union(geometry.boundingBox!.clone().applyMatrix4(relative));
-    const { transforms } = scatterGeometry(geometry, relative, ancestor?.singular || object.scale.includes(0));
-    const instance = new THREE.Matrix4().fromArray(transforms).transpose();
-    const tint = material.baseColor!;
-    record.scatter = { local: geometry, transforms, inverse: instance.clone().invert(), doubleSided, material, tint };
-    const baked = geometry.clone().applyMatrix4(instance);
-    baked.clearGroups();
-    baked.setIndex([]);
-    record.surface = { id, kind: surfaceKind, geometry: baked };
+    addDraw(record, geometry, material, relative, surfaceKind, doubleSided, !!ancestor?.singular || object.scale.includes(0));
   }
   const slots = new module.MaterialCollection().snapshot();
-  return { records, solid, drawn: [] as DisplayedObject[], materials: slots, batches: [] as import("@forge3d/web").ScatterBatchSnapshot[] };
+  return { records, solid, drawn: [] as DisplayedDraw[], materials: slots,
+    drawSlots: new Map<DisplayedDraw, number>(),
+    batches: [] as import("@forge3d/web").ScatterBatchSnapshot[] };
 }
 
-/** Refresh the displayed indices when the eye crosses a face plane. */
+function addDraw(record: DisplayedObject, geometry: THREE.BufferGeometry, material: MaterialInput,
+  relative: THREE.Matrix4, kind: DisplayedDraw["surface"]["kind"], doubleSided: boolean, singular: boolean,
+  imported?: DisplayedDraw["imported"], sortCenter?: Triple, source?: DisplayedDraw["modelViewSource"]) {
+  geometry.computeBoundingBox();
+  const bounds = geometry.boundingBox!.clone().applyMatrix4(relative);
+  // Retain model-space positions when float32 model-view rounding is large
+  // enough to change the reference footprint. Editor bounds use world space.
+  const modelViewSource = source && [...geometry.boundingBox!.min, ...geometry.boundingBox!.max]
+    .some(value => Math.abs(value) >= 2 ** 20) ? source : undefined;
+  record.bounds.union(bounds);
+  const identity = new THREE.Matrix4();
+  if (imported?.thin) {
+    const local = geometry.applyMatrix4(relative);
+    record.draws.push({ object: record.object, bounds, sortCenter, imported, modelViewSource,
+      scatter: { local, transforms: new Float32Array(identity.elements), inverse: identity,
+        doubleSided: true, material, tint: material.baseColor! },
+      surface: { id: record.object.id, kind, geometry: new THREE.BufferGeometry() } });
+    return;
+  }
+  // glTF can pair large local coordinates with an opposing node translation.
+  // Compose them in double precision before packing the submitted vertices.
+  const transforms = imported ? new Float32Array(identity.elements) : scatterGeometry(geometry, relative, singular).transforms;
+  const instance = imported ? relative : new THREE.Matrix4().fromArray(transforms).transpose();
+  const baked = (imported ? geometry : geometry.clone()).applyMatrix4(instance);
+  if (imported) {
+    const determinant = instance.determinant();
+    if (determinant < 0) {
+      const index = baked.index!;
+      for (let i = 0; i < index.count; i += 3) {
+        const second = index.getX(i + 1);
+        index.setX(i + 1, index.getX(i + 2));
+        index.setX(i + 2, second);
+      }
+      const tangent = baked.getAttribute("tangent");
+      for (let i = 0; tangent && i < tangent.count; i++) tangent.setW(i, -tangent.getW(i));
+    }
+    if (singular || determinant === 0) baked.computeVertexNormals();
+  }
+  const surface = new THREE.BufferGeometry();
+  for (const [name, attribute] of Object.entries(baked.attributes)) surface.setAttribute(name, attribute);
+  surface.setIndex([]);
+  const inverse = imported ? identity : instance.clone().invert();
+  record.draws.push({ object: record.object, bounds, sortCenter, imported, modelViewSource,
+    scatter: { local: geometry, transforms, inverse, doubleSided, material, tint: material.baseColor! },
+    surface: { id: record.object.id, kind, geometry: surface } });
+}
+
+/** Refresh coverage and order from the canonical indices at the current camera. */
 export function updateFaces(scene: ReturnType<typeof buildObjects>, eye: Triple) {
   let changed = false;
-  for (const record of scene.records.values()) {
-    const scatter = record.scatter, surface = record.surface;
-    if (!scatter || !surface) continue;
+  for (const draw of [...scene.records.values()].flatMap(record => record.draws)) {
+    if (draw.imported?.thin) continue;
+    const { scatter, surface } = draw;
     const { local, inverse } = scatter;
-    const front = frontIndices(local, new THREE.Vector3(...eye).applyMatrix4(inverse));
-    const indices = scatter.doubleSided ? local.index!.array : front;
+    // Field submits back-facing triangles before front-facing triangles in
+    // a two-sided BLEND draw. Each pass keeps the authored index order.
+    const back = scatter.doubleSided && scatter.material.alphaMode === "blend" ? [] as number[] : undefined;
+    const front = frontIndices(local, new THREE.Vector3(...eye).applyMatrix4(inverse), back);
+    const indices = back ? back.concat(front) : scatter.doubleSided ? local.index!.array : front;
     // Three's DoubleSide lights the reverse side with reversed normals.
-    const backFacing = scatter.doubleSided && !front.length;
+    const backFacing = !draw.imported && scatter.doubleSided && !front.length;
     const previous = surface.geometry.index!;
     if (scatter.backFacing === backFacing && indices.length === previous.count &&
         indices.every((value,i) => value === previous.getX(i))) continue;
@@ -131,17 +219,64 @@ export function updateFaces(scene: ReturnType<typeof buildObjects>, eye: Triple)
   return changed;
 }
 
+export function updateRasterPrimitives(scene: ObjectScene, camera: Camera, size: { width: number; height: number }) {
+  let changed = false;
+  for (const record of scene.records.values()) for (const draw of record.draws) {
+    let local = draw.scatter.local;
+    if (draw.modelViewSource) {
+      const { positions, world, placement } = draw.modelViewSource;
+      const origin = new THREE.Vector3(...placement.translation);
+      const toWorld = (value: Triple) => new THREE.Vector3(...value).multiplyScalar(placement.scale).add(origin);
+      const eye = toWorld(camera.position), target = toWorld(camera.target);
+      const inverseView = new THREE.Matrix4().lookAt(eye, target, new THREE.Vector3(...camera.up)).setPosition(eye);
+      const modelView = inverseView.clone().invert().multiply(world);
+      for (let i = 0; i < modelView.elements.length; i++) modelView.elements[i] = Math.fround(modelView.elements[i]);
+      const rounded = new Float32Array(positions.count * 3), point = new THREE.Vector3();
+      for (let i = 0; i < positions.count; i++) {
+        point.fromBufferAttribute(positions, i).applyMatrix4(modelView);
+        point.set(Math.fround(point.x), Math.fround(point.y), Math.fround(point.z))
+          .applyMatrix4(inverseView).sub(origin).divideScalar(placement.scale).toArray(rounded, 3 * i);
+      }
+      const attribute = new THREE.BufferAttribute(rounded, 3);
+      if (draw.imported?.thin) local = local.clone().setAttribute("position", attribute);
+      else draw.surface.geometry.setAttribute("position", attribute);
+      changed = true;
+    }
+    if (draw.imported?.thin) {
+      draw.surface.geometry = rasterizedPrimitive(local, draw.imported.thin, camera, size);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 type ObjectScene = ReturnType<typeof buildObjects>;
 const white: [number,number,number,number] = [1,1,1,1];
 
 // Concatenate in scene order. Equal-depth fragments must resolve identically
 // in the display, mask and depth passes, including across material changes.
-function joinedBatch(module: WebModule, records: DisplayedObject[], materialIndex: number,
+function joinedBatch(module: WebModule, records: DisplayedDraw[], materialIndex: number,
   palette?: { width:number; height:number; sun:Triple; first:number }) {
   const vertices = records.reduce((sum,r) => sum+r.surface!.geometry.attributes.position.count,0);
   const elements = records.reduce((sum,r) => sum+r.surface!.geometry.index!.count,0);
   const positions = new Float32Array(vertices*3), normals = new Float32Array(vertices*3);
-  const indices = new Uint32Array(elements), uvs = palette && new Float32Array(vertices*2);
+  const indices = new Uint32Array(elements);
+  const uvs = (palette || records.some(draw => draw.imported && draw.surface.geometry.hasAttribute("uv")))
+    ? new Float32Array(vertices*2) : undefined;
+  const hasUvs = (names: readonly string[]) =>
+    records.some(draw => names.some(name => draw.surface.geometry.hasAttribute(name)));
+  // Transmission uses the last pair of the base scatter UV layout.
+  const extended = hasUvs(physicalUvAttributes);
+  const uvChannels = hasUvs(reliefUvAttributes) ? [...auxiliaryUvAttributes, ...specularUvAttributes, ...physicalUvAttributes, ...reliefUvAttributes]
+    : extended ? [...auxiliaryUvAttributes, ...specularUvAttributes, ...physicalUvAttributes]
+    : hasUvs(specularUvAttributes) ? [...auxiliaryUvAttributes, ...specularUvAttributes] : auxiliaryUvAttributes;
+  const textureUvStride = uvChannels.length * 2;
+  const textureUvs = hasUvs(uvChannels)
+    ? new Float32Array(vertices * textureUvStride) : undefined;
+  const tangents = records.some(draw => draw.surface.geometry.hasAttribute("tangent"))
+    ? new Float32Array(vertices*4) : undefined;
+  const colors = records.some(draw => draw.surface.geometry.hasAttribute("color"))
+    ? new Float32Array(vertices*4).fill(1) : undefined;
   let vertex = 0, element = 0;
   for (const [i,record] of records.entries()) {
     const geometry = record.surface!.geometry;
@@ -149,6 +284,17 @@ function joinedBatch(module: WebModule, records: DisplayedObject[], materialInde
     normals.set(geometry.attributes.normal.array,vertex*3);
     const next = vertex + geometry.attributes.position.count;
     if (record.scatter!.backFacing) for (let j = vertex*3; j < next*3; j++) normals[j] *= -1;
+    if (uvs && !palette && geometry.hasAttribute("uv")) uvs.set(geometry.attributes.uv.array, vertex*2);
+    if (textureUvs) for (const [channel, name] of uvChannels.entries()) {
+      const attribute = geometry.getAttribute(name) ?? geometry.getAttribute("uv");
+      if (attribute) for (let j = vertex; j < next; j++) {
+        const offset = j * textureUvStride + channel * 2;
+        textureUvs[offset] = attribute.getX(j - vertex);
+        textureUvs[offset + 1] = attribute.getY(j - vertex);
+      }
+    }
+    if (tangents && geometry.hasAttribute("tangent")) tangents.set(geometry.attributes.tangent.array, vertex*4);
+    if (colors && geometry.hasAttribute("color")) colors.set(geometry.attributes.color.array, vertex*4);
     if (palette && uvs) {
       const columns = palette.width / 2;
       const index = palette.first+i;
@@ -165,7 +311,10 @@ function joinedBatch(module: WebModule, records: DisplayedObject[], materialInde
     for (const idx of geometry.index!.array) indices[element++] = vertex+idx;
     vertex = next;
   }
-  const layer = new module.MeshLayer({positions,normals,indices,uvs},{materialIndex,color:white});
+  if (colors || textureUvs) return new module.TerrainScatterBatch({ materialIndex, color: white,
+    levels: [{ mesh: { positions, normals, indices, uvs, textureUvs, tangents, colors } }],
+    transforms: new Float32Array(new THREE.Matrix4().elements) }).snapshot();
+  const layer = new module.MeshLayer({positions,normals,indices,uvs,tangents},{materialIndex,color:white});
   const batch = layer.toBatch().snapshot();
   layer.dispose();
   return batch;
@@ -228,11 +377,15 @@ function helperDisplayColor(color: THREE.Color, exposure: number): Triple {
 
 /** Keep the same geometry and material encoding at every draw count.
  * Each object's material is independent of its neighbours and their values. */
-export function submitObjectBatches(module: WebModule, scene: ObjectScene, records: DisplayedObject[],
+export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws: DisplayedDraw[],
   sun: Triple) {
-  scene.drawn = records;
-  const materials = new module.MaterialCollection();
+  scene.drawn = draws;
+  scene.drawSlots.clear();
+  const records = draws.filter(draw => !draw.imported);
+  const importedMaterials = new Set(draws.filter(draw => draw.imported).map(draw => draw.scatter.material));
+  const materials = new module.MaterialCollection(Math.max(256, 1 + Number(!!records.length) + importedMaterials.size));
   scene.batches = [];
+  let palette: Parameters<typeof joinedBatch>[3];
   if (records.length) {
     const columns = THREE.MathUtils.ceilPowerOfTwo(Math.ceil(Math.sqrt(records.length)));
     const width = 2*columns, height = 2*THREE.MathUtils.ceilPowerOfTwo(Math.ceil(records.length/columns));
@@ -254,7 +407,8 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, recor
           // Material applies exposure and the display transform in the GPU post pass.
           for (let c = 0; c < 3; c++) encodeChannel(emissive.data, offsets, c, kind.color[c], srgbLevels);
         } else {
-          const pixel = [...record.helperColor.map(channel => Math.round(255 * channel)), 255];
+          const helper = scene.records.get(record.object.id)!;
+          const pixel = [...helper.helperColor.map(channel => Math.round(255 * channel)), 255];
           for (const offset of offsets) emissive.data.set(pixel, offset);
         }
       }
@@ -267,25 +421,81 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, recor
     }
     materials.set("surfaces",{id:"surfaces",baseColor:white,roughness:1,metallic:1,textures:{
       baseColor,metallicRoughness,emissive,occlusion,sampler:{minFilter:"linear",magFilter:"linear"} }});
-    const palette = {width,height,sun,first:0};
+    palette = {width,height,sun,first:0};
+  }
+  if (palette && draws.length === records.length) {
+    for (const draw of records) scene.drawSlots.set(draw, 1);
     scene.batches = records.length <= 256
-      ? records.map((record,first) => joinedBatch(module,[record],1,{...palette,first}))
+      ? records.map((record,first) => joinedBatch(module,[record],1,{...palette!,first}))
       : [joinedBatch(module,records,1,palette)];
+  } else {
+    const slots = new Map<MaterialInput, number>();
+    let first = 0;
+    let nextSlot = palette ? 2 : 1;
+    for (const draw of draws) {
+      if (!draw.imported) {
+        scene.drawSlots.set(draw, 1);
+        scene.batches.push(joinedBatch(module, [draw], 1, { ...palette!, first: first++ }));
+        continue;
+      }
+      const material = draw.scatter.material;
+      let slot = slots.get(material);
+      if (slot === undefined) {
+        const key = `import-${slots.size}`;
+        materials.set(key, material);
+        slot = nextSlot++;
+        slots.set(material, slot);
+      }
+      scene.drawSlots.set(draw, slot);
+      scene.batches.push(joinedBatch(module, [draw], slot));
+    }
   }
   scene.materials = materials.snapshot();
 }
 
-export function objectMaskBatches(module: WebModule, scene: ObjectScene, marked: (id:string)=>boolean) {
+export function objectMaskBatches(module: WebModule, scene: ObjectScene, marked: (id:string)=>boolean, blackSlot = 0) {
   const records = scene.drawn;
   const batches = [];
   for (let first=0; first<records.length;) {
     const value = marked(records[first].object.id);
     let end = first+1;
     while (end<records.length && marked(records[end].object.id) === value) end++;
-    batches.push(joinedBatch(module,records.slice(first,end),Number(value)));
+    batches.push(joinedBatch(module,records.slice(first,end),value ? 1 : blackSlot));
     first=end;
   }
   return batches;
+}
+
+/** Force depth writes and emit a marker only after the display shader's
+ * sidedness and sampled-alpha tests. Each alpha-blended surface that
+ * contributes is eligible to win against both terrain and other objects. */
+export function objectMaskPass(module: WebModule, scene: ObjectScene, marked: (id:string)=>boolean, ground = false) {
+  const importedMaterials = [new Set<MaterialInput>(), new Set<MaterialInput>()];
+  for (const draw of scene.drawn) {
+    if (draw.imported) importedMaterials[Number(marked(draw.object.id))].add(draw.scatter.material);
+  }
+  const firstImported = ground ? 3 : 2;
+  const materials = new module.MaterialCollection(Math.max(256, firstImported + importedMaterials[0].size + importedMaterials[1].size));
+  materials.set("default", { id: "pick-terrain", baseColor: [0,0,0,1], coverageColor: ground ? "red" : "black" });
+  materials.set("marker", { id: "pick-red", baseColor: [0,0,0,1], coverageColor: "red" });
+  if (ground) materials.set("background", { id: "pick-black", baseColor: [0,0,0,1], coverageColor: "black" });
+  const blackSlot = ground ? 2 : 0;
+  if (!scene.drawn.some(draw => draw.imported)) return { batches: objectMaskBatches(module, scene, marked, blackSlot), materials: materials.snapshot() };
+  const slots = [new Map<MaterialInput, number>(), new Map<MaterialInput, number>()];
+  let next = firstImported;
+  const batches = scene.drawn.map(draw => {
+    const mark = Number(marked(draw.object.id));
+    if (!draw.imported) return joinedBatch(module, [draw], mark ? 1 : blackSlot);
+    const material = draw.scatter.material;
+    let slot = slots[mark].get(material);
+    if (slot === undefined) {
+      slot = next++;
+      materials.set(`pick-${slot}`, { ...material, coverageColor: mark ? "red" : "black" });
+      slots[mark].set(material, slot);
+    }
+    return joinedBatch(module, [draw], slot);
+  });
+  return { batches, materials: materials.snapshot() };
 }
 
 // The vector facade admits coordinates within ±1e12. A distant helper can

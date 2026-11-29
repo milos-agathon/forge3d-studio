@@ -15,6 +15,7 @@ export interface ViewportObject {
   rotationDeg: Triple;
   scale: Triple;
   terrainRevision: string | null;
+  meshRevision?: string;
 }
 
 export interface ViewportTerrainPreview extends Omit<TerrainPreview, "spanMetresPerUnit"> {
@@ -106,19 +107,19 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
   const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
   const terrainNeedsEditor = object && (frame.settings.drapedLayers ||
     (mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp)));
-  const primitives = choice.backend === "forge3d-web" && !terrainNeedsEditor && !(editorAvailable && sunShadows && !sunShadowsDisabled)
-    ? meshes.filter(({ kind }) => kind.type === "mesh" && kind.source.type === "primitive" &&
-        !(mode === "material" && kind.material.texture)) : [];
+  const gpuMeshes = choice.backend === "forge3d-web" && !terrainNeedsEditor && !(editorAvailable && sunShadows && !sunShadowsDisabled)
+    ? meshes.filter(({ kind }) => kind.type === "mesh" &&
+        (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture))) : [];
   const helpers = choice.backend === "forge3d-web" && !editorAvailable
     ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
   if (choice.backend === "forge3d-web" && editorAvailable === false) {
-    const editorReason = meshes.length > primitives.length ? "Mesh objects"
+    const editorReason = meshes.length > gpuMeshes.length ? "Mesh objects"
       : object && frame.settings.drapedLayers ? "Cartographic layers"
       : object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp) ? "Terrain material layers"
       : null;
     if (editorReason) return { backend: "three" as const, reason: editorReason + " require three.js", object, terrain, objects: [] as ViewportObject[] };
   }
-  return { ...choice, object, terrain, objects: [...primitives, ...helpers] };
+  return { ...choice, object, terrain, objects: [...gpuMeshes, ...helpers] };
 }
 
 // The shell's local and COG samplers both clamp requests to this range.
@@ -244,9 +245,11 @@ export class ViewportModel {
     const viewCamera = cameraView ? viewportCameraObject(project?.scene)?.id : undefined;
     const objects = project?.scene.objects.map((object): ViewportObject => {
       const asset = object.kind.type === "terrain" ? byId.get(object.kind.asset) : undefined;
+      const mesh = object.kind.type === "mesh" && object.kind.source.type === "gltf" ? byId.get(object.kind.source.asset) : undefined;
       return { id: object.id, parent: object.parent, kind: object.kind,
         visible: visibility.get(object.id) === true && object.id !== viewCamera,
         ...viewportPose(object),
+        meshRevision: mesh && assetRevision(mesh, assetGenerations?.get(mesh.id)),
         terrainRevision: terrainSampleRevision(object, asset, asset && assetGenerations?.get(asset.id)) };
     }) ?? [];
     if (projectGeneration !== this.frame.projectGeneration || projectId !== this.frame.projectId) this.requests.clear();
