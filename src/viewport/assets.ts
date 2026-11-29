@@ -9,6 +9,8 @@
 
 import type { Group, Material, Object3D } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { clone } from "three/addons/utils/SkeletonUtils.js";
+import { embeddedGltf, trackGltfDocument } from "./gltfDocument.ts";
 
 const bytesByPath = new Map<string, ArrayBuffer>();
 const scenesByPath = new Map<string, Promise<Group>>();
@@ -23,6 +25,7 @@ export function base64ToArrayBuffer(base64: string): ArrayBuffer {
 }
 
 export function putAssetBytes(path: string, buffer: ArrayBuffer): void {
+  forgetAssetPath(path);
   bytesByPath.set(path, buffer);
   // Bounded: relinking many assets must not keep every file's bytes alive.
   while (bytesByPath.size > 64) {
@@ -30,6 +33,10 @@ export function putAssetBytes(path: string, buffer: ArrayBuffer): void {
     if (oldest.done) break;
     bytesByPath.delete(oldest.value);
   }
+}
+
+export function forgetAssetPath(path: string): void {
+  bytesByPath.delete(path);
   scenesByPath.delete(path);
   nodesByPath.delete(path);
 }
@@ -42,26 +49,15 @@ export function clearAssetCaches(): void {
   nodesByPath.clear();
 }
 
-function parseGltf(buffer: ArrayBuffer, path: string): Promise<Group> {
-  return new Promise((resolve, reject) => {
-    const loader = new GLTFLoader();
-    // GLB is self-contained. A .gltf with external buffers cannot be resolved
-    // from the webview, so the loader fails loudly and we translate that into
-    // advice rather than a stack trace.
-    loader.parse(
-      buffer,
-      "",
-      (gltf) => resolve(gltf.scene),
-      (error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        reject(
-          new Error(
-            `${path}: ${message}. Self-contained .glb files are supported; a .gltf that references external .bin or texture files is not yet.`,
-          ),
-        );
-      },
-    );
-  });
+async function parseGltf(buffer: ArrayBuffer, path: string): Promise<Group> {
+  try {
+    const document = embeddedGltf(buffer);
+    const gltf = await new GLTFLoader().parseAsync(buffer, "");
+    trackGltfDocument(gltf, document);
+    return gltf.scene;
+  } catch (error) {
+    throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** Parse without keeping anything: used to validate a file before importing.
@@ -85,7 +81,8 @@ function inventoryGltf(scene: Group): { meshes: number; nodes: string[] } {
   let meshes = 0;
   const nodes = new Set<string>();
   scene.traverse((object) => {
-    if (!(object as { isMesh?: boolean }).isMesh) return;
+    const primitive = object as { isMesh?: boolean; isLine?: boolean; isPoints?: boolean };
+    if (!(primitive.isMesh || primitive.isLine || primitive.isPoints)) return;
     meshes += 1;
     // Offer every NAMED ancestor between the mesh and the scene: picking a
     // leaf selects one submesh, picking a parent group the whole assembly —
@@ -108,9 +105,10 @@ export function listGltfNodes(
 ): Promise<string[]> {
   let pending = nodesByPath.get(path);
   if (!pending) {
-    pending = loadSceneGroup(path, read).then((scene) => inventoryGltf(scene).nodes);
-    nodesByPath.set(path, pending);
-    pending.catch(() => nodesByPath.delete(path));
+    const request = loadSceneGroup(path, read).then((scene) => inventoryGltf(scene).nodes);
+    nodesByPath.set(path, request);
+    void request.catch(() => { if (nodesByPath.get(path) === request) nodesByPath.delete(path); });
+    pending = request;
   }
   return pending;
 }
@@ -122,9 +120,10 @@ function loadSceneGroup(
   let pending = scenesByPath.get(path);
   if (!pending) {
     const bytes = bytesByPath.get(path);
-    pending = bytes ? parseGltf(bytes, path) : read(path).then((buffer) => parseGltf(buffer, path));
-    scenesByPath.set(path, pending);
-    pending.catch(() => scenesByPath.delete(path));
+    const request = bytes ? parseGltf(bytes, path) : read(path).then((buffer) => parseGltf(buffer, path));
+    scenesByPath.set(path, request);
+    void request.catch(() => { if (scenesByPath.get(path) === request) scenesByPath.delete(path); });
+    pending = request;
   }
   return pending;
 }
@@ -142,9 +141,9 @@ export async function loadAssetScene(
   node?: string | null,
 ): Promise<Object3D> {
   const scene = await loadSceneGroup(path, read);
-  const clone = scene.clone(true);
-  if (!node) return clone;
-  const chosen = clone.getObjectByName(node);
+  const instance = clone(scene);
+  if (!node) return instance;
+  const chosen = instance.getObjectByName(node);
   if (!chosen) {
     throw new Error(
       `${path}: node "${node}" no longer exists — re-pick it in the object's Mesh section.`,

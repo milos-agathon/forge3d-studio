@@ -231,8 +231,8 @@ function submittedCube(pose, placement, parent) {
   const scene = buildObjects(forge,[cube],hierarchy,placement,new Color(0x8a949a),{mode:"solid",exposure:1.35});
   updateFaces(scene,[20,20,20]);
   const record = scene.records.get(cube.id);
-  submitObjectBatches(forge,scene,[record],[0,0,-1]);
-  return {...record, batch:scene.batches[0]};
+  submitObjectBatches(forge,scene,record.draws,[0,0,-1]);
+  return {...record, ...record.draws[0], batch:scene.batches[0]};
 }
 
 test("dense display and UUID masks keep scene order across alternating material runs", () => {
@@ -244,7 +244,7 @@ test("dense display and UUID masks keep scene order across alternating material 
   const scene = buildObjects(forge,objects,new Map(objects.map(o => [o.id,o])),
     {translation:[0,0,0],scale:1},new Color(),{mode:"material",exposure:1.35});
   updateFaces(scene,[0,0,10]);
-  const records = [...scene.records.values()];
+  const records = [...scene.records.values()].flatMap(record => record.draws);
   submitObjectBatches(forge,scene,records,[0,0,-1]);
   function assertOrder(batch, expected) {
     const mesh = batch.levels[0].mesh;
@@ -302,7 +302,7 @@ test("Solid emission preserves the three Field bulb colours at default exposure"
   const scene = buildObjects(forge,lights,new Map(lights.map(light => [light.id,light])),
     {translation:[0,0,0],scale:1},new Color(),{mode:"solid",exposure:1.35});
   updateFaces(scene,[0,0,10]);
-  submitObjectBatches(forge,scene,[...scene.records.values()],[0,0,-1]);
+  submitObjectBatches(forge,scene,[...scene.records.values()].flatMap(record => record.draws),[0,0,-1]);
   const emission = scene.materials.materials[1].material.textures.emissive;
   const pixels = scene.batches.map(batch => {
     const [u,v] = batch.levels[0].mesh.uvs;
@@ -316,7 +316,7 @@ test("material samples preserve low linear channels through atlas resizing and r
     kind:{...meshObject.kind,material:{baseColor:[.0018,.0008,.123456],roughness:.1234,metallic:.9876}}};
   const scene=buildObjects(forge,[cube],new Map([[cube.id,cube]]),{translation:[0,0,0],scale:1},new Color(),{mode:"material",exposure:1.35});
   updateFaces(scene,[0,0,10]);
-  const record=scene.records.get(cube.id), bright={...record,scatter:{...record.scatter,tint:[1,1,1,1]}};
+  const [record]=scene.records.get(cube.id).draws, bright={...record,scatter:{...record.scatter,tint:[1,1,1,1]}};
   for(const records of [[record],[bright,record],Array(256).fill(bright).concat(record)]) {
     submitObjectBatches(forge,scene,records,[0,0,-1]);
     const mesh=scene.batches.at(-1).levels[0].mesh;

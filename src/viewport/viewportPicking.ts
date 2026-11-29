@@ -32,6 +32,50 @@ export function depthTieWindow(bits: number) {
 
 type TriangleVisitor = (a: Vector3, b: Vector3, c: Vector3) => void;
 
+function visitMeshTriangles(geometry: BufferGeometry, visit: TriangleVisitor) {
+  const position = geometry.getAttribute("position"), index = geometry.index!;
+  const a = new Vector3(), b = new Vector3(), c = new Vector3();
+  for (let i = 0; i < index.count; i += 3) {
+    visit(a.fromBufferAttribute(position, index.getX(i)), b.fromBufferAttribute(position, index.getX(i + 1)),
+      c.fromBufferAttribute(position, index.getX(i + 2)));
+  }
+}
+
+/** Once coverage resolves the owner and depth, recover the precise centre-ray
+ * intersection with that face. Fall back to GPU depth for raster-only hits. */
+export function surfacePositionAtDepth(camera: Camera, size: Size, pixel: Pixel,
+  surface: { terrain: TerrainDataset } | { meshes: Iterable<BufferGeometry> }, depth: number) {
+  const { origin, direction } = camera.screenRay(pixel[0] + .5, pixel[1] + .5, size);
+  const ray = new Ray(new Vector3(...origin), new Vector3(...direction));
+  const point = new Vector3();
+  let position: Triple | undefined;
+  const tolerance = depthTieWindow(24);
+  let error = Infinity;
+  const consider: TriangleVisitor = (a, b, c) => {
+    if (!ray.intersectTriangle(a, b, c, false, point)) return;
+    const xyz = point.toArray();
+    const projected = camera.worldToScreen(xyz, size);
+    if (!projected || projected.depth < 0 || projected.depth > 1) return;
+    const difference = Math.abs(projected.depth - depth);
+    if (difference > error) return;
+    if (difference > tolerance) {
+      // The depth marker can first clear a sample away from the pixel centre.
+      // Accept a centre intersection only if that face can reach the measured depth.
+      const range = pixelDepthRange(projectFace(camera, size, [a, b, c]), pixel[0] + .5, pixel[1] + .5);
+      if (!range || depth < range.min - tolerance || depth > range.max + tolerance) return;
+    }
+    error = difference;
+    position = xyz;
+  };
+  if ("terrain" in surface) {
+    const farPoint = camera.screenToWorld(pixel[0] + .5, pixel[1] + .5, 1, size);
+    visitTerrain(surface.terrain, ray, ray.origin.distanceTo(new Vector3(...farPoint)), consider);
+  } else {
+    for (const geometry of surface.meshes) visitMeshTriangles(geometry, consider);
+  }
+  return position;
+}
+
 // Clip the XZ projection of the ray to each grid row. Test only the cells it
 // crosses, including both neighbours when the ray lies exactly on a grid edge.
 function visitTerrainCells(width: number, height: number, dx: number, dz: number, ray: Ray, far: number,
@@ -441,14 +485,7 @@ export function pickSurfaces(camera: Camera, size: Size, pixel: Pixel,
   const { terrain, mesh } = surfaces;
   const face = [new Vector3(), new Vector3(), new Vector3()];
   const ground = terrain && intersect(terrain.id, "terrain", visit => visitTerrain(terrain.grid, ray, far, visit), face);
-  const meshHit = mesh && intersect(mesh.id, mesh.kind ?? "mesh", visit => {
-    const position = mesh.geometry.getAttribute("position"), index = mesh.geometry.index!;
-    const a = new Vector3(), b = new Vector3(), c = new Vector3();
-    for (let i = 0; i < index.count; i += 3) {
-      visit(a.fromBufferAttribute(position, index.getX(i)), b.fromBufferAttribute(position, index.getX(i + 1)),
-        c.fromBufferAttribute(position, index.getX(i + 2)));
-    }
-  });
+  const meshHit = mesh && intersect(mesh.id, mesh.kind ?? "mesh", visit => visitMeshTriangles(mesh.geometry, visit));
   const meshDepth = meshHit && camera.worldToScreen(meshHit.position, size)!.depth;
   const { edge: meshEdge, depths: meshDepths } = meshPixelDepths(meshFaces, x, y, meshDepth);
   const groundDepth = ground && camera.worldToScreen(ground.position, size)!.depth;

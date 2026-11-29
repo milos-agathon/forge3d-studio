@@ -1256,11 +1256,12 @@ export function MapSection() {
 }
 
 function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | undefined }) {
-  const { actions } = useSession();
+  const { actions, assetGenerations } = useSession();
   const [nodes, setNodes] = useState<string[] | null>(null);
   const [nodeError, setNodeError] = useState<string | null>(null);
   const source = object.kind.type === "mesh" ? object.kind.source : null;
   const current = source?.type === "gltf" ? source.node : null;
+  const generation = asset && assetGenerations.get(asset.id);
 
   // Node names come from the file itself (parse through the shell, cached by
   // path in assets.ts) — they are derived data, never stored in the project.
@@ -1270,6 +1271,7 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
       return;
     }
     let live = true;
+    setNodes(null);
     setNodeError(null);
     listGltfNodes(asset.path, (path) =>
       bridge.readMeshFile(path).then((payload) => base64ToArrayBuffer(payload.base64)),
@@ -1286,7 +1288,7 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
     return () => {
       live = false;
     };
-  }, [asset?.path]);
+  }, [asset?.id, asset?.path, generation]);
 
   return (
     <Section title="Mesh">
@@ -1333,11 +1335,8 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
       )}
       {nodeError && <p className="hint">{nodeError}</p>}
       <p className="hint">
-        Imported meshes are moved, rotated, and scaled like any other object;
-        Solid draws the file's own materials — Node picks which part of the
-        file this object shows. A Studio-side material override for glTF
-        assets is not implemented yet; asset relinking lives in the Assets
-        panel.
+        Solid uses clay shading. Material uses the file’s materials. Choose
+        a Node to show its subtree, or relink the file in the Assets panel.
       </p>
     </Section>
   );

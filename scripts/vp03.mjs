@@ -181,11 +181,6 @@ async function desktopAttempt(role, run, lane, upstreamOrigin, profile) {
     assert.equal(before.projectRoot, 0);
     assert.ok(before.resources.every(path => !path.startsWith("/src/") && !path.startsWith("/forge3d-web/")),
       "Studio resources loaded before the startup guard");
-    cdp.on("Page.javascriptDialogOpening", ({ type, message }) => {
-      if (type === "confirm" && /^"VP-(01|03) /.test(message)) {
-        void cdp.send("Page.handleJavaScriptDialog", { accept: true });
-      }
-    });
     const info = await cdp.evaluate('__TAURI_INTERNALS__.invoke("shell_info")');
     assert.equal(info.nativeSourceSha256, expectedNativeSource,
       "Native shell source differs from this checkout. Rebuild the Studio shell before running VP-03.");
@@ -596,8 +591,10 @@ async function nativeTerrainPlacement(cdp, fixtures) {
     await open(cdp, { path, id: project.id });
     const solid = await capture(cdp, "placement-" + name, "s.object?.visible", true);
     const { target, position } = solid.runtimeCamera;
-    const { domain, exaggeration } = solid.lastUpload;
-    const expectedTarget = [target[0], -target[2], target[1] - (domain[1] - domain[0]) * exaggeration / 2];
+    // Rendered uses the source relief even when the sampled viewport grid
+    // misses one of its extrema.
+    const [minElevation, maxElevation] = terrain.kind.elevationRange;
+    const expectedTarget = [target[0], -target[2], target[1] - (maxElevation - minElevation) * terrain.kind.zScale / 2];
     const radius = Math.hypot(...position.map((v, i) => v - target[i]));
     assert.ok(expectedTarget.every((v, i) => Math.abs(v - solid.nativeView.target[i]) < 1e-6));
     assert.ok(Math.abs(radius - solid.nativeView.radius) < 1e-6);
@@ -1149,6 +1146,15 @@ async function editedGalleryUrl(cdp, fixtures) {
   }
 }
 
+// The COG oracles read the coarse 96 × 96 viewport grid.
+const coarseRemotePreview = "s.accepted?.resolution === 96";
+async function useCoarseRemoteOrbit(cdp, projectId) {
+  const { css } = await settle(cdp, `s.projectId === ${e(projectId)} && s.submission?.projectId === ${e(projectId)}`, "Mount remote viewport");
+  await cdp.evaluate("forge3dViewportDiagnostics().setOrbitPose([9.5,7,11], [0,0,0])");
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel",
+    x: css.x + css.width / 2, y: css.y + css.height / 2, deltaX: 0, deltaY: 100 });
+}
+
 async function remoteScale(cdp, fixtures) {
   const rows = {};
   for (const key of ["metres", "packed", "feet", "verticalFeet"]) {
@@ -1165,14 +1171,17 @@ async function remoteScale(cdp, fixtures) {
       assert.ok(source.worldSpanXz.every(side => Math.abs(side * unit - 3840) < 1e-6));
       await click(cdp, '.props__rail [aria-label="Render"]');
       if (project.render.shadows) await click(cdp, "label.toggle", "Sun shadows");
-      const frame = await capture(cdp, `remote-elevation-${key}`, `s.projectId === ${e(project.id)} && s.object?.visible`,
+      await useCoarseRemoteOrbit(cdp, project.id);
+      const frame = await capture(cdp, `remote-elevation-${key}`, `s.projectId === ${e(project.id)} && s.object?.visible && ${coarseRemotePreview}`,
         true, 0, { strictSettings: false });
       assert.equal(frame.query.elevation, 1302.5);
-      const sampled = await cdp.evaluate(`__vp03.ipc.findLast(call => call.command === "remote_cog_preview" && call.args.url === ${e(remote.url)})`);
+      const sampled = await cdp.evaluate(`__vp03.ipc.findLast(call => call.command === "remote_cog_preview" &&
+        call.args.url === ${e(remote.url)} && call.args.resolution === 96 && call.ok)`);
       assert.equal(sampled.preview.level, 1);
       assert.deepEqual(sampled.preview.overview, [96, 96]);
       assert.ok(remote.ranges.some(request => request.status === 206));
       rows[key] = { fixture, frame, elevationRange: source.elevationRange, zScale: source.zScale, sampled, ranges: remote.ranges };
+      await cdp.evaluate(`__vp03.confirmGalleryClose = ${e(project.name)}`);
       await closeProject(cdp);
     } finally {
       remote.close();
@@ -1249,6 +1258,7 @@ async function remoteRoundtrip(cdp) {
   try {
     const result = await probeRemoteDem(cdp, remote.url);
     assert.equal(result, "ready");
+    const beforeViewportReads = remote.ranges.length;
     await click(cdp, ".remote-dem button", "Open DEM");
     const gallery = await until(cdp, `__TAURI_INTERNALS__.invoke("project_state").then(s =>
       s?.project.assets.some(a => a.path === ${e(remote.url)}) && s)`, "Remote gallery project", 40_000);
@@ -1259,9 +1269,9 @@ async function remoteRoundtrip(cdp) {
     assert.deepEqual(terrainFor(gallery.project).worldSpanXz, fixture.oracle.span);
     assert.equal(gallery.project.render.shadows, true);
     await click(cdp, '.props__rail [aria-label="Render"]');
-    const beforeViewportReads = remote.ranges.length;
     await click(cdp, "label.toggle", "Sun shadows");
-    const drawn = await capture(cdp, "remote-gallery", "s.object?.visible && !s.problem", true, 0, { strictSettings: false });
+    await useCoarseRemoteOrbit(cdp, gallery.project.id);
+    const drawn = await capture(cdp, "remote-gallery", `s.object?.visible && !s.problem && ${coarseRemotePreview}`, true, 0, { strictSettings: false });
     assert.equal((await projectState(cdp)).project.render.shadows, false);
     assert.ok(Math.abs(drawn.query.elevation - fixture.oracle.elevation) < 0.0005,
       "The live remote query must match the actual overview, including its geographic footprint");
@@ -1290,7 +1300,9 @@ async function remoteRoundtrip(cdp) {
     const priorRanges = remote.ranges.length;
     const priorCalls = await cdp.evaluate("__vp03.ipc.length");
     await openAction(cdp, { path: savedPath });
-    const reopened = await capture(cdp, "remote-reopened", `s.projectGeneration > ${drawn.projectGeneration} && s.object?.visible`,
+    await settle(cdp, `s.projectGeneration > ${drawn.projectGeneration}`, "Reopen remote project");
+    await useCoarseRemoteOrbit(cdp, saved.id);
+    const reopened = await capture(cdp, "remote-reopened", `s.projectGeneration > ${drawn.projectGeneration} && s.object?.visible && ${coarseRemotePreview}`,
       true, 0, { strictSettings: false });
     const actual = await projectState(cdp);
     assert.deepEqual(assetFor(actual.project), seed);
@@ -1305,8 +1317,16 @@ async function remoteRoundtrip(cdp) {
 
     remote.setAvailable(false);
     await closeProject(cdp);
+    // Isolate the terrain so the zero-coverage assertion also works after
+    // the gallery adds a visible camera and sun to its starter scene.
+    const offlineProject = structuredClone(saved);
+    for (const object of offlineProject.scene.objects) {
+      if (object.kind.type !== "terrain") object.visible = false;
+    }
+    const offlinePath = join(out, "remote-roundtrip-terrain-only.studio3d");
+    await writeFile(offlinePath, e(offlineProject));
     const priorOffline = remote.ranges.length;
-    await openAction(cdp, { path: savedPath });
+    await openAction(cdp, { path: offlinePath });
     const offlineStatus = await settle(cdp, `s.projectId === ${e(saved.id)} && s.problem?.includes("503")`, "Unavailable remote source");
     const offline = await capture(cdp, "remote-unavailable", `s.projectId === ${e(saved.id)} && s.object?.visible`,
       false, 0, { status: offlineStatus.backend, strictSettings: false });
@@ -1576,7 +1596,7 @@ async function uploadDuringRead(cdp, fixtures) {
 async function retireDuringRead(cdp, fixtures) {
   const rows = [];
   for (const action of ["hide", "delete", "replace", "unmount"]) {
-    await open(cdp, fixtures.native);
+    await open(cdp, fixtures.failure);
     const before = await capture(cdp, "retire-before-" + action, "s.object?.visible", true);
     await holdGpuRead(cdp);
     let held, reads;
@@ -1624,7 +1644,7 @@ async function writeProbeProject(project, name) {
 }
 
 async function recoverSceneErrors(cdp, fixtures) {
-  const project = await json(fixtures.native.path);
+  const project = await json(fixtures.failure.path);
   const terrain = project.scene.objects.find(o => o.kind.type === "terrain");
   terrain.transform.translation = { x: 1e9, y: 1e9, z: 1e9 };
   const rows = [];
@@ -1735,9 +1755,10 @@ async function nativeTerrainBudget(cdp, fixtures, editor = false) {
   const budget = 2 * 1024 * 1024;
   const rows = [];
   let tightBudget;
+  await cdp.evaluate("__vp03.terrainBudgetCalibration = true");
   for (const limited of editor ? [true] : [false, true]) {
     await cdp.evaluate(`__vp03.memoryOptions = ${limited ? e({memoryBudgetBytes:budget}) : "undefined"}`);
-    await open(cdp, fixtures.native);
+    await open(cdp, fixtures.failure);
     if (editor) await disableEditorAxes(cdp);
     await setPreviewResolution(cdp, 96);
     const before = await capture(cdp, "budget-96-" + limited + "-" + editor, "s.accepted?.resolution === 96", true, 0, { editor, compositorOnly: limited });
@@ -1788,6 +1809,7 @@ async function nativeTerrainBudget(cdp, fixtures, editor = false) {
     await settle(cdp,"s.submission?.terrain?.resolution === 96","Restore starting resolution");
     await closeProject(cdp);
   }
+  await cdp.evaluate("delete __vp03.terrainBudgetCalibration");
   report.checks[editor ? "editorBudgetAdmission" : "budgetAdmission"] = { passed:true, rows };
   return tightBudget;
 }
@@ -1796,7 +1818,7 @@ async function rejectedTerrainBudget(cdp, fixtures, budget) {
   const rows = [];
   for (const [policy, hold, action] of [["downscale",true,"hide"], ["reject",true,"delete"], ["reject",false,"hide"]]) {
     await cdp.evaluate(`__vp03.memoryOptions = ${e({memoryBudgetBytes:budget,overflowPolicy:policy})}`);
-    await open(cdp, fixtures.native);
+    await open(cdp, fixtures.failure);
     await setPreviewResolution(cdp, 96);
     const before = await settle(cdp,"s.submission?.terrain?.resolution === 96 && s.query", "Affordable initial terrain");
     if (hold) await holdGpuRead(cdp);
@@ -1850,7 +1872,7 @@ async function holdAdmissionRead(cdp) {
 
 async function interruptedAdmission(cdp, fixtures) {
   await cdp.evaluate("__vp03.memoryOptions = { memoryBudgetBytes: 2097152 }");
-  await open(cdp, fixtures.native);
+  await open(cdp, fixtures.failure);
   await setPreviewResolution(cdp, 96);
   const before = await settle(cdp,"s.submission?.terrain?.resolution===96 && s.query","Current terrain before admission read");
   const held = await holdAdmissionRead(cdp);
@@ -1899,7 +1921,7 @@ async function remountViewport(cdp, fixtures, mode) {
     oldRuntime = held.id;
   } else {
     if (admission) await cdp.evaluate("__vp03.memoryOptions = { memoryBudgetBytes: 2 * 1024 * 1024 }");
-    await open(cdp, fixtures.native);
+    await open(cdp, fixtures.failure);
     await setPreviewResolution(cdp, 96);
     initial = await settle(cdp, "s.submission?.terrain?.resolution === 96 && s.query", "Bryce submitted at 96 × 96");
     oldRuntime = initial.runtime;
@@ -2046,7 +2068,7 @@ try {
     await realms.settle();
     assert.deepEqual(realms.errors, []);
     assert.ok(realms.targets.some(target => target.type === "worker" && target.waitingForDebugger));
-    report.blocked = await cdp.evaluate("({runtimes: __vp03.runtimes, ipc: __vp03.ipc, pickers: __vp03.pickers, startup: __vp01Startup})");
+    report.blocked = await cdp.evaluate("({runtimes: __vp03.runtimes, ipc: __vp03.ipc, pickers: __vp03.pickers, confirmations: __vp03.confirmations, startup: __vp01Startup})");
     report.blocked.firstDocument = firstDocument;
     report.blocked.realms = { requests: realms.requests, targets: realms.targets };
     const webgl = new Set(["webgl", "webgl2", "experimental-webgl"]);

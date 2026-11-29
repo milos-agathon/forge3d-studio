@@ -1,5 +1,5 @@
 /// <reference types="@webgpu/types" />
-import type { Camera, TerrainDataset } from "@forge3d/web";
+import type { Camera, MaterialInput, TerrainDataset, TextureImageSnapshot, TextureSamplerConfig } from "@forge3d/web";
 import type { buildObjects, helperVectors } from "./viewportObjects";
 import shader from "./materialHelpers.wgsl?raw";
 
@@ -11,6 +11,7 @@ const premultiplied: GPUBlendState = {
 };
 const layerFormat: GPUTextureFormat = "rgba8unorm";
 const depthFormat: GPUTextureFormat = "depth24plus";
+type CoverageTexture = { texture: GPUTexture; group: GPUBindGroup };
 
 /** W11 tone-maps the whole capture, including W12 vectors. Paint Material
  * helpers on the same WebGPU device after W11, using the submitted faces and
@@ -34,7 +35,9 @@ export class MaterialHelpers {
   private batches?: Scene["batches"];
   private vertices?: GPUBuffer;
   private indices?: GPUBuffer;
-  private indexCount = 0;
+  private surfaceRanges: { group: GPUBindGroup; first: number; count: number }[] = [];
+  private readonly white: CoverageTexture;
+  private readonly coverageTextures = new Map<MaterialInput, CoverageTexture>();
   private helpers?: Helpers;
   private strokes?: GPUBuffer;
   private strokeDirection?: number[];
@@ -49,8 +52,9 @@ export class MaterialHelpers {
     this.terrainPipeline = device.createRenderPipeline({ label: "Studio helper terrain depth", layout: "auto",
       vertex: { module, entryPoint: "terrain" }, depthStencil });
     this.surfacePipeline = device.createRenderPipeline({ label: "Studio helper surfaces", layout: "auto",
-      vertex: { module, entryPoint: "surface", buffers: [{ arrayStride: 28, attributes: [
+      vertex: { module, entryPoint: "surface", buffers: [{ arrayStride: 48, attributes: [
         { shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x4" },
+        { shaderLocation: 2, offset: 28, format: "float32x2" }, { shaderLocation: 3, offset: 36, format: "float32x3" },
       ] }] }, fragment: { module, entryPoint: "surfaceColor", targets: [{ format: layerFormat }] }, depthStencil });
     this.strokePipeline = device.createRenderPipeline({ label: "Studio helper strokes", layout: "auto",
       vertex: { module, entryPoint: "stroke", buffers: [{ arrayStride: 40, stepMode: "instance", attributes: [
@@ -63,6 +67,7 @@ export class MaterialHelpers {
         targets: [{ format: config.format, blend: premultiplied }] } });
     this.surfaceGroup = this.bind(this.surfacePipeline);
     this.strokeGroup = this.bind(this.strokePipeline);
+    this.white = this.uploadCoverage([{ width: 1, height: 1, data: new Uint8Array([255,255,255,255]) }], {});
   }
 
   private bind(pipeline: GPURenderPipeline, extra: GPUBindGroupEntry[] = []) {
@@ -77,30 +82,75 @@ export class MaterialHelpers {
     return buffer;
   }
 
+  private uploadCoverage(levels: TextureImageSnapshot["levels"], sampler: TextureSamplerConfig): CoverageTexture {
+    const [{ width, height }] = levels;
+    const texture = this.device.createTexture({ size: { width, height }, mipLevelCount: levels.length,
+      format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    for (const [mipLevel, level] of levels.entries()) {
+      this.device.queue.writeTexture({ texture, mipLevel }, new Uint8Array(level.data),
+        { bytesPerRow: 4 * level.width }, { width: level.width, height: level.height });
+    }
+    const sampling = this.device.createSampler({ addressModeU: sampler.wrapU ?? "repeat", addressModeV: sampler.wrapV ?? "repeat",
+      magFilter: sampler.magFilter ?? "linear", minFilter: sampler.minFilter ?? "linear", mipmapFilter: sampler.mipmapFilter ?? "linear" });
+    const group = this.device.createBindGroup({ layout: this.surfacePipeline.getBindGroupLayout(1), entries: [
+      { binding: 0, resource: texture.createView() }, { binding: 1, resource: sampling },
+    ] });
+    return { texture, group };
+  }
+
   private setScene(scene: Scene) {
     if (this.batches === scene.batches) return;
     this.batches = scene.batches;
     const drawn = scene.drawn;
-    const positions = new Float32Array(7 * drawn.reduce((n,r) => n + r.surface!.geometry.attributes.position.count, 0));
+    const positions = new Float32Array(12 * drawn.reduce((n,r) => n + r.surface.geometry.attributes.position.count, 0));
     const indices = new Uint32Array(drawn.reduce((n,r) => n + r.surface!.geometry.index!.count, 0));
+    const materials = new Map(scene.materials.materials.map(({index,material}) => [index,material]));
+    const activeTextures = new Set<MaterialInput>();
+    this.surfaceRanges = [];
     let vertex = 0, index = 0;
     for (const record of drawn) {
       const {geometry, kind} = record.surface!;
-      const position = geometry.attributes.position;
-      const color = kind === "light" ? [...record.helperColor,1] : [0,0,0,0];
-      for (const i of geometry.index!.array) indices[index++] = vertex + i;
-      for (let i=0; i<position.count; i++, vertex++) {
-        positions[7*vertex] = position.getX(i);
-        positions[7*vertex+1] = position.getY(i);
-        positions[7*vertex+2] = position.getZ(i);
-        positions.set(color, 7*vertex+3);
+      const { position, uv, color: vertexColor } = geometry.attributes;
+      const color = kind === "light" ? [...scene.records.get(record.object.id)!.helperColor,1] : [0,0,0,0];
+      const authored = record.scatter.material;
+      const coverage = authored.alphaMode === "mask" ? 1 : authored.alphaMode === "blend" ? 2 : 0;
+      const first = index;
+      let group = this.white.group;
+      const textures = coverage ? materials.get(scene.drawSlots.get(record)!)?.textures : undefined;
+      if (textures?.baseColor) {
+        let resource = this.coverageTextures.get(authored);
+        if (!resource) {
+          resource = this.uploadCoverage(textures.baseColor.levels, textures.samplers?.baseColor ?? textures.sampler);
+          this.coverageTextures.set(authored, resource);
+        }
+        group = resource.group;
+        activeTextures.add(authored);
       }
+      for (const i of geometry.index!.array) indices[index++] = vertex + i;
+      const previous = this.surfaceRanges.at(-1);
+      if (previous?.group === group) previous.count += index - first;
+      else this.surfaceRanges.push({ group, first, count: index - first });
+      for (let i=0; i<position.count; i++, vertex++) {
+        const offset = 12 * vertex;
+        positions[offset] = position.getX(i);
+        positions[offset + 1] = position.getY(i);
+        positions[offset + 2] = position.getZ(i);
+        positions.set(color, offset + 3);
+        positions[offset + 7] = uv?.getX(i) ?? 0;
+        positions[offset + 8] = uv?.getY(i) ?? 0;
+        positions[offset + 9] = (vertexColor?.getW(i) ?? 1) * (authored.baseColor?.[3] ?? 1);
+        positions[offset + 10] = authored.alphaCutoff ?? .5;
+        positions[offset + 11] = coverage;
+      }
+    }
+    for (const [material, resource] of this.coverageTextures) if (!activeTextures.has(material)) {
+      resource.texture.destroy();
+      this.coverageTextures.delete(material);
     }
     this.vertices?.destroy();
     this.indices?.destroy();
     this.vertices = this.upload(positions, GPUBufferUsage.VERTEX);
     this.indices = this.upload(indices, GPUBufferUsage.INDEX);
-    this.indexCount = indices.length;
   }
 
   private setTerrain(grid?: TerrainDataset) {
@@ -180,7 +230,10 @@ export class MaterialHelpers {
       pass.setBindGroup(0,this.surfaceGroup);
       pass.setVertexBuffer(0,this.vertices!);
       pass.setIndexBuffer(this.indices,"uint32");
-      pass.drawIndexed(this.indexCount);
+      for (const { group, first, count } of this.surfaceRanges) {
+        pass.setBindGroup(1, group);
+        pass.drawIndexed(count, 1, first);
+      }
     }
     if (this.strokes) {
       pass.setVertexBuffer(0,this.strokes);
@@ -220,6 +273,9 @@ export class MaterialHelpers {
   }
 
   dispose() {
+    this.white.texture.destroy();
+    for (const resource of this.coverageTextures.values()) resource.texture.destroy();
+    this.coverageTextures.clear();
     for (const resource of [this.uniform,this.layer,this.depth,this.heights,this.vertices,this.indices,this.strokes]) resource?.destroy();
   }
 }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
-import { FIELD_REVISION, isPinnedRuntimeInventory } from "./vp01/fixture.mjs";
+import { FIELD_REVISION, isPinnedRuntimeInventory, verifyProvenance } from "./vp01/fixture.mjs";
 import { observeFieldRuntime, verifyRuntimeAssets } from "./vp01/startup.mjs";
 import { gateStudio, launchStudio } from "./vp03/desktop.mjs";
 import { nativeSourceHash, sha256 } from "./vp03/identity.mjs";
@@ -41,8 +41,12 @@ export async function desktop({ root, field, out, values, report, role, port, me
   const blocked = role === "candidate";
   const candidate = role !== "field";
   const source = candidate ? root : field;
-  const origin = new URL("http://localhost:" + (port ?? (candidate ? 1426 : 1422)));
-  const shell = values[candidate ? "shell" : "field-shell"] ?? buildShell(source, candidate ? "candidate" : "field", origin);
+  const defaultPort = candidate ? 1426 : 1422;
+  const cachedPort = process.env[candidate ? "FORGE3D_STUDIO_REPLAY_PORT" : "FORGE3D_STUDIO_REPLAY_FIELD_PORT"];
+  const origin = new URL("http://localhost:" + (port ?? cachedPort ?? defaultPort));
+  const shell = values[candidate ? "shell" : "field-shell"] ??
+    process.env[candidate ? "FORGE3D_STUDIO_REPLAY_SHELL" : "FORGE3D_STUDIO_REPLAY_FIELD_SHELL"] ??
+    buildShell(source, candidate ? "candidate" : "field", origin);
   const vite = await createServer({ root: source, plugins: candidate ? candidatePlugins : undefined,
     server: { host: "localhost", port: 0, strictPort: false, hmr: false }, logLevel: "error" });
   let gate, app;
@@ -60,7 +64,13 @@ export async function desktop({ root, field, out, values, report, role, port, me
     if (candidate) {
       const info = await cdp.evaluate('__TAURI_INTERNALS__.invoke("shell_info")');
       assert.equal(info.nativeSourceSha256, await nativeSourceHash(root), "Rebuild the candidate shell for this checkout");
-      assert.ok(isPinnedRuntimeInventory(await verifyRuntimeAssets(upstream)));
+      const provenance = await verifyProvenance();
+      const assets = await verifyRuntimeAssets(upstream);
+      if (provenance.patchSha256) {
+        report[role + "Runtime"] = { archiveSha256: provenance.sha256, patchSha256: provenance.patchSha256,
+          browserFiles: Object.keys(assets).length,
+          js: assets["/forge3d-web/index.js"], wasm: assets["/forge3d-web/forge3d_web_bg.wasm"] };
+      } else assert.ok(isPinnedRuntimeInventory(assets));
       if (blocked) assert.equal(await cdp.evaluate('document.createElement("canvas").getContext("webgl2") === null'), true);
       await observeCandidate?.(cdp);
       if (beforeStudio) {

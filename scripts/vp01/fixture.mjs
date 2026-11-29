@@ -17,6 +17,7 @@ const WEB_STUDIO_SHA256 = "523493d8e22434def1091d68a7b427e55aac18588861b0932ea99
 // prepared browser files, using the same exclusions as prepare-viewport-runtime.
 const WEB_RUNTIME_INVENTORY_SHA256 = "b587317f867baacc02f9f21215c6b7496b5fdc1201f376ba3c06c52f38b6d2e0";
 const root = fileURLToPath(new URL("../../", import.meta.url));
+const pinnedArchive = join(root, "vendor", "forge3d-web", "forge3d-web-d6459a26-studio.tgz");
 const samples = join(root, "samples");
 const fixtureName = "vp01-bryce.studio3d";
 const recipe = "vp01-bryce-v1";
@@ -24,16 +25,31 @@ const recipe = "vp01-bryce-v1";
 const sha256 = data => createHash("sha256").update(data).digest("hex");
 const readJson = async path => JSON.parse(await readFile(path, "utf8"));
 
-export async function runtimeArchivePath() {
+export async function runtimeArchivePath({ historical = false } = {}) {
+  if (historical) return pinnedArchive;
   const manifest = await readJson(join(root, "package.json"));
   const dependency = manifest.dependencies?.["@forge3d/web"];
   if (!dependency?.startsWith("file:")) throw new Error("Expected a vendored @forge3d/web tarball");
   return resolve(root, dependency.slice("file:".length));
 }
 
-export async function verifyProvenance() {
+export async function verifyProvenance({ historical = false } = {}) {
+  if (historical) {
+    if (sha256(await readFile(pinnedArchive)) !== WEB_STUDIO_SHA256) {
+      throw new Error("PROVENANCE_MISMATCH: historical VP-01 runtime archive checksum differs");
+    }
+    return { commit: WEB_REVISION, tree: WEB_TREE, sha256: WEB_STUDIO_SHA256, upstreamArchiveSha256: WEB_UPSTREAM_SHA256 };
+  }
   const provenance = await readJson(join(root, "vendor", "forge3d-web", "provenance.json"));
   const archive = await runtimeArchivePath();
+  if (provenance.patchSha256) {
+    const patch = await readFile(join(root, "vendor", "forge3d-web", "vp13-materials.patch"));
+    if (provenance.commit !== WEB_REVISION || provenance.tree !== WEB_TREE || provenance.baseStudioArchiveSha256 !== WEB_STUDIO_SHA256 ||
+        sha256(patch) !== provenance.patchSha256 || sha256(await readFile(archive)) !== provenance.sha256) {
+      throw new Error("PROVENANCE_MISMATCH: the VP-13 runtime source patch or archive checksum differs");
+    }
+    return provenance;
+  }
   if (!isPinnedProvenance(provenance) || provenance.sha256 !== WEB_STUDIO_SHA256 ||
       sha256(await readFile(archive)) !== WEB_STUDIO_SHA256) {
     throw new Error("PROVENANCE_MISMATCH: PR #2 vendored forge3d-web commit, tree or archive checksum differs");

@@ -36,7 +36,7 @@ import type { Asset, CartographyLayer, Material, Project, TerrainPreview } from 
 import {
   base64ToArrayBuffer,
   clearAssetCaches,
-  disposeTree,
+  forgetAssetPath,
   loadAssetScene,
 } from "./assets";
 import { viewStore } from "./viewStore";
@@ -1042,8 +1042,20 @@ export function Viewport3D({ preference, onBackend }: {
   }, []);
 
   const terrainCache = useRef(new Map<string, Map<number, Promise<TerrainPreview>>>());
+  const meshRevisions = useRef(new Map<string, { path: string; revision: string }>());
   useLayoutEffect(() => {
     const replaced = viewport.current.projectGeneration !== projectGeneration || viewport.current.projectId !== (sceneProject?.id ?? null);
+    const meshes = new Map((sceneProject?.assets ?? []).filter(asset => asset.kind === "gltf" || asset.kind === "glb")
+      .map(asset => [asset.id, { path: asset.path, revision: assetRevision(asset, assetGenerations.get(asset.id)) }]));
+    if (replaced) clearAssetCaches();
+    else for (const [id, previous] of meshRevisions.current) {
+      const next = meshes.get(id);
+      if (next && next.revision !== previous.revision) {
+        forgetAssetPath(previous.path);
+        if (next.path !== previous.path) forgetAssetPath(next.path);
+      }
+    }
+    meshRevisions.current = meshes;
     const previousTerrains = viewport.current.terrains;
     viewport.setProject(sceneProject ?? null, projectGeneration, cameraView, assetGenerations, visibility);
     hostSyncRef.current?.();
@@ -1259,7 +1271,7 @@ export function Viewport3D({ preference, onBackend }: {
     const view = () => {
       const runtime = runtimeRef.current;
       const frame = viewport.current;
-      return { frame, projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY,
+      return { frame, projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
         editor: runtime ? { objects: runtime.objects,
@@ -2211,6 +2223,26 @@ export function Viewport3D({ preference, onBackend }: {
       for (const helper of runtime.helpers) helper.update();
       return moved;
     };
+    const depthMaterials = new WeakMap<THREE.Material, THREE.Material>();
+    const depthOnly = (source: THREE.Material) => {
+      let material = depthMaterials.get(source);
+      if (!material) {
+        material = source.clone();
+        material.colorWrite = false;
+        material.depthWrite = true;
+        material.transparent = false;
+        if (source.transparent) material.alphaTest = Math.max(source.alphaTest, 1e-6);
+        const depth = material;
+        const disposeDepth = () => {
+          depth.dispose();
+          depthMaterials.delete(source);
+          source.removeEventListener("dispose", disposeDepth);
+        };
+        source.addEventListener("dispose", disposeDepth);
+        depthMaterials.set(source, material);
+      }
+      return material;
+    };
     const present: EditorViewport["present"] = (frame, previewError, drawCamera = camera) => {
       // While WebGPU owns terrain presentation, the editor can only use the
       // successfully submitted terrain, and only for depth.
@@ -2233,22 +2265,23 @@ export function Viewport3D({ preference, onBackend }: {
       }
       if (frame?.submitted) {
         // Retain depth for editor helpers and gizmos over WebGPU-owned surfaces.
-        const meshes = frame.objectIds.map(id => runtime.objects.get(id)?.children[0]);
-        const surfaces = [frame.terrain, ...meshes].filter((mesh): mesh is THREE.Mesh<THREE.BufferGeometry, THREE.Material> =>
-          mesh instanceof THREE.Mesh);
+        const roots = [frame.terrain, ...frame.objectIds.map(id => runtime.objects.get(id)?.children[0])];
+        const saved: { surface: THREE.Mesh | THREE.Line | THREE.Points; order: number; material: THREE.Material | THREE.Material[] }[] = [];
+        for (const root of roots) root?.traverseVisible(surface => {
+          if (!(surface instanceof THREE.Mesh || surface instanceof THREE.Line || surface instanceof THREE.Points)) return;
+          const { material, renderOrder } = surface;
+          saved.push({ surface, order: renderOrder, material });
+          surface.renderOrder = -Infinity;
+          surface.material = Array.isArray(material) ? material.map(depthOnly) : depthOnly(material);
+        });
         const background = scene.background;
-        const saved = surfaces.map(mesh => ({ mesh, order: mesh.renderOrder, colorWrite: mesh.material.colorWrite }));
         scene.background = null;
         renderer.setClearAlpha(0);
-        for (const mesh of surfaces) {
-          mesh.renderOrder = -Infinity;
-          mesh.material.colorWrite = false;
-        }
         try { renderer.render(scene, drawCamera); }
         finally {
-          for (const { mesh, order, colorWrite } of saved) {
-            mesh.material.colorWrite = colorWrite;
-            mesh.renderOrder = order;
+          for (const { surface, order, material } of saved) {
+            surface.material = material;
+            surface.renderOrder = order;
           }
           scene.background = background;
           renderer.setClearAlpha(1);
@@ -2335,7 +2368,6 @@ export function Viewport3D({ preference, onBackend }: {
       runtime.helperKey = "";
       // Nothing references these any more: free them rather than keeping the
       // closed project's bytes, scenes and textures for the session.
-      clearAssetCaches();
       for (const pending of textureCache.current.values()) {
         void pending.then((texture) => texture.dispose()).catch(() => undefined);
       }
@@ -2404,7 +2436,7 @@ export function Viewport3D({ preference, onBackend }: {
       const overlayRevision = overlayAsset ? assetRevision(overlayAsset, assetGenerations.get(overlayAsset.id)) : "";
       const signature = `${project.id}:${projectGeneration}:${contentSignature(object, resolution, rampKey, {
         assetRevision: overlayRevision, opacity: imagery?.opacity ?? 0,
-      }, sunVision, terrainSampleRevision(object, terrainAsset, terrainAsset && assetGenerations.get(terrainAsset.id)))}`;
+      }, sunVision, terrainSampleRevision(object, terrainAsset, terrainAsset && assetGenerations.get(terrainAsset.id)))}:${frameObject?.meshRevision ?? ""}`;
       if (group.userData.signature !== signature || group.userData.terrain !== terrain) {
         group.userData.signature = signature;
         group.userData.terrain = terrain;
@@ -2447,12 +2479,10 @@ export function Viewport3D({ preference, onBackend }: {
           }
           group.add(buildLoadingPlaceholder());
           const expected = signature;
+          const current = () => runtimeRef.current === runtime && runtime.objects.get(object.id) === group && group.userData.signature === expected;
           loadAssetScene(asset.path, readMesh, source.node)
             .then((loaded) => {
-              if (group.userData.signature !== expected) {
-                disposeTree(loaded);
-                return;
-              }
+              if (!current()) return;
               disposeChildren(group);
               group.add(loaded);
               // glTF materials are the Material preview's albedo; Solid draws
@@ -2462,6 +2492,7 @@ export function Viewport3D({ preference, onBackend }: {
               runtime.needsRender = true;
             })
             .catch((cause) => {
+              if (!current()) return;
               setProblem(
                 `Could not load ${asset.name}: ${cause instanceof Error ? cause.message : cause}`,
               );

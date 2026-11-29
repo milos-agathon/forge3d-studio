@@ -1,1 +1,2 @@
 assets/tif/*.tif filter=lfs diff=lfs merge=lfs -text
+vendor/forge3d-web/vp13-materials.patch -text whitespace=-blank-at-eol

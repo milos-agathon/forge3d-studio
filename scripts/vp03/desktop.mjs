@@ -92,9 +92,7 @@ export async function gateStudio(origin, upstream) {
       await (runtimeFile ? runtime.promise : studio.promise);
     }
     if (res.destroyed) return;
-    const proxy = request(new URL(req.url, upstream), {
-      method: req.method, headers: { ...req.headers, host: upstream.host, "accept-encoding": "identity" },
-    }, reply => {
+    const forward = reply => {
       const headers = reply.headers;
       if (tamper?.path === new URL(req.url, origin).pathname) {
         const chunks = [];
@@ -113,9 +111,25 @@ export async function gateStudio(origin, upstream) {
       }
       res.writeHead(reply.statusCode, headers);
       reply.pipe(res);
-    });
-    proxy.on("error", error => { res.writeHead(502); res.end(error.message); });
-    req.pipe(proxy);
+    };
+    function send(freshSocket) {
+      const proxy = request(new URL(req.url, upstream), {
+        method: req.method, headers: { ...req.headers, host: upstream.host, "accept-encoding": "identity" },
+        agent: freshSocket ? false : undefined,
+      }, forward);
+      proxy.once("error", error => {
+        if (res.destroyed) return;
+        if (!freshSocket && runtimeFile && req.method === "GET" && !res.headersSent && error.code === "ECONNRESET") {
+          send(true);
+          return;
+        }
+        res.writeHead(502, { "X-Studio-Upstream-Error": error.code ?? "unknown" });
+        res.end(error.message);
+      });
+      if (freshSocket) proxy.end();
+      else req.pipe(proxy);
+    }
+    send(false);
   });
   server.on("connection", socket => {
     sockets.add(socket);

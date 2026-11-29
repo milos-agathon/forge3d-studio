@@ -215,7 +215,7 @@ async function capture({ endpoint, role, fixture: fixturePath, out }) {
   let fieldObservation;
   let blockedRealms;
   try {
-    const [fixture, provenance] = await Promise.all([verifyFixture(fixturePath), verifyProvenance()]);
+    const [fixture, provenance] = await Promise.all([verifyFixture(fixturePath), verifyProvenance({ historical: true })]);
     manifest.fixture = fixture.identity;
     manifest.provenance = role === "field" ? null : provenance;
     cdp = await connectStudio(endpoint);

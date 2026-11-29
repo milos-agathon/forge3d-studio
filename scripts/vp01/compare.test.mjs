@@ -13,7 +13,7 @@ async function snapshots(t) {
   const field = join(root, "field");
   const candidate = join(root, "candidate");
   await Promise.all([mkdir(field), mkdir(candidate)]);
-  const provenance = await verifyProvenance();
+  const provenance = await verifyProvenance({ historical: true });
   const manifest = role => ({
     version: 2, role, status: "captured", runId: role, target: { id: role },
     revision: role === "field" ? FIELD_REVISION : CANDIDATE_REVISION,

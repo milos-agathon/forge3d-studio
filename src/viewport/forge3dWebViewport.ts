@@ -1,11 +1,13 @@
 import { sceneSun } from "./lighting";
-import { buildObjects, submitObjectBatches, objectMaskBatches, helperVectors, updateFaces } from "./viewportObjects";
+import { buildObjects, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
+import { loadAssetScene } from "./assets";
+import { importedPrimitives, type ImportedPrimitive } from "./gltfPrimitives";
 import { MaterialHelpers } from "./materialHelpers";
 import * as THREE from "three";
 import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage } from "@forge3d/web";
 import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, imageryOverlays, queryTerrainDataset, runtimeToStudio, terrainInput, terrainTransform,
   type RendererPreference, type TerrainTransform } from "./forge3dWebMapping";
-import { depthTieWindow, measurePixelDepth, pickSurfaces, strokeNearPixel, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
+import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
 import { hillshadePixels } from "./hillshade";
 import { cameraTarget, validateTerrainPreview, viewportTerrainBackend,
   type ViewportDimensions, type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
@@ -19,6 +21,7 @@ interface PresentedAppearance {
 }
 
 type WebModule = typeof import("@forge3d/web");
+interface ImportedDraws { draws?: ImportedPrimitive[]; error?: string }
 
 interface View {
   preference: RendererPreference;
@@ -35,6 +38,7 @@ interface View {
     skyEnabled: boolean;
   };
   editorError?: string;
+  readMesh: (path: string) => Promise<ArrayBuffer>;
 }
 
 interface UploadedTerrain {
@@ -54,9 +58,9 @@ interface SubmittedFrame {
   placement: typeof emptyTransform;
   ground?: PickSurfaces["terrain"];
   scene: ReturnType<typeof buildObjects>;
-  projected: Map<string, ReturnType<typeof projectMeshFaces>>;
+  projected: Map<DisplayedDraw, ReturnType<typeof projectMeshFaces>>;
   masks: Map<string, Promise<Uint8Array>>;
-  pixelDepths?: Map<number, Promise<number>>;
+  pixelDepths?: Map<string, Promise<number>>;
   visibleIds: string[];
   projectId: string | null;
   projectGeneration: number;
@@ -87,15 +91,6 @@ function visibleSource(frame: ViewportFrame, terrain: ViewportTerrain): Viewport
 
 // The desktop retained-dataset control exercises the same query as the viewport.
 export { queryTerrainDataset };
-
-function pickMaterials(module: WebModule) {
-  const materials = new module.MaterialCollection();
-  materials.set("default", { id:"background", baseColor:[0,0,0,1] });
-  materials.set("marker", { id:"marker", baseColor:[0,0,0,1], textures:{ emissive:{
-    width:1, height:1, format:"rgba8unorm", colorSpace:"linear", data:new Uint8Array([255,0,0,255]),
-  } } });
-  return materials.snapshot();
-}
 
 // Display mutations on the pinned facade are synchronous only outside a capture.
 // All Studio GPU reads go through this handle, including development diagnostics.
@@ -167,13 +162,14 @@ class ViewportReadback {
       try {
         if (!this.overlay && display.vectors) web.setVectorLayers(null);
         web.setLighting(dark.snapshot());
-        web.setMaterials(pickMaterials(module));
-        web.setScatterBatches(objectMaskBatches(module,submitted.scene,objectId => ground || objectId === id));
+        const maskPass = objectMaskPass(module, submitted.scene, objectId => objectId === id, ground);
+        web.setMaterials(maskPass.materials);
+        web.setScatterBatches(maskPass.batches);
         const rgba = await web.readRgba(), mask = new Uint8Array(rgba.length / 4);
         for (let i = 0; i < mask.length; i++) {
           const p = i * 4;
-          const marked = rgba[p] > rgba[p+1];
-          mask[i] = Number(id === submitted.ground?.id ? !marked && !!rgba[p+3] : marked);
+          const red = Math.max(0, rgba[p] - rgba[p + 1]);
+          mask[i] = red;
         }
         return mask;
       } finally {
@@ -191,21 +187,22 @@ class ViewportReadback {
   // Preserving their geometry, transforms and order includes the face the
   // GPU actually rasterized, even if the centre ray hits a different face.
   readPixelDepth(module: WebModule, submitted: SubmittedFrame, pixel: Pixel, depths: PixelDepthHints,
-    display: ReturnType<typeof helperVectors>, lights: LightingSnapshot) {
+    display: ReturnType<typeof helperVectors>, lights: LightingSnapshot, owner?: string) {
     return this.track(async () => {
       const web = this.#web, { camera } = submitted;
       const dark = new module.LightCollection();
       dark.setExposure(0);
       const materials = submitted.scene.materials;
-      const marker = pickMaterials(module);
-      const materialIndex = 1;
-      const batches = objectMaskBatches(module,submitted.scene,() => false);
+      const ground = owner !== undefined && owner === submitted.ground?.id;
+      const maskPass = objectMaskPass(module, submitted.scene, id => id === owner, ground);
+      const materialIndex = ground ? 2 : owner ? 0 : 1;
+      const { batches } = maskPass;
       const [x, y] = pixel;
       const offset = 4 * (y * submitted.width + x);
       try {
         web.setLighting(dark.snapshot());
         if (!this.overlay && display.vectors) web.setVectorLayers(null);
-        web.setMaterials(marker);
+        web.setMaterials(maskPass.materials);
         // The marker spans the entire sample. Its plane moves by one 24-bit
         // depth increment in the last comparison and never reaches the canvas.
         return await measurePixelDepth(depths, async depth => {
@@ -217,7 +214,10 @@ class ViewportReadback {
           try {
             web.setScatterBatches([...batches, triangle.toBatch()]);
             const rgba = await web.readRgba();
-            return rgba[offset] > rgba[offset + 1];
+            const red = rgba[offset] - rgba[offset + 1];
+            // The black marker must hide every sample of the picked object.
+            // The last visible red sample identifies its nearest depth.
+            return owner ? red <= 0 : red > 0;
           } finally { triangle.dispose(); }
         });
       } finally {
@@ -263,6 +263,7 @@ export class ForgeTerrainViewport {
   private failure?: { reason: string; inputs?: string };
   private scope?: { id: string | null; generation: number; preference: RendererPreference };
   private uploaded?: UploadedTerrain;
+  private imports = new Map<string, Map<string | null, ImportedDraws>>();
   private objects?: ReturnType<typeof buildObjects>;
   private objectsKey?: string;
   private lastEye?: THREE.Vector3Tuple;
@@ -277,6 +278,7 @@ export class ForgeTerrainViewport {
   private module?: WebModule;
   private sky?: { snapshot?: IblSnapshot; error?: string };
   private appliedSkyIntensity = 0;
+  private appliedSkyScope = false;
   private toneMapExposure?: number;
   private background?: THREE.Color;
   private drapes = new WeakMap<THREE.Texture, Map<number, DrapeLevel>>();
@@ -350,6 +352,7 @@ export class ForgeTerrainViewport {
     this.verifyUpload = false;
     this.admittedRead = undefined;
     this.appliedSkyIntensity = 0;
+    this.appliedSkyScope = false;
     this.toneMapExposure = undefined;
     this.lightKey = "";
     this.shadowFar = undefined;
@@ -377,11 +380,13 @@ export class ForgeTerrainViewport {
       const url = new URL("forge3d-web/index.js", doc.baseURI).href;
       const module: WebModule = await import(/* @vite-ignore */ url);
       if (!current()) return;
+      const { r, g, b } = new THREE.Color(0x14181b);
       const web = await module.Forge3DRuntime.create(this.canvas, {
         width, height, devicePixelRatio: 1, powerPreference: "high-performance",
         // W12 allocates full-size vector depth, colour and pick attachments.
         // A 3840 x 2160 Solid frame requires about 680 MiB before readback.
         memoryBudgetBytes: 1024 ** 3, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
+        transmissionPreview: { backgroundColor: [r, g, b], exposureScale: 2 ** .75 },
       });
       try {
         if (!current()) return;
@@ -489,6 +494,11 @@ export class ForgeTerrainViewport {
       this.scope = { id: frame.projectId, generation: frame.projectGeneration, preference };
       this.hide();
     }
+    if (projectChanged) this.imports.clear();
+    else if (this.imports.size) {
+      const revisions = new Set(frame.objects.map(object => object.meshRevision));
+      for (const key of this.imports.keys()) if (!revisions.has(key)) this.imports.delete(key);
+    }
     if (this.failure?.inputs !== undefined && this.failure.inputs !== drawInputs(view)) this.failure = undefined;
     if (this.uploaded && (projectChanged || !visibleSource(frame, this.uploaded.terrain))) {
       // The pinned runtime keeps the heightfield even after setScene(empty).
@@ -586,12 +596,41 @@ export class ForgeTerrainViewport {
     return false;
   }
 
-  private submitObjects(web: Forge3DRuntime, objects: ViewportObject[], placement: typeof emptyTransform, view: View, camera: Camera, sun: THREE.Vector3Tuple) {
+  private prepareImports(view: View, objects: ViewportObject[]) {
+    const ready = new Map<string, readonly ImportedPrimitive[]>();
+    let error: string | undefined;
+    for (const { id, kind, meshRevision } of objects) {
+      if (kind.type !== "mesh" || kind.source.type !== "gltf") continue;
+      const { asset, node } = kind.source;
+      const file = view.frame.assets.find(candidate => candidate.id === asset);
+      if (!file || !meshRevision) {
+        error ??= "Missing glTF asset · relink it in the Assets panel";
+        continue;
+      }
+      let nodes = this.imports.get(meshRevision);
+      if (!nodes) { nodes = new Map(); this.imports.set(meshRevision, nodes); }
+      let cached = nodes.get(node);
+      if (!cached) {
+        const entry: ImportedDraws = {};
+        nodes.set(node, entry);
+        cached = entry;
+        void loadAssetScene(file.path, view.readMesh, node).then(root => importedPrimitives(root, this.module!.decodePng))
+          .then(draws => { entry.draws = draws; }, cause => { entry.error = `Could not load ${file.name} · ${viewportErrorReason(cause)}`; })
+          .finally(() => { if (this.mounted && this.imports.get(meshRevision) === nodes) this.invalidate(); });
+      }
+      if (cached.draws) ready.set(id, cached.draws);
+      error ??= cached.error;
+    }
+    return { ready, error };
+  }
+
+  private submitObjects(web: Forge3DRuntime, objects: ViewportObject[], imports: ReadonlyMap<string, readonly ImportedPrimitive[]>,
+    placement: typeof emptyTransform, view: View, camera: Camera, sun: THREE.Vector3Tuple) {
     const preview = view.objectPreview;
     const list = view.frame.objects.map(o => o.id === preview?.id ? { ...o, ...preview } : o);
     const hierarchy = new Map(list.map(o => [o.id,o]));
     const eye = studioToRuntime(view.frame.camera!.eye, placement);
-    const key = JSON.stringify([view.frame.projectId, view.frame.projectGeneration, objects.map(o => o.id), list, placement.translation, placement.scale,
+    const key = JSON.stringify([view.frame.projectId, view.frame.projectGeneration, objects.map(o => [o.id, imports.has(o.id)]), list, placement.translation, placement.scale,
       view.frame.settings.mode, view.frame.settings.exposure, objects.map(o => {
         const group = view.editor?.objects.get(o.id);
         group?.updateWorldMatrix(true,false);
@@ -600,22 +639,36 @@ export class ForgeTerrainViewport {
     const changed = key !== this.objectsKey;
     if (changed) {
       const scene = buildObjects(this.module!, objects.map(o => hierarchy.get(o.id)!), hierarchy, placement,
-        view.clay, view.frame.settings, view.editor?.objects);
+        view.clay, view.frame.settings, view.editor?.objects, imports);
       this.objects = scene;
       this.objectsKey = key;
       this.icons = helperVectors(this.module!, scene.records, new Map());
       this.boxKey = undefined;
     }
     const scene = this.objects!;
+    const forward = camera.forward;
     const moved = !this.lastEye?.every((v,i) => v === eye[i]);
-    const facesChanged = (changed || moved) && updateFaces(scene, eye);
     this.lastEye = eye;
     const projection = camera.viewProjectionMatrix(web.width/web.height);
-    const projectionKey = [...projection,...sun].join(",");
+    const projectionKey = [web.width, web.height, ...projection, ...sun].join(",");
+    const facesChanged = (changed || moved) && updateFaces(scene, eye);
     if (changed || facesChanged || this.batchProjection !== projectionKey) {
+      const rasterChanged = (changed || this.batchProjection !== projectionKey) && updateRasterPrimitives(scene, camera, web);
       const frustum = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().fromArray(projection),THREE.WebGPUCoordinateSystem);
-      const records = [...scene.records.values()].filter(r => r.surface?.geometry.index?.count && frustum.intersectsBox(r.bounds));
-      if (changed || facesChanged || records.length !== scene.drawn.length || records.some((r,i) => r !== scene.drawn[i])
+      const records = [...scene.records.values()].flatMap(record => record.draws)
+        .filter(draw => draw.surface.geometry.index?.count && (draw.imported?.thin || frustum.intersectsBox(draw.bounds)));
+      const layer = ({ scatter: { material } }: DisplayedDraw) =>
+        (material.transmissionFactor ?? 0) > 0 ? 1 : material.alphaMode === "blend" ? 2 : 0;
+      const transparent = records.filter(draw => layer(draw) !== 0);
+      if (transparent.length) {
+        const center = new THREE.Vector3(), direction = new THREE.Vector3(...forward);
+        const ordered = transparent.map(draw => ({ draw,
+          layer: layer(draw),
+          depth: (draw.sortCenter ? center.fromArray(draw.sortCenter) : draw.bounds.getCenter(center)).dot(direction) }));
+        ordered.sort((a, b) => a.layer - b.layer || b.depth - a.depth);
+        records.splice(0, records.length, ...records.filter(draw => layer(draw) === 0), ...ordered.map(item => item.draw));
+      }
+      if (changed || facesChanged || rasterChanged || records.length !== scene.drawn.length || records.some((r,i) => r !== scene.drawn[i])
           || this.paletteSun !== sun.join(",")) {
         submitObjectBatches(this.module!, scene, records, sun);
         web.setMaterials(scene.materials);
@@ -709,7 +762,9 @@ export class ForgeTerrainViewport {
     const drape: THREE.Texture<HTMLImageElement> | undefined = material ? mesh?.userData.drape : undefined;
     const level = drape && editor && mesh ? this.drapeLevel(view.projectionCamera, dimensions, mesh, drape.image) : 0;
     const decoded = drape ? this.drapes.get(drape)?.get(level) : undefined;
-    const skyIntensity = material && (terrain || objects.some(o => o.kind.type === "mesh")) && (editor?.skyEnabled ?? true) ? settings.studioSkyIntensity : 0;
+    const claySky = !material && objects.some(o => o.kind.type === "mesh" && o.kind.source.type === "gltf");
+    const needsSky = claySky || (material && (terrain || objects.some(o => o.kind.type === "mesh")));
+    const skyIntensity = needsSky && (editor?.skyEnabled ?? true) ? settings.studioSkyIntensity : 0;
     try {
       const appearanceError = decoded?.error ?? (skyIntensity ? this.sky?.error : undefined);
       if (appearanceError) throw new Error(appearanceError);
@@ -736,15 +791,19 @@ export class ForgeTerrainViewport {
       }
 
       const appliedSky = !waiting && !previewError ? skyIntensity : 0;
-      if (appliedSky !== this.appliedSkyIntensity) {
-        web.setIbl(appliedSky && this.sky?.snapshot ? { ...this.sky.snapshot, intensity: appliedSky } : null);
+      const scopeSky = !!appliedSky && claySky;
+      if (appliedSky !== this.appliedSkyIntensity || scopeSky !== this.appliedSkyScope) {
+        web.setIbl(appliedSky && this.sky?.snapshot
+          ? { ...this.sky.snapshot, intensity: appliedSky, onlyOptedInMaterials: scopeSky } : null);
         this.appliedSkyIntensity = appliedSky;
+        this.appliedSkyScope = scopeSky;
       }
       // Apply the project's Material exposure after combining reflected and
       // emitted light. Emission textures then retain the authored linear range.
-      const toneMapExposure = material ? Math.log2(settings.exposure) - .75 : undefined;
+      const toneMapExposure = material ? Math.log2(settings.exposure) : undefined;
       if (toneMapExposure !== this.toneMapExposure) {
-        web.setPostFx(toneMapExposure === undefined ? null : [{ kind:"tonemap", operator:"aces", exposure:toneMapExposure }]);
+        web.setPostFx(toneMapExposure === undefined ? null :
+          [{ kind: "tonemap", operator: "aces-fitted", exposure: toneMapExposure }]);
         this.toneMapExposure = toneMapExposure;
       }
       // Rebase object-only frames near the camera before packing float transforms.
@@ -802,7 +861,10 @@ export class ForgeTerrainViewport {
         camera.near, camera.far, transform.translation, transform.scale);
       this.setCamera(web, input);
       const frameCamera = new this.module!.Camera(input);
-      this.submitObjects(web, objects, transform, view, frameCamera, sun.direction);
+      const { ready: imports, error: importError } = this.prepareImports(view, objects);
+      const displayed = objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
+      this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
+      previewError ??= importError;
       this.setBoxes(view.editor ? [] : view.selection, presentedTerrain);
       if (!this.render(frameCamera, presentedTerrain)) {
         this.hide();
@@ -838,7 +900,7 @@ export class ForgeTerrainViewport {
       this.presentedAppearance = { skyIntensity: this.appliedSkyIntensity,
         drape: image && { width: image.width, height: image.height, level, settled: image === decoded?.image } };
       this.report(status, previewError);
-      return { submitted: true, terrain: presentedTerrain && mesh, objectIds: objects.map(o => o.id) };
+      return { submitted: true, terrain: presentedTerrain && mesh, objectIds: displayed.map(o => o.id) };
     } catch (error) {
       const reason = viewportErrorReason(error);
       const deviceFailure = error && typeof error === "object" && "code" in error &&
@@ -921,57 +983,94 @@ export class ForgeTerrainViewport {
       }
       return { hit, visibleIds, revision: sequence };
     };
-    const candidates: { hit: StudioHit; hints?: PixelDepthHints }[] = [];
-    const collect = (surfaces: PickSurfaces, faces: ReturnType<typeof projectMeshFaces>) => {
+    const candidates: { hit: StudioHit; hints?: PixelDepthHints; selective?: boolean }[] = [];
+    const collect = (surfaces: PickSurfaces, faces: ReturnType<typeof projectMeshFaces>, selective = false) => {
       const pick = pickSurfaces(camera, submitted, pixel, placement, surfaces, sequence, faces);
       if ("hit" in pick) {
-        if (pick.hit) candidates.push({ hit: pick.hit });
+        if (pick.hit) candidates.push({ hit: pick.hit, selective });
       } else {
-        if (pick.mesh) candidates.push({ hit: pick.mesh, hints: pick.meshDepths });
+        if (pick.mesh) candidates.push({ hit: pick.mesh, hints: pick.meshDepths, selective });
         if (pick.terrain) candidates.push({ hit: pick.terrain, hints: pick.terrainDepths });
       }
     };
     if (submitted.ground) collect({ terrain: submitted.ground }, []);
-    for (const record of scene.drawn) {
-      const surface = record.surface!, id = record.object.id;
-      let faces = submitted.projected.get(id);
+    for (const draw of scene.drawn) {
+      const { surface } = draw;
+      let faces = submitted.projected.get(draw);
       if (!faces) {
         faces = projectMeshFaces(camera, submitted, surface.geometry);
-        submitted.projected.set(id,faces);
+        submitted.projected.set(draw,faces);
       }
-      collect({ mesh: surface }, faces);
+      const mode = draw.scatter.material.alphaMode;
+      collect({ mesh: surface }, faces, mode === "mask" || mode === "blend");
     }
     candidates.sort((a,b) => a.hit.distance - b.hit.distance);
     const depthOf = (hit: StudioHit) => camera.worldToScreen(studioToRuntime(hit.worldPosition,placement),submitted)!.depth;
-    const ambiguous = candidates.some(c => c.hints) || (candidates.length > 1 &&
+    const selective = candidates.some(c => c.selective);
+    const ambiguous = selective || candidates.some(c => c.hints) || (candidates.length > 1 &&
       Math.abs(depthOf(candidates[0].hit) - depthOf(candidates[1].hit)) <= depthTieWindow(24));
+    const authoredOwners = new Set(scene.drawn.filter(draw => draw.imported).map(draw => draw.object.id));
+    const compareOwners = ambiguous && candidates.some(c => authoredOwners.has(c.hit.id)) &&
+      new Set(candidates.map(c => c.hit.id)).size > 1;
     const index = pixel[1] * submitted.width + pixel[0];
     const display = this.display!, readback = this.readback!, lights = this.lights!.snapshot();
     let nearest: StudioHit | null = null;
+    const visible: { hit: StudioHit; depth: number; coverage: number; measured?: number }[] = [];
+    const visited = new Set<string>();
     try {
       for (const { hit, hints } of candidates) {
         if (this.submitted !== submitted) return;
+        if (visited.has(hit.id)) continue;
+        visited.add(hit.id);
+        let coverage = 255;
         if (ambiguous) {
           let mask = submitted.masks.get(hit.id);
           if (!mask) {
             mask = readback.readObjectMask(this.module!, hit.id, submitted, lights, display);
             submitted.masks.set(hit.id, mask);
           }
-          if (!(await mask)[index]) continue;
+          coverage = (await mask)[index];
+          if (!coverage) continue;
         }
-        nearest = hit;
-        if (hints) {
+        const mesh = hit.kind !== "terrain";
+        const selectiveOwner = mesh && candidates.some(entry => entry.selective && entry.hit.id === hit.id);
+        let measured: number | undefined;
+        if (hints || selectiveOwner || compareOwners) {
+          const owner = compareOwners || (mesh && authoredOwners.has(hit.id)) ? hit.id : undefined;
+          const key = `${index}:${owner ?? ""}`;
           const depths = submitted.pixelDepths ??= new Map();
-          let depth = depths.get(index);
+          let depth = depths.get(key);
           if (!depth) {
-            depth = readback.readPixelDepth(this.module!, submitted, pixel, hints, display, lights);
-            depths.set(index,depth);
+            const predictions = candidates.flatMap(entry => [depthOf(entry.hit), ...entry.hints?.hints ?? []]);
+            depth = readback.readPixelDepth(this.module!, submitted, pixel,
+              hints ?? { minimum: Math.min(...predictions), maximum: Math.max(...predictions), hints: predictions },
+              display, lights, owner);
+            depths.set(key, depth);
           }
-          const pos = camera.screenToWorld(pixel[0]+.5, pixel[1]+.5, await depth, submitted);
+          measured = await depth;
+        }
+        // The CPU intersections seed the probes. Several faces can share one
+        // UUID, so only the nearest contributing depth can order visible owners.
+        visible.push({ hit, depth: measured ?? depthOf(hit), coverage, measured });
+        if (!compareOwners) break;
+      }
+      if (visible.length) {
+        const minimum = visible.reduce((depth, face) => Math.min(depth, face.depth), Infinity);
+        const tied = visible.filter(face => face.depth <= minimum + depthTieWindow(24));
+        const { hit, measured } = tied.reduce((best, face) => face.coverage > best.coverage ? face : best);
+        nearest = hit;
+        if (measured !== undefined) {
+          let precise: THREE.Vector3Tuple | undefined;
+          if (authoredOwners.size) {
+            const surface = hit.kind === "terrain" && submitted.ground
+              ? { terrain: submitted.ground.grid }
+              : { meshes: scene.drawn.filter(draw => draw.object.id === hit.id).map(draw => draw.surface.geometry) };
+            precise = surfacePositionAtDepth(camera, submitted, pixel, surface, measured);
+          }
+          const pos = precise ?? camera.screenToWorld(pixel[0]+.5, pixel[1]+.5, measured, submitted);
           nearest = { ...hit, worldPosition: runtimeToStudio(pos,placement),
             distance: new THREE.Vector3(...pos).distanceTo(new THREE.Vector3(...camera.position)) * placement.scale };
         }
-        break;
       }
       if (this.submitted !== submitted) return;
       if ([...scene.records.values()].some(o => o.segments.some(s => strokeNearPixel(camera, submitted, s, pixel)))) {
@@ -986,7 +1085,7 @@ export class ForgeTerrainViewport {
       return result(nearest);
     } catch (error) {
       submitted.masks.clear();
-      submitted.pixelDepths?.delete(index);
+      submitted.pixelDepths?.clear();
       if (this.submitted === submitted) console.warn("Could not resolve viewport pick", error);
     }
   }
@@ -997,10 +1096,40 @@ export class ForgeTerrainViewport {
   get diagnosticSubmission() {
     if (!this.submitted) return;
     const { sequence, projectId, projectGeneration, width, height, visibleIds, terrain, camera, placement } = this.submitted;
-    const slots = new Map(this.submitted.scene.materials.materials.map(m => [m.index,m.material]));
-    const objects = [...this.submitted.scene.records.values()].map(o => {
-      const material = o.scatter?.material;
-      return { id: o.object.id, kind: o.object.kind.type, triangles: (o.surface?.geometry.index?.count ?? 0) / 3,
+    const { scene } = this.submitted;
+    const slots = new Map(scene.materials.materials.map(m => [m.index,m.material]));
+    const objects = [...scene.records.values()].map(o => {
+      const material = o.draws[0]?.scatter.material;
+      const draws = o.draws.map(draw => {
+        const slot = scene.drawSlots.get(draw);
+        const submitted = slot === undefined ? undefined : slots.get(slot);
+        const authored = draw.scatter.material;
+        const uv = draw.surface.geometry.getAttribute("uv");
+        const texture = submitted?.textures.baseColor;
+        return { ...draw.imported, triangles: (draw.surface.geometry.index?.count ?? 0) / 3,
+          submitted: slot !== undefined, bounds: draw.bounds, slot, material: authored.id,
+          alphaMode: authored.alphaMode, alphaCutoff: authored.alphaCutoff, doubleSided: authored.doubleSided,
+          submittedMaterial: submitted && { id: submitted.id, alphaMode: submitted.alphaMode, alphaCutoff: submitted.alphaCutoff,
+            doubleSided: submitted.doubleSided, baseColor: submitted.baseColor, roughness: submitted.roughness, metallic: submitted.metallic,
+            clearcoat: submitted.clearcoat, clearcoatRoughness: submitted.clearcoatRoughness,
+            specularFactor: submitted.specularFactor,
+            specularColorFactor: submitted.specularColorFactor,
+            ior: submitted.ior,
+            transmissionFactor: submitted.transmissionFactor,
+            sheenColorFactor: submitted.sheenColorFactor, sheenRoughness: submitted.sheenRoughness,
+            iridescenceFactor: submitted.iridescenceFactor, iridescenceIor: submitted.iridescenceIor,
+            iridescenceThicknessRange: submitted.iridescenceThicknessRange, anisotropy: submitted.anisotropy,
+            anisotropyRotation: submitted.anisotropyRotation, thicknessFactor: submitted.thicknessFactor,
+            attenuationColor: submitted.attenuationColor, attenuationDistance: submitted.attenuationDistance,
+            baseColorTexture: texture && { width: texture.width, height: texture.height, colorSpace: texture.colorSpace },
+            sampler: texture && (submitted.textures.samplers?.baseColor ?? submitted.textures.sampler),
+            samplers: submitted.textures.samplers },
+          uvCount: uv?.count ?? 0, firstUvs: uv && Array.from(uv.array.slice(0, 8)),
+          firstTextureUvs: Object.fromEntries(Object.entries(draw.surface.geometry.attributes)
+            .filter(([name]) => name.startsWith("uv") && name !== "uv")
+            .map(([name, attribute]) => [name, Array.from(attribute.array.slice(0, 8))])) };
+      });
+      return { id: o.object.id, kind: o.object.kind.type, triangles: draws.reduce((count, draw) => count + draw.triangles, 0), draws,
         segments: o.segments.length, bounds: o.bounds, material: material?.baseColor,
         roughness: material?.roughness, metallic: material?.metallic };
     });

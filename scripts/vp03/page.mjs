@@ -6,6 +6,19 @@ export function installProbe(config, observeStartup, observeContexts) {
   performance.setResourceTimingBufferSize(2000);
   localStorage.setItem("studio.viewport.mapGrid", "0");
   const probe = window.__vp03 = { runId: config.runId, ground: config.ground, runtimes: [], ipc: [], pickers: [] };
+  // WebView2 can suppress native confirm dialogs in an automated window.
+  // Answer the unsaved-changes prompt only for this probe's temporary projects.
+  const confirm = window.confirm.bind(window);
+  window.confirm = message => {
+    const fixture = /^"([^"]+)" has unsaved changes\. Continue and (start a new project|open another project|close the project)\?$/.exec(message);
+    const galleryClose = fixture?.[1] === probe.confirmGalleryClose && fixture?.[2] === "close the project";
+    if (!fixture || (!/^VP-(?:01|03) /.test(fixture[1]) && !galleryClose)) {
+      return confirm(message);
+    }
+    if (galleryClose) delete probe.confirmGalleryClose;
+    (probe.confirmations ??= []).push(message);
+    return true;
+  };
   const diagnostic = () => window.forge3dViewportDiagnostics?.();
   const records = new WeakMap();
   const liveFacades = new Map();
@@ -184,6 +197,20 @@ export function installProbe(config, observeStartup, observeContexts) {
       record.realTextureLimit = real.maxTextureDimension2D;
       return probe.terrainLimit === undefined ? real : { ...real, maxTextureDimension2D: probe.terrainLimit };
     };
+    const setVectorLayers = Forge3DRuntime.prototype.setVectorLayers;
+    Forge3DRuntime.prototype.setVectorLayers = function (input, ...args) {
+      const record = records.get(this);
+      if (record && (record.memoryOptions || probe.terrainBudgetCalibration) && input) {
+        const layers = (input.snapshot?.() ?? input).layers;
+        // The terrain budget is deliberately smaller than the vector atlas.
+        // Keep the slider's selection outline out of that terrain-only test.
+        if (layers?.length && layers.every(layer => layer.name === "Studio helpers")) {
+          record.suppressedHelperLayers = (record.suppressedHelperLayers ?? 0) + layers.length;
+          input = null;
+        }
+      }
+      return setVectorLayers.call(this, input, ...args);
+    };
     // Observe the actual WASM input, downstream of facade hooks and any
     // queued upload. Comparing the facade's arguments can miss substitutions.
     const setTerrain = NativeRuntime.prototype.setTerrain;
@@ -323,13 +350,16 @@ export function installProbe(config, observeStartup, observeContexts) {
       slopeRadians: Math.atan(Math.hypot(derivativeX, derivativeZ)), aspectRadians: (aspect + 2 * Math.PI) % (2 * Math.PI) };
   }
   const groundSpan = preview => preview.spanXz.map(side => side * (preview.spanMetresPerUnit ?? 1));
-  function expectedCamera(camera, node, terrain) {
-    if (!camera || !node || !terrain) return null;
+  function expectedCamera(camera, node, terrain, dimensions) {
+    if (!camera || !node || !terrain || !dimensions) return null;
     const scale = 12 * node.scale[0] / Math.max(...groundSpan(terrain.preview));
     const toGround = point => point.map((value, axis) => (value - node.translation[axis]) / scale);
     const aim = camera.aim.orbitTarget ?? camera.eye.map((value, axis) => value + camera.aim.forward[axis]);
+    const { width, height, cssWidth, cssHeight } = dimensions;
+    const verticalScale = Math.max(1, (height / width) / (cssHeight / cssWidth));
+    const fovYDegrees = 360 / Math.PI * Math.atan(verticalScale * Math.tan(camera.fovYDegrees * Math.PI / 360));
     return { position: toGround(camera.eye), target: toGround(aim), up: camera.up,
-      fovYDegrees: camera.fovYDegrees, near: camera.near / scale, far: camera.far / scale };
+      fovYDegrees, near: camera.near / scale, far: camera.far / scale };
   }
   function sampleQuery(d, point) {
     queriedDataset = undefined;
@@ -431,7 +461,7 @@ export function installProbe(config, observeStartup, observeContexts) {
       offCenter: { point: config.offCenter, ...offCenter, gridQuery: gridQuery(submittedNode, submittedGrid, config.offCenter) },
       lastUpload: record?.uploads.at(-1),
       runtimeCamera: successfulFrame?.camera,
-      expectedCamera: expectedCamera(d?.frame.camera, submittedNode, submittedGrid),
+      expectedCamera: expectedCamera(d?.frame.camera, submittedNode, submittedGrid, d?.frame.dimensions),
       runtimeShadows: record?.shadows,
       runtime: record?.id,
       context: record?.context,
