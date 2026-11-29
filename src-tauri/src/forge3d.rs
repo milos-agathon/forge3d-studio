@@ -636,6 +636,26 @@ pub(crate) fn resolve_bundled(relative: &str) -> Option<PathBuf> {
 
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Start one one-shot action script.
+///
+/// The script is written to the same owner-only temp directory the probe uses
+/// and run as a file, not `python -c`: `-c` puts the current directory first on
+/// `sys.path`, so a Studio launched inside an unbuilt engine checkout would
+/// import that checkout and fail with `No module named 'forge3d._forge3d'`
+/// even though the probe (and therefore the status chip) validated the
+/// installed wheel.
+fn action_command(engine: &EngineStatus, script: &TempScript, args: &[String]) -> Command {
+    let mut command = Command::new(engine.python.as_str());
+    command
+        .arg(script.path())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_python_command(&mut command, engine.python_path.as_deref());
+    command
+}
+
 /// Run a one-shot Python script with a deadline.
 ///
 /// `Command::output()` has no timeout, so a hung interpreter leaves the caller
@@ -649,15 +669,8 @@ fn run_script(
     timeout: Duration,
 ) -> Result<(String, String), String> {
     let python = engine.python.as_str();
-    let mut command = Command::new(python);
-    command
-        .arg("-c")
-        .arg(script)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_python_command(&mut command, engine.python_path.as_deref());
+    let source = temp_script(script)?;
+    let mut command = action_command(engine, &source, args);
 
     let mut child = command
         .spawn()
@@ -1644,25 +1657,31 @@ pub(crate) fn configure_python_command(command: &mut Command, python_path: Optio
     }
 }
 
-struct ProbeScript(PathBuf);
+/// An owner-only temporary directory holding one one-shot Python script.
+///
+/// The engine probe and every action script run from a file in here, never
+/// `python -c`. A file puts this directory first on `sys.path` instead of the
+/// directory Studio was launched from, so a Studio started inside an unbuilt
+/// engine checkout still imports the package the probe validated.
+struct TempScript(PathBuf);
 
-impl ProbeScript {
+impl TempScript {
     fn path(&self) -> PathBuf {
-        self.0.join("engine_probe.py")
+        self.0.join("engine_script.py")
     }
 }
 
-impl Drop for ProbeScript {
+impl Drop for TempScript {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn probe_script(source: &str) -> Result<ProbeScript, String> {
+fn temp_script(source: &str) -> Result<TempScript, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let directory = std::env::temp_dir().join(format!(
-        "forge3d-studio-probe-{}-{sequence}",
+        "forge3d-studio-python-{}-{sequence}",
         std::process::id()
     ));
     let mut builder = std::fs::DirBuilder::new();
@@ -1674,7 +1693,7 @@ fn probe_script(source: &str) -> Result<ProbeScript, String> {
     builder
         .create(&directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
-    let script = ProbeScript(directory);
+    let script = TempScript(directory);
     let path = script.path();
     std::fs::write(&path, source)
         .map_err(|error| format!("could not write {}: {error}", path.display()))?;
@@ -1690,9 +1709,22 @@ fn probe_interpreter_with_script(
     python_path: Option<&str>,
     source: &str,
 ) -> Result<EngineStatus, String> {
-    let script = probe_script(source)?;
+    probe_interpreter_with_args(python, python_path, source, &[])
+}
+
+/// Probe with interpreter flags in front of the script.
+///
+/// Production passes none. The engine tests pass `-S` so a developer's own
+/// site-packages cannot satisfy an import the fixture deliberately removed.
+fn probe_interpreter_with_args(
+    python: &str,
+    python_path: Option<&str>,
+    source: &str,
+    python_args: &[&str],
+) -> Result<EngineStatus, String> {
+    let script = temp_script(source)?;
     let mut command = Command::new(python);
-    command.arg(script.path());
+    command.args(python_args).arg(script.path());
     configure_python_command(&mut command, python_path);
     let mut child = command
         .stdin(Stdio::null())
@@ -1906,21 +1938,42 @@ mod tests {
     }
 
     #[test]
-    fn probe_script_directory_is_removed_on_drop() {
-        let script = super::probe_script(super::PROBE_SCRIPT).expect("probe script");
+    fn script_directory_is_owner_only_and_removed_on_drop() {
+        let script = super::temp_script(super::PROBE_SCRIPT).expect("script file");
         let directory = script.0.clone();
         assert!(directory.is_dir());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&directory)
-                .expect("probe directory metadata")
+                .expect("script directory metadata")
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o700);
         }
         drop(script);
         assert!(!directory.exists());
+    }
+
+    /// The interpreter the engine would pick, proven to actually run.
+    ///
+    /// `PATH python3` is the Windows Store alias on some installs, so a test
+    /// must not hardcode it: ask Studio's own candidate list and keep the
+    /// first one that answers.
+    fn studio_python() -> String {
+        let mut tried = Vec::new();
+        for (_, candidate) in super::labeled_interpreter_candidates() {
+            let runs = std::process::Command::new(&candidate)
+                .args(["-S", "-c", "print(1)"])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if runs {
+                return candidate;
+            }
+            tried.push(candidate);
+        }
+        panic!("no Python interpreter answered: {tried:?}");
     }
 
     #[test]
@@ -1967,19 +2020,26 @@ mod tests {
             Some(installed.to_string_lossy().into_owned()),
         );
         assert_eq!(candidates.len(), 2);
-        let broken = super::probe_interpreter_with_script(
-            "python3",
+        // `-S` keeps the developer's own site-packages out of the fixture: this
+        // test is about what the fake checkout/installed pair can import, and a
+        // real Rasterio or Pillow on the machine must not satisfy an import the
+        // fixture deliberately removed.
+        let python = studio_python();
+        let broken = super::probe_interpreter_with_args(
+            &python,
             candidates[0].as_deref(),
             super::PROBE_SCRIPT,
+            &["-S"],
         )
         .expect("checkout probe runs");
         assert!(!broken.available);
         assert!(broken.detail.contains("native module"), "{}", broken.detail);
 
-        let working = super::probe_interpreter_with_script(
-            "python3",
+        let working = super::probe_interpreter_with_args(
+            &python,
             candidates[1].as_deref(),
             super::PROBE_SCRIPT,
+            &["-S"],
         )
         .expect("installed probe runs");
         assert!(working.available, "{}", working.detail);
@@ -1989,10 +2049,11 @@ mod tests {
         );
 
         std::fs::write(installed.join("rasterio/__init__.py"), "").unwrap();
-        let incomplete = super::probe_interpreter_with_script(
-            "python3",
+        let incomplete = super::probe_interpreter_with_args(
+            &python,
             candidates[1].as_deref(),
             super::PROBE_SCRIPT,
+            &["-S"],
         )
         .expect("incomplete Rasterio probe runs");
         assert!(!incomplete.available);
@@ -2011,17 +2072,19 @@ mod tests {
             "__version__ = '1.52.0'\ndef sun_position(*args): pass\n",
         )
         .unwrap();
-        let solar = super::probe_interpreter_with_script(
-            "python3",
+        let solar = super::probe_interpreter_with_args(
+            &python,
             candidates[1].as_deref(),
             super::SOLAR_PROBE_SCRIPT,
+            &["-S"],
         )
         .expect("solar probe runs");
         assert!(solar.available, "{}", solar.detail);
-        let render = super::probe_interpreter_with_script(
-            "python3",
+        let render = super::probe_interpreter_with_args(
+            &python,
             candidates[1].as_deref(),
             super::PROBE_SCRIPT,
+            &["-S"],
         )
         .expect("render probe runs");
         assert!(!render.available);
@@ -2029,6 +2092,75 @@ mod tests {
             render.detail.contains("rasterio and Pillow"),
             "{}",
             render.detail
+        );
+    }
+
+    /// An action must import the package the probe validated, even when Studio
+    /// was launched inside an unbuilt engine checkout.
+    ///
+    /// `python -c` puts the launch directory first on `sys.path`, so the solar
+    /// action picked up the checkout's `forge3d/` (no native extension) and
+    /// failed with `No module named 'forge3d._forge3d'` while the probe — which
+    /// runs a script file — reported the installed wheel as ready.
+    #[test]
+    fn an_action_imports_the_probed_package_from_an_unbuilt_launch_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "forge3d-studio-action-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = TempDir(root.clone());
+        let checkout = root.join("checkout/python");
+        let installed = root.join("installed");
+        std::fs::create_dir_all(checkout.join("forge3d")).unwrap();
+        std::fs::create_dir_all(installed.join("forge3d")).unwrap();
+        // The checkout is on the launch directory but has no native module, so
+        // importing it is what used to fail.
+        std::fs::write(
+            checkout.join("forge3d/__init__.py"),
+            "__version__ = '1.52.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            installed.join("forge3d/__init__.py"),
+            "__version__ = '1.52.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            installed.join("forge3d/_forge3d.py"),
+            "class TerrainRenderer: pass\n",
+        )
+        .unwrap();
+
+        let python = studio_python();
+        let status = super::engine_status_from_probe(
+            &python,
+            Some(installed.to_string_lossy().into_owned()),
+            &serde_json::json!({"ok": true, "version": "1.52.0", "detail": "engine ready"}),
+        );
+        assert!(status.available);
+
+        const IMPORT_ACTION: &str = "import json, sys\nimport forge3d\nimport forge3d._forge3d\nprint(json.dumps({'ok': True, 'file': forge3d.__file__, 'path0': sys.path[0]}))\n";
+        let script = super::temp_script(IMPORT_ACTION).expect("action script");
+        let mut command = super::action_command(&status, &script, &[]);
+        command.current_dir(&checkout);
+        let output = command.output().expect("action runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            reply.contains(&installed.to_string_lossy().into_owned()),
+            "the action imported the launch directory instead: {reply}"
+        );
+        assert!(
+            !reply.contains(&checkout.to_string_lossy().into_owned()),
+            "the action imported the unbuilt checkout: {reply}"
         );
     }
 
