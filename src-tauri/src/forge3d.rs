@@ -2143,7 +2143,8 @@ mod tests {
         );
         assert!(status.available);
 
-        const IMPORT_ACTION: &str = "import json, sys\nimport forge3d\nimport forge3d._forge3d\nprint(json.dumps({'ok': True, 'file': forge3d.__file__, 'path0': sys.path[0]}))\n";
+        const IMPORT_ACTION: &str =
+            "import json\nimport forge3d._forge3d\nprint(json.dumps(forge3d.__file__))\n";
         let script = super::temp_script(IMPORT_ACTION).expect("action script");
         let mut command = super::action_command(&status, &script, &[]);
         command.current_dir(&checkout);
@@ -2153,15 +2154,9 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let reply = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            reply.contains(&installed.to_string_lossy().into_owned()),
-            "the action imported the launch directory instead: {reply}"
-        );
-        assert!(
-            !reply.contains(&checkout.to_string_lossy().into_owned()),
-            "the action imported the unbuilt checkout: {reply}"
-        );
+        let imported: PathBuf = serde_json::from_slice(&output.stdout)
+            .expect("action reports the imported package path");
+        assert_eq!(imported, installed.join("forge3d").join("__init__.py"));
     }
 
     #[test]
