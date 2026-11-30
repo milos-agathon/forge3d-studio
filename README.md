@@ -281,8 +281,25 @@ They check the sky HDR is a valid Radiance file, the denoise colour-space
 helpers, the remote-DEM range-read previews, the `RenderSettings` payload
 contract against the shell, and — end to end — that imported glTF meshes land
 in the Rendered still at the viewport camera's aim. Tests that need a
-terrain-safe GPU skip when no hardware adapter is present. CI runs the same
-command against the pinned engine above.
+terrain-safe GPU skip when no hardware adapter is present.
+
+CI runs the same command against the pinned engine above on a hosted runner,
+which skips the render tests. Mesh and render regressions therefore need the
+**Trusted GPU** lane (`.github/workflows/studio-tauri.yml`,
+`studio-python-gpu`): a Windows runner labelled
+`self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia` that runs the whole suite
+with `FORGE3D_TESSELLA_REQUIRED_GPU=1`, so a missing adapter fails instead of
+skipping. It never runs fork PR code; on the maintainer's machine the same run
+is:
+
+```bash
+GITHUB_ACTIONS=true FORGE3D_TESSELLA_REQUIRED_GPU=1 FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN=1 \
+  .venv/bin/python -m pytest tests/ -q
+```
+
+Until a runner is registered for the repository that lane has no machine to
+queue on, so the merge gate is a maintainer-approved run of the reviewed SHA
+with a fresh per-job environment, recorded on the pull request.
 
 ## Viewport controls
 

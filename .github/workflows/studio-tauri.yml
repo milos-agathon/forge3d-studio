@@ -103,6 +103,8 @@ jobs:
     # main pushes are trusted; fork authors can still use the hosted checks.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
+    # A render lane that hangs must fail, not sit for the six-hour default.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:

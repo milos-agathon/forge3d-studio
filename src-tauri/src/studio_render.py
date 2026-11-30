@@ -944,16 +944,9 @@ class StudioRenderer:
                 },
             },
         }
-        clouds = quality.get("clouds") or {}
-        if bool(clouds.get("enabled", False)):
-            studio_settings["clouds"] = {
-                "enabled": True,
-                "shadows_enabled": bool(clouds.get("shadowsEnabled", True)),
-                "coverage": float(clouds.get("coverage", 0.5)),
-                "density": float(clouds.get("density", 0.5)),
-                "shadow_strength": float(clouds.get("shadowStrength", 0.35)),
-                "quality": str(clouds.get("quality", "medium")),
-            }
+        clouds = cloud_recipe_settings(quality.get("clouds"))
+        if clouds is not None:
+            studio_settings["clouds"] = clouds
         if fog_settings is not None:
             studio_settings["fog"] = _settings_mapping(fog_settings)
         if sun_visibility is not None:
@@ -2274,29 +2267,42 @@ def vector_label_plan(
     return layer, plan
 
 
-def cloud_settings(payload) -> Optional[Any]:
-    """The engine's cloud settings from the request, or None when off.
+def cloud_recipe_settings(payload) -> Optional[Dict[str, Any]]:
+    """The clouds block the MapScene recipe receives, or None when off.
 
-    The clouds are the engine's own (`CloudSettings`): a coverage, a density
-    and a shadow strength that the quality path composites into the terrain's
-    direct sun.
+    One mapping for both consumers: the still's `studio_settings["clouds"]` and
+    the engine's `CloudSettings` (see :func:`cloud_settings`). Keeping a second
+    literal mapping in the still is how a density/shadow-strength swap shipped
+    green once already.
     """
     if not isinstance(payload, dict):
         return None
-    from forge3d.terrain_params import CloudSettings
-
     enabled = bool(payload.get("enabled", False))
     shadows = bool(payload.get("shadowsEnabled", enabled))
     if not enabled and not shadows:
         return None
-    return CloudSettings(
-        enabled=enabled,
-        shadows_enabled=shadows,
-        coverage=float(payload.get("coverage", 0.5)),
-        density=float(payload.get("density", 0.5)),
-        shadow_strength=float(payload.get("shadowStrength", 0.35)),
-        quality=str(payload.get("quality", "medium")),
-    )
+    return {
+        "enabled": enabled,
+        "shadows_enabled": shadows,
+        "coverage": float(payload.get("coverage", 0.5)),
+        "density": float(payload.get("density", 0.5)),
+        "shadow_strength": float(payload.get("shadowStrength", 0.35)),
+        "quality": str(payload.get("quality", "medium")),
+    }
+
+
+def cloud_settings(payload) -> Optional[Any]:
+    """The engine's cloud settings from the request, or None when off.
+
+    Built from :func:`cloud_recipe_settings`, so the recipe path and the engine
+    object cannot disagree about which control lands in which slot.
+    """
+    recipe = cloud_recipe_settings(payload)
+    if recipe is None:
+        return None
+    from forge3d.terrain_params import CloudSettings
+
+    return CloudSettings(**recipe)
 
 
 class PreparedCartography:

@@ -158,25 +158,89 @@ def test_the_payload_and_the_service_agree_in_both_directions() -> None:
     )
 
 
-def _service_cloud_block() -> str:
+def _cloud_mapping_source() -> str:
     text = SERVICE.read_text()
-    start = text.index('studio_settings["clouds"] = {')
-    depth = 0
-    for index, char in enumerate(text[start:], start):
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:index]
-    raise AssertionError("the service has no cloud settings block")
+    start = text.index("def cloud_recipe_settings(")
+    end = text.index("\ndef ", start + 1)
+    return text[start:end]
+
+
+def _cloud_settings_source() -> str:
+    text = SERVICE.read_text()
+    start = text.index("def cloud_settings(")
+    end = text.index("\nclass ", start + 1)
+    return text[start:end]
+
+
+def _service_module():
+    """Execute the service source without the bytecode cache.
+
+    A stale `__pycache__` from a mutation run otherwise makes this audit test
+    grade an old copy of the service and pass a swap it should reject.
+    """
+    import types
+
+    module = types.ModuleType("studio_render")
+    module.__file__ = str(SERVICE)
+    source = SERVICE.read_text()
+    exec(compile(source, str(SERVICE), "exec"), module.__dict__)
+    return module
 
 
 def test_nested_cloud_keys_are_read_in_the_render_recipe() -> None:
     """A typo in a nested lookup must fail, not silently default the control."""
-    block = _service_cloud_block()
+    block = _cloud_mapping_source()
     for key in ("shadowsEnabled", "coverage", "density", "shadowStrength", "quality"):
-        assert f'clouds.get("{key}"' in block, f"the service never reads clouds.{key}"
+        assert f'"{key}"' in block, f"the cloud mapping never reads clouds.{key}"
+
+
+def test_the_still_assigns_the_shared_cloud_mapping() -> None:
+    """The still must not grow a second clouds literal beside the helper."""
+    text = SERVICE.read_text()
+    assert 'clouds = cloud_recipe_settings(quality.get("clouds"))' in text
+    assert 'studio_settings["clouds"] = clouds' in text
+
+
+def test_the_cloud_recipe_keeps_each_control_in_its_own_slot() -> None:
+    """Non-default values must arrive in the render recipe unchanged.
+
+    The still and the engine object share one mapping. Swapping the density and
+    shadow-strength outputs — which previously passed every surface audit —
+    must fail here, because the assertions name both values and the mapping is
+    the code the still assigns to `studio_settings["clouds"]`.
+    """
+    module = _service_module()
+    recipe = module.cloud_recipe_settings(
+        {
+            "enabled": True,
+            "shadowsEnabled": True,
+            "coverage": 0.31,
+            "density": 0.20,
+            "shadowStrength": 0.77,
+            "quality": "high",
+        }
+    )
+    assert recipe == {
+        "enabled": True,
+        "shadows_enabled": True,
+        "coverage": 0.31,
+        "density": 0.20,
+        "shadow_strength": 0.77,
+        "quality": "high",
+    }
+    # The engine object is built from the same mapping, so it cannot drift.
+    assert "recipe = cloud_recipe_settings(payload)" in _cloud_settings_source()
+    assert "CloudSettings(**recipe)" in _cloud_settings_source()
+    # Shadow-only clouds still reach the recipe (enabled False, shadows True).
+    assert module.cloud_recipe_settings({"enabled": False, "shadowsEnabled": True}) == {
+        "enabled": False,
+        "shadows_enabled": True,
+        "coverage": 0.5,
+        "density": 0.5,
+        "shadow_strength": 0.35,
+        "quality": "medium",
+    }
+    assert module.cloud_recipe_settings({"enabled": False}) is None
 
 
 def test_the_model_carries_no_parameter_the_engine_ignores() -> None:
