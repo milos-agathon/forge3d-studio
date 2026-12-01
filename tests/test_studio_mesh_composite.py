@@ -217,6 +217,7 @@ def test_off_aim_handoff_mesh_tracks_the_requested_fov(tmp_path):
     )
 
 
+@engine_required
 def test_an_explicit_null_fov_renders_with_the_fallback(tmp_path):
     """A still saved with `fovDeg: null` must render, not raise.
 
