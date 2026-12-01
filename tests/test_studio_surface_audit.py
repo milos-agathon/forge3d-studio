@@ -194,6 +194,25 @@ def test_nested_cloud_keys_are_read_in_the_render_recipe() -> None:
         assert f'"{key}"' in block, f"the cloud mapping never reads clouds.{key}"
 
 
+def test_the_mesh_orbit_falls_back_for_an_explicit_null_fov() -> None:
+    """`fovDeg: null` resolves to 45°, and the orbit names it once.
+
+    The regression was a duplicate `fov_deg` assignment whose second value
+    dropped the fallback, so a null raised `TypeError` in the mesh pass.
+    """
+    module = _service_module()
+    camera = {"phiDeg": 135.0, "thetaDeg": 35.0, "radius": 26000.0, "fovDeg": None}
+    orbit = module.orbit_for_meshes(camera, [0.0, 0.0, 0.0], 26000.0, (0.1, 30000.0))
+    assert orbit["fov_deg"] == 45.0
+    assert orbit["near"] == 0.1 and orbit["far"] == 30000.0
+    assert module.orbit_for_meshes({**camera, "fovDeg": 70.0}, [0.0, 0.0, 0.0], 1.0, (0.1, 2.0))[
+        "fov_deg"
+    ] == 70.0
+    assert module.orbit_for_meshes({"phiDeg": 135.0}, [0.0, 0.0, 0.0], 1.0, (0.1, 2.0))[
+        "fov_deg"
+    ] == 45.0
+
+
 def test_the_still_assigns_the_shared_cloud_mapping() -> None:
     """The still must not grow a second clouds literal beside the helper."""
     text = SERVICE.read_text()

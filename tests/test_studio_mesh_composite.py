@@ -215,3 +215,37 @@ def test_off_aim_handoff_mesh_tracks_the_requested_fov(tmp_path):
     assert abs(narrow[0] - 128.0) > abs(wide[0] - 128.0) + 4.0, (
         f"the requested FOV did not move the projection: {narrow}, {wide}"
     )
+
+
+def test_an_explicit_null_fov_renders_with_the_fallback(tmp_path):
+    """A still saved with `fovDeg: null` must render, not raise.
+
+    The mesh orbit used to assign `fov_deg` twice; the second assignment
+    dropped the 45° fallback, so an explicit null reached `float(None)` and the
+    whole still failed while `main` rendered it with the fallback.
+    """
+    from test_gltf_import import _write_material_glb
+
+    service = _service()
+    glb = tmp_path / "quad.glb"
+    _write_material_glb(glb)
+    renderer = service.StudioRenderer(
+        str(REPO / "assets" / "tif" / "Mount_Fuji_30m.tif"), z_scale=1.0
+    )
+    request = {
+        "width": 256,
+        "height": 256,
+        "camera": {
+            "phiDeg": 135.0,
+            "thetaDeg": 35.0,
+            "radius": 26000.0,
+            "target": [0.0, 0.0, 0.0],
+            "fovDeg": None,
+        },
+        "sun": {"azimuthDeg": 315.0, "elevationDeg": 30.0, "intensity": 3.0, "color": [1.0, 0.97, 0.92]},
+        "exposure": 1.35,
+        "quality": {"shadows": True},
+        "meshes": _handoff_meshes(glb),
+    }
+    reply = renderer.render(request)
+    assert reply["meshReport"]["meshesRendered"] == 1

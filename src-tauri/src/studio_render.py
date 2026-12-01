@@ -592,27 +592,7 @@ class StudioRenderer:
         import forge3d as f3d
         import forge3d.io as fio
 
-        azimuth = math.radians(float(camera.get("phiDeg", 90.0)))
-        # The request's theta is polar (0 = overhead); the orbit eye wants the
-        # elevation above the horizon.
-        elevation = math.radians(90.0 - float(camera.get("thetaDeg", 45.0)))
-        horizontal = radius * math.cos(elevation)
-        eye = (
-            float(target[0]) + horizontal * math.cos(azimuth),
-            float(target[1]) + horizontal * math.sin(azimuth),
-            float(target[2]) + radius * math.sin(elevation),
-        )
-        orbit = {
-            "eye": eye,
-            "target": tuple(float(value) for value in target),
-            "up": (0.0, 1.0, 0.0) if abs(math.cos(elevation)) < 1e-4 else (0.0, 0.0, 1.0),
-            "fov_deg": float(camera.get("fovDeg") or 45.0),
-            # The instanced renderer's default far plane is 100 units; the
-            # still is in metres. Share the terrain's own clip range.
-            "near": float(clip[0]),
-            "far": float(clip[1]),
-            "fov_deg": float(camera.get("fovDeg", 45.0)),
-        }
+        orbit = orbit_for_meshes(camera, target, radius, clip)
         out = rgb.copy()
         rendered = 0
         skipped: list[str] = []
@@ -2303,6 +2283,41 @@ def cloud_settings(payload) -> Optional[Any]:
     from forge3d.terrain_params import CloudSettings
 
     return CloudSettings(**recipe)
+
+
+def orbit_for_meshes(
+    camera: Mapping[str, Any],
+    target: Sequence[float],
+    radius: float,
+    clip: Sequence[float],
+) -> Dict[str, Any]:
+    """The orbit the mesh pass shares with the terrain recipe.
+
+    `fovDeg` may arrive as an explicit null — a still saved before a camera FOV
+    existed, or a cleared field. The value is resolved once, with the fallback,
+    so a null can never reach `float()`. (It previously appeared twice in this
+    dict; the second assignment dropped the fallback and raised `TypeError`.)
+    """
+    azimuth = math.radians(float(camera.get("phiDeg", 90.0)))
+    # The request's theta is polar (0 = overhead); the orbit eye wants the
+    # elevation above the horizon.
+    elevation = math.radians(90.0 - float(camera.get("thetaDeg", 45.0)))
+    horizontal = radius * math.cos(elevation)
+    eye = (
+        float(target[0]) + horizontal * math.cos(azimuth),
+        float(target[1]) + horizontal * math.sin(azimuth),
+        float(target[2]) + radius * math.sin(elevation),
+    )
+    return {
+        "eye": eye,
+        "target": tuple(float(value) for value in target),
+        "up": (0.0, 1.0, 0.0) if abs(math.cos(elevation)) < 1e-4 else (0.0, 0.0, 1.0),
+        "fov_deg": float(camera.get("fovDeg") or 45.0),
+        # The instanced renderer's default far plane is 100 units; the still is
+        # in metres. Share the terrain's own clip range.
+        "near": float(clip[0]),
+        "far": float(clip[1]),
+    }
 
 
 class PreparedCartography:
