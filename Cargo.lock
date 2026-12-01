@@ -908,6 +908,7 @@ dependencies = [
  "base64 0.22.1",
  "env_logger",
  "glob",
+ "libc",
  "log",
  "serde",
  "serde_json",

@@ -723,6 +723,22 @@ fn read_file_capped(path: &str, limit: u64, note: &str) -> Result<Vec<u8>, Strin
     })
 }
 
+/// Open a path for reading without blocking on special files.
+///
+/// A FIFO with no writer blocks `File::open` until a writer appears, so the
+/// regular-file check could never run. `O_NONBLOCK` makes the open return
+/// immediately on Unix and the type check on the opened handle rejects it.
+fn open_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// Same contract, with the read injected so a test can prove an oversized
 /// file is rejected before any byte is read.
 fn read_file_capped_with<F>(path: &str, limit: u64, note: &str, read: F) -> Result<Vec<u8>, String>
@@ -730,8 +746,7 @@ where
     F: FnOnce(std::fs::File, u64) -> std::io::Result<Vec<u8>>,
 {
     let file = PathBuf::from(path);
-    let handle =
-        std::fs::File::open(&file).map_err(|error| format!("could not read {path}: {error}"))?;
+    let handle = open_for_read(&file).map_err(|error| format!("could not read {path}: {error}"))?;
     let metadata = handle
         .metadata()
         .map_err(|error| format!("could not read {path}: {error}"))?;
@@ -2200,5 +2215,59 @@ mod tests {
             error.contains("128 MB"),
             "the error must name the cap: {error}"
         );
+    }
+
+    /// A FIFO has no size and no writer; opening it for reading blocks until a
+    /// writer appears, so the regular-file check must happen on a handle that
+    /// was opened non-blocking. A regression here hangs, which is why the call
+    /// runs on a thread with a deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_rejected_promptly_without_reading() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!(
+            "studio-fifo-{}-{}.glb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for the duration.
+        let created = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(
+            created,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let probe = path.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reads = 0;
+            let outcome = read_file_capped_with(
+                &probe.to_string_lossy(),
+                MAX_MESH_BYTES,
+                "imports are limited to",
+                |_file, _limit| {
+                    reads += 1;
+                    Ok(Vec::new())
+                },
+            );
+            let _ = sender.send((outcome, reads));
+        });
+
+        let (outcome, reads) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a FIFO must be rejected promptly, not block on open");
+        let error = outcome.expect_err("a FIFO is not an importable file");
+        assert!(error.contains("is not a file"), "{error}");
+        assert_eq!(reads, 0, "a non-regular file must be rejected unread");
+        let _ = std::fs::remove_file(&path);
     }
 }
