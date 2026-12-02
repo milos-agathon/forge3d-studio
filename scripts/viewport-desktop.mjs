@@ -68,6 +68,7 @@ export async function desktop({ root, field, out, values, report, role, port, me
       const assets = await verifyRuntimeAssets(upstream);
       if (provenance.patchSha256) {
         report[role + "Runtime"] = { archiveSha256: provenance.sha256, patchSha256: provenance.patchSha256,
+          vectorLayers: assets["/forge3d-web/vector-layers.js"], vectorGeometry: assets["/forge3d-web/vector-geometry.js"],
           browserFiles: Object.keys(assets).length,
           js: assets["/forge3d-web/index.js"], wasm: assets["/forge3d-web/forge3d_web_bg.wasm"] };
       } else assert.ok(isPinnedRuntimeInventory(assets));

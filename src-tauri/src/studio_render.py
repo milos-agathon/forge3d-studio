@@ -655,6 +655,7 @@ class StudioRenderer:
         target=None,
         radius=None,
         recipe_layers: Sequence[Any] = (),
+        need_projection: bool = False,
     ) -> Tuple[np.ndarray, Any, Any]:
         """The still through the engine's MapScene recipe.
 
@@ -666,10 +667,9 @@ class StudioRenderer:
         same way. Post-processing (gradients, vignette, the plate) is the
         studio's own and runs on the frame afterwards.
 
-        Returns `(frame, aov_frame, terrain_params)` — the plate path gets
+        Returns `(frame, scene, terrain_params)` — the plate path gets
         the recipe's own depth AOV from `MapScene.last_aov_frame`, and the
-        studio's 2D projection work reads the params the recipe compiled,
-        never a second set it built itself.
+        studio's 2D overlays use the recipe's terrain projection.
         """
         from pathlib import Path as _Path
 
@@ -789,9 +789,17 @@ class StudioRenderer:
         else:
             scene.render()
         frame = np.asarray(Image.open(output_path).convert("RGB"), dtype=np.float32) / 255.0
-        # Recent MapScene releases publish the PNG without retaining these
-        # legacy in-memory outputs. The ordinary beauty path can use the PNG.
-        return frame, getattr(scene, "last_aov_frame", None), getattr(scene, "last_terrain_params", None)
+        params = getattr(scene, "last_terrain_params", None)
+        if need_projection and params is None:
+            # MapScene 1.53 publishes the image without retaining its render
+            # params. Its projection compiler uses the resolved recipe's
+            # camera, terrain extent and height domain, as for the beauty.
+            from forge3d.map_scene import _build_mapscene_terrain_params
+
+            params = _build_mapscene_terrain_params(
+                scene.recipe, heights, (width, height), projection_only=True
+            )
+        return frame, scene, params
 
     def render(self, request: Dict[str, Any]) -> Dict[str, Any]:
         f3d = self.f3d
@@ -838,6 +846,9 @@ class StudioRenderer:
         # that slot: the uppermost visible one wins and the other is
         # reported, never dropped silently.
         visible = [layer for layer in layers if bool(layer.get("visible", True))]
+        need_projection = bool(request.get("meshes")) or any(
+            layer.get("type") in ("vector", "polygon", "graticule", "labels") for layer in visible
+        )
         imagery_layer = None
         ramp_layer = None
         for layer in visible:
@@ -993,7 +1004,7 @@ class StudioRenderer:
                 Path(_tempfile.gettempdir()) / ("forge3d-mapscene-still-%s.png" % _uuid.uuid4().hex)
             )
             try:
-                frame, aov_frame, params = self._mapscene_still(
+                frame, scene, params = self._mapscene_still(
                     width,
                     height,
                     draw_camera,
@@ -1011,7 +1022,9 @@ class StudioRenderer:
                     target=target,
                     radius=radius,
                     recipe_layers=recipe_layers,
+                    need_projection=need_projection,
                 )
+                aov_frame = getattr(scene, "last_aov_frame", None)
                 # The recipe returns 0..1 floats; the rest of the path is
                 # uint8. The recipe's own PNG is a temp file — it is read
                 # into numpy and removed, not shipped as a second artifact.
@@ -1033,9 +1046,7 @@ class StudioRenderer:
         # terrain's own pass) and the numpy overlays the recipe frame cannot
         # carry yet (vectors, labels, graticule drawn as numpy overlays here).
         if params is None:
-            if request.get("meshes") or any(
-                layer.get("type") in ("vector", "polygon", "graticule", "labels") for layer in visible
-            ):
+            if need_projection:
                 raise RuntimeError("This Forge3D MapScene does not expose the terrain projection required by the scene overlays")
             cartography = PreparedCartography()
         else:
@@ -1052,7 +1063,7 @@ class StudioRenderer:
         # the overlays are composited over the frame here. The recipe moved
         # the terrain pass into the engine; the vector/label/graticule
         # compositor stays the studio's until the recipe layers build it.
-        rgb = cartography.composite_overlays(rgb)
+        rgb = cartography.composite_overlays(rgb, scene.recipe)
 
         if want_denoise:
             albedo = aov_frame.albedo() if aov_frame is not None and aov_frame.has_albedo else None
@@ -2172,7 +2183,7 @@ def vector_label_anchors(params, heights, bounds, points, width: int, height: in
                 # terrain's depth is just below it, so the test is "is this
                 # pixel the background", not "is it far away".
                 pixel = float(terrain_depth[row, column])
-                if pixel >= 1.0 - 1e-6:
+                if pixel >= 1.0:
                     continue
                 if gradients is not None and depth > pixel + float(gradients[row, column]):
                     # A ridge stands in front of the feature: the label
@@ -2303,9 +2314,8 @@ class PreparedCartography:
         self.label_plans: List[Any] = []
         # The engine's GPU path: the batches `render_interactive` takes.
         self.vector_batches: List[Any] = []
-        self.label_batches: List[Any] = []
 
-    def composite_overlays(self, rgb: "np.ndarray") -> "np.ndarray":
+    def composite_overlays(self, rgb: "np.ndarray", recipe) -> "np.ndarray":
         """The cartography over a frame (the plain path's compositing)."""
         import forge3d as f3d
         import numpy as np
@@ -2318,9 +2328,18 @@ class PreparedCartography:
         for layer, plan in self.label_plans:
             # The public compositor returns RGBA for an RGB input; Studio's
             # frame is RGB, so crop back once at this boundary.
-            rgb, _rendered = f3d.composite_label_layers(
-                rgb, [layer], {layer.layer_id: plan}
-            )
+            plans = {layer.layer_id: plan}
+            if hasattr(f3d, "composite_label_layers"):
+                rgb, _rendered = f3d.composite_label_layers(rgb, [layer], plans)
+            else:
+                # 1.53 accepts a recipe and RGBA in its MapScene compositor.
+                from dataclasses import replace
+                from forge3d.map_scene import _composite_native_label_layers
+
+                if rgb.shape[2] == 3:
+                    alpha = np.full((*rgb.shape[:2], 1), 255, dtype=np.uint8)
+                    rgb = np.concatenate((rgb, alpha), axis=2)
+                rgb, _rendered = _composite_native_label_layers(rgb, replace(recipe, layers=(layer,)), plans)
         if input_channels == 3:
             rgb = np.ascontiguousarray(np.asarray(rgb)[..., :3])
         return rgb
@@ -2343,8 +2362,6 @@ def prepare_cartography(
     terrain's own, so a line over the sky is dropped and a line behind a ridge
     is hidden by it.
     """
-    import forge3d as f3d
-
     prepared = PreparedCartography()
     vector_layers = [
         layer for layer in visible if str(layer.get("type", "")) == "vector"
@@ -2408,7 +2425,7 @@ def prepare_cartography(
         base_colour = tuple(float(c) for c in vector.get("colour", (1.0, 0.29, 0.1, 1.0)))
 
         def draw(sub_lines, sub_colour, name):
-            overlay, paths = vector_overlay_rgba(
+            result = vector_overlay_rgba(
                 params,
                 heights,
                 bounds,
@@ -2419,8 +2436,9 @@ def prepare_cartography(
                 stroke_px=stroke_px,
                 terrain_depth=depth,
             )
-            if overlay is None:
+            if result is None:
                 return False
+            overlay, paths = result
             batch = vector_batch(overlay, paths, depth, name)
             prepared.vector_overlays.append(batch["rgba"])
             prepared.vector_batches.append(batch)
@@ -2433,26 +2451,18 @@ def prepare_cartography(
                     "the legend attribute %r is missing in the vector file; "
                     "drawing with the layer colour" % legend_field
                 )
-                draw(lines, base_colour, str(vector.get("name", "vector")))
-                prepared.vector_layers.append(vector)
+                if draw(lines, base_colour, str(vector.get("name", "vector"))):
+                    prepared.vector_layers.append(vector)
                 continue
             # One draw per category, drawn on the layer's terrain depth.
-            drew_any = False
-            for value, (r, g, b), count in ordered:
-                if value == "other":
-                    subset = [
-                        (line, category)
-                        for line, category in zip(lines, line_categories)
-                        if category not in assignments or assignments[category] == OTHER_CATEGORY_COLOUR
-                    ]
-                    name = "%s — other" % vector.get("name", "vector")
-                else:
-                    subset = [
-                        line for line, category in zip(lines, line_categories) if category == value
-                    ]
-                    name = "%s — %s" % (vector.get("name", "vector"), value)
-                rgba = (r, g, b, float(base_colour[3] if len(base_colour) > 3 else 1.0))
-                if subset and draw(subset, rgba, name):
+            groups = {}
+            for line, category in zip(lines, line_categories):
+                groups.setdefault(assignments.get(category), []).append(line)
+            layer_name = str(vector.get("name", "vector"))
+            drew_any = draw(groups[None], base_colour, layer_name) if None in groups else False
+            for value, rgb, _count in ordered:
+                rgba = (*rgb, base_colour[3] if len(base_colour) > 3 else 1.0)
+                if draw(groups[rgb], rgba, "%s — %s" % (layer_name, value)):
                     drew_any = True
             # The plate's legend: one swatch per category, labelled.
             vector = dict(vector)
@@ -2481,7 +2491,7 @@ def prepare_cartography(
             continue
         if not lines:
             continue
-        overlay, paths = vector_overlay_rgba(
+        result = vector_overlay_rgba(
             params,
             heights,
             bounds,
@@ -2494,8 +2504,9 @@ def prepare_cartography(
             stroke_px=max(1.0, float(grid.get("widthPx", 1.0) or 1.0)),
             terrain_depth=depth,
         )
-        if overlay is None:
+        if result is None:
             continue
+        overlay, paths = result
         batch = vector_batch(
             overlay, paths, depth, str(grid.get("name", "graticule"))
         )
@@ -2521,9 +2532,6 @@ def prepare_cartography(
             layer_id="graticule-labels",
         )
         prepared.label_plans.append((layer, plan))
-        prepared.label_batches.extend(
-            f3d.label_batches([layer], {layer.layer_id: plan}, int(width), int(height))
-        )
         report_rejected_labels("the graticule", anchors, plan)
 
     for label_layer in label_layers:
@@ -2554,11 +2562,41 @@ def prepare_cartography(
             halo_colour=halo_for(label_colour),
         )
         prepared.label_plans.append((layer, plan))
-        prepared.label_batches.extend(
-            f3d.label_batches([layer], {layer.layer_id: plan}, int(width), int(height))
-        )
         report_rejected_labels("the label layer", anchors, plan)
     return prepared
+
+
+def projected_path_depth(coverage, paths, width, height):
+    """Nearest projected segment depth and sub-pixel offset in coverage scan order."""
+    from forge3d import vector
+
+    if hasattr(vector, "projected_depth"):
+        return vector.projected_depth(coverage, paths, width, height)
+
+    # 1.53 inlines this calculation in its own vector-layer pass. Studio
+    # rasterizes its coverage separately, so evaluate the same depth rule at
+    # those pixel centres, including round caps and single-point paths.
+    rows, cols = np.nonzero(coverage[..., 3])
+    px, py = cols + 0.5, rows + 0.5
+    nearest = np.full(len(cols), np.inf)
+    depth = np.ones((height, width), dtype=np.float32)
+    offsets = np.zeros((len(cols), 2), dtype=np.float32)
+    for path in paths:
+        segments = zip(path, path[1:]) if len(path) != 1 else [(path[0], path[0])]
+        for start, end in segments:
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            length2 = dx * dx + dy * dy
+            t = np.zeros_like(px)
+            if length2:
+                t = np.clip(((px - start[0]) * dx + (py - start[1]) * dy) / length2, 0, 1)
+            ox, oy = px - start[0] - t * dx, py - start[1] - t * dy
+            distance = ox * ox + oy * oy
+            closer = distance < nearest
+            nearest[closer] = distance[closer]
+            offsets[closer, 0] = ox[closer]
+            offsets[closer, 1] = oy[closer]
+            depth[rows[closer], cols[closer]] = start[2] + t[closer] * (end[2] - start[2])
+    return depth, offsets
 
 
 def vector_batch(coverage, paths, terrain_depth, layer_name):
@@ -2573,10 +2611,8 @@ def vector_batch(coverage, paths, terrain_depth, layer_name):
     """
     import numpy as np
 
-    from forge3d.vector import projected_depth
-
     height, width = np.asarray(coverage).shape[:2]
-    line_depth, offsets = projected_depth(coverage, paths, int(width), int(height))
+    line_depth, offsets = projected_path_depth(coverage, paths, int(width), int(height))
     if terrain_depth is not None:
         hidden = hidden_by_ground(coverage, line_depth, terrain_depth, offsets)
         if hidden.any():
@@ -2702,7 +2738,7 @@ def graticule_label_anchors(params, heights, bounds, lines, annotations, width, 
             row, column = int(best_py), int(best_px)
             if 0 <= row < terrain_depth.shape[0] and 0 <= column < terrain_depth.shape[1]:
                 pixel = float(terrain_depth[row, column])
-                if pixel < 1.0 - 1e-6 and best_depth > pixel + float(gradients[row, column]):
+                if pixel < 1.0 and best_depth > pixel + float(gradients[row, column]):
                     # The ridge stands in front of the line's exit point:
                     # the annotation belongs behind the ridge.
                     continue
@@ -2897,7 +2933,7 @@ def vector_overlay_rgba(
                     # The raster's background is exactly 1.0 (the far plane);
                     # the terrain's depth is just below it, so the test is
                     # "is this pixel the background", not "is it far away".
-                    if float(terrain_depth[row, column]) >= 1.0 - 1e-6:
+                    if float(terrain_depth[row, column]) >= 1.0:
                         # No terrain at this pixel: the line is over the sky.
                         if len(current) >= 2:
                             polylines.append(current)
@@ -3040,15 +3076,14 @@ def polygon_apply_depth_rules(coverage, paths, width, height, terrain_depth):
     the ridge at those pixels — same as the lines' test.
     """
     import numpy as np
-    from forge3d.vector import projected_depth
 
     if terrain_depth is None:
         return coverage, None
     guarded = np.array(coverage, copy=True)
-    guarded[np.asarray(terrain_depth) >= 1.0 - 1e-6] = 0
+    guarded[np.asarray(terrain_depth) >= 1.0] = 0
     if paths is None:
         return guarded, None
-    line_depth, offsets = projected_depth(guarded, paths, int(width), int(height))
+    line_depth, offsets = projected_path_depth(guarded, paths, int(width), int(height))
     hidden = hidden_by_ground(guarded, line_depth, terrain_depth, offsets)
     guarded[hidden] = 0
     return guarded, line_depth

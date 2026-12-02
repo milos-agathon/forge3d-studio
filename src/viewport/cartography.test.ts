@@ -9,6 +9,7 @@ import {
   clipToLattice,
   drapeLift,
   drapePolylines,
+  expandPairs,
   sampleHeight,
 } from "./cartography.ts";
 
@@ -103,12 +104,6 @@ const anchor = anchorWorld(preview, [100, 100], 1, 0, 0);
 near("anchor x", anchor[0], -6);
 near("anchor z", anchor[2], -6);
 
-if (failures > 0) {
-  throw new Error(`cartography.test: ${failures} assertion(s) failed`);
-}
-console.log("cartography.test: all checks passed");
-
-import { expandPairs } from "./cartography.ts";
 {
   const preview = {
     resolution: 2,
@@ -149,3 +144,15 @@ ok("clip: fully outside (same x-side) is dropped", clipToLattice([1.2, 0.5], [2,
   const out = drapePolylines([[[1.2, 1.2], [2, 2]]], preview, [100, 100], 1, 0.02);
   ok("drape: segment outside the footprint vanishes", out.pairs.length === 0 && out.positions.length === 0);
 }
+
+const saddle = { resolution: 2, heights: [0, 8, 8, 0], minElevation: 0, maxElevation: 8 };
+const groundUnits = 1 / 12;
+const across = drapePolylines([[[-.25,.5],[.5,.5],[1.25,.5]]], saddle, [1,1], 1, 0);
+near("west edge in ground units", across.positions[0] * groundUnits, -.5);
+near("saddle centre on NE/SW triangle in ground units", across.positions[4] * groundUnits, 8);
+near("east edge in ground units", across.positions[9] * groundUnits, .5);
+
+if (failures > 0) {
+  throw new Error(`cartography.test: ${failures} assertion(s) failed`);
+}
+console.log("cartography.test: all checks passed");

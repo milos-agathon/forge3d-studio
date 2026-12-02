@@ -10,7 +10,9 @@ test("a runtime patch restores newly added modules and binary inputs from a clea
   const dir = await mkdtemp(join(tmpdir(), "vp13-runtime-patch-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const source = join(dir, "source"), clean = join(dir, "clean");
-  const git = (cwd, ...args) => execFileSync("git", args, { cwd });
+  const git = (cwd, ...args) => execFileSync("git", args, {
+    cwd, env: { ...process.env, GIT_CEILING_DIRECTORIES: dir },
+  });
   await mkdir(join(source, "crates"), { recursive: true });
   await mkdir(join(clean, "crates"), { recursive: true });
   await writeFile(join(source, ".gitignore"), "*.generated\n");

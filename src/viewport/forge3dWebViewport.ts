@@ -1,8 +1,10 @@
+import { addMapStrokes, type MapStrokeLayer } from "./mapStrokes";
 import { sceneSun } from "./lighting";
 import { buildObjects, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
 import { loadAssetScene } from "./assets";
 import { importedPrimitives, type ImportedPrimitive } from "./gltfPrimitives";
 import { MaterialHelpers } from "./materialHelpers";
+import { MapPresentation, uploadCompactMap, type MapScratch } from "./mapPresentation";
 import * as THREE from "three";
 import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage } from "@forge3d/web";
 import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, imageryOverlays, queryTerrainDataset, runtimeToStudio, terrainInput, terrainTransform,
@@ -13,17 +15,28 @@ import { cameraTarget, validateTerrainPreview, viewportTerrainBackend,
   type ViewportDimensions, type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
 export type TerrainMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhysicalMaterial>;
-export type TerrainPresentation = { submitted: false } | { submitted: true; terrain?: TerrainMesh; objectIds: string[] };
+export type TerrainPresentation = { submitted: false } | { submitted: true; terrain?: TerrainMesh; objectIds: string[]; editorMapStrokes: boolean; polygonInk?: MapPresentation["polygonInk"] };
 interface DrapeLevel { image?: TerrainMaterialImage; error?: string }
 interface PresentedAppearance {
   skyIntensity: number;
+  mapDisplayBytes?: number;
   drape?: { width: number; height: number; level: number; settled: boolean };
 }
 
 type WebModule = typeof import("@forge3d/web");
+type DisplayVectors = ReturnType<typeof helperVectors>;
+interface SelectionFrame {
+  key: string;
+  boxes: Map<string, THREE.Box3>;
+  display: DisplayVectors;
+  editorMapStrokes: boolean;
+}
 interface ImportedDraws { draws?: ImportedPrimitive[]; error?: string }
 
 interface View {
+  failedTerrains?: ReadonlyMap<string, string>;
+  mapStrokes?: MapStrokeLayer[];
+  polygonOverlay?: boolean;
   preference: RendererPreference;
   background: THREE.Color;
   clay: THREE.Color;
@@ -70,6 +83,7 @@ interface SubmittedFrame {
 }
 
 const emptyTransform = { translation: [0, 0, 0] as [number, number, number], scale: 1 };
+const selectionWarningPrefix = "Selection outline unavailable · ";
 
 function samePlacement(transform: TerrainTransform, object: ViewportObject) {
   return transform.objectScale === object.scale[0] &&
@@ -80,6 +94,10 @@ const defaultSun = { direction: new THREE.Vector3(-6, -9, -4).normalize().toArra
 export function viewportErrorReason(error: unknown): string {
   const cause = error && typeof error === "object" && "message" in error ? String(error.message) : String(error);
   return error && typeof error === "object" && "code" in error ? `${error.code} · ${cause}` : cause;
+}
+
+function resourceLimit(error: unknown) {
+  return !!error && typeof error === "object" && "code" in error && error.code === "RESOURCE_LIMIT_EXCEEDED";
 }
 
 function visibleSource(frame: ViewportFrame, terrain: ViewportTerrain): ViewportObject | undefined {
@@ -97,13 +115,21 @@ export { queryTerrainDataset };
 class ViewportReadback {
   #web: Forge3DRuntime;
   #idle?: Promise<void>;
+  deviceLost = false;
   get idle() { return this.#idle; }
 
   overlay?: MaterialHelpers;
-  constructor(web: Forge3DRuntime, private encodePng: WebModule["encodePng"]) { this.#web = web; }
+  map?: MapPresentation;
+  constructor(web: Forge3DRuntime, private encodePng: WebModule["encodePng"],
+    private invalidateUploads?: () => void, private presentDisplay?: () => void,
+    private setVectors = (vectors: DisplayVectors["vectors"]) => web.setVectorLayers(vectors), private device?: GPUDevice) {
+    this.#web = web;
+    void this.device?.lost.then(() => { this.deviceLost = true; });
+  }
   get width() { return this.#web.width; }
   get height() { return this.#web.height; }
   get disposed() { return this.#web.disposed; }
+  private get live() { return !this.deviceLost && !this.#web.disposed && this.#web.getCapabilities().deviceState === "ready"; }
   clearColor() { return this.#web.clearColor(); }
   getCapabilities() { return this.#web.getCapabilities(); }
   getTerrainOverlayReport() { return this.#web.getTerrainOverlayReport(); }
@@ -119,6 +145,51 @@ class ViewportReadback {
     return result;
   }
 
+  private async readGpu<T>(result: Promise<T>) {
+    try { return await result; }
+    catch (error) {
+      // A failed mapAsync can settle before GPUDevice.lost is delivered.
+      // Let the queue report its state before attempting any restore setters.
+      if (this.device && !this.#web.disposed) {
+        try { await this.device.queue.onSubmittedWorkDone(); }
+        catch { this.deviceLost = true; }
+      }
+      throw error;
+    }
+  }
+
+  private restore(operations: (() => void)[]) {
+    if (!this.live) return;
+    const retry: (() => void)[] = [];
+    for (const operation of operations) {
+      try { operation(); }
+      catch { retry.push(operation); }
+    }
+    // A later setter can release temporary resources needed by an earlier
+    // one. Retry only the failed restorations, after all the others have run.
+    const errors = [];
+    for (const operation of retry) {
+      try { operation(); }
+      catch (error) { errors.push(error); }
+    }
+    if (errors.length) {
+      this.invalidateUploads?.();
+      throw errors[0];
+    }
+  }
+
+  private restoreScene(submitted: SubmittedFrame, lights: LightingSnapshot, display: DisplayVectors) {
+    const web = this.#web;
+    this.restore([
+      () => web.setScatterBatches(submitted.scene.batches),
+      () => web.setMaterials(submitted.scene.materials),
+      () => web.setLighting(lights),
+      // Release the mask and depth marker allocations before readmitting the
+      // framebuffer-sized vector pass under the original scene's budget.
+      () => { if (display.vectors) this.setVectors(display.vectors); },
+    ]);
+  }
+
   vectorHit(pixel: Pixel, icons: ReturnType<typeof helperVectors>, display: ReturnType<typeof helperVectors>) {
     return this.track(async () => {
       const web = this.#web;
@@ -127,23 +198,24 @@ class ViewportReadback {
       // their owner against the original scene depth, without presenting them.
       if (this.overlay) {
         try {
-          web.setVectorLayers(icons.vectors);
-          const map = await web.readVectorPickMap(region);
+          this.setVectors(icons.vectors);
+          const map = await this.readGpu(web.readVectorPickMap(region));
           const id = icons.owners.get(map.ids[0]);
           return id && {id, depth: map.depth[0]};
-        } finally { if (!web.disposed) web.setVectorLayers(null); }
+        } finally { this.restore([() => this.setVectors(display.vectors)]); }
       }
-      let map = await web.readVectorPickMap(region);
+      let map = await this.readGpu(web.readVectorPickMap(region));
       // Box features have IDs but no owner. Only a box-covered sample
       // needs a second pass to find a frustum or ray underneath.
       if (map.ids[0] && !display.owners.has(map.ids[0])) {
         try {
-          web.setVectorLayers(icons.vectors);
-          map = await web.readVectorPickMap(region);
+          this.setVectors(icons.vectors);
+          map = await this.readGpu(web.readVectorPickMap(region));
         } finally {
-          if (!web.disposed) {
-            web.setVectorLayers(display.vectors);
-            web.render();
+          if (this.live) {
+            this.restore([() => this.setVectors(display.vectors)]);
+            if (this.presentDisplay) this.presentDisplay();
+            else web.render();
           }
         }
       }
@@ -160,12 +232,12 @@ class ViewportReadback {
       dark.setExposure(0);
       const ground = id === submitted.ground?.id;
       try {
-        if (!this.overlay && display.vectors) web.setVectorLayers(null);
+        if (display.vectors) this.setVectors(null);
         web.setLighting(dark.snapshot());
         const maskPass = objectMaskPass(module, submitted.scene, objectId => objectId === id, ground);
         web.setMaterials(maskPass.materials);
         web.setScatterBatches(maskPass.batches);
-        const rgba = await web.readRgba(), mask = new Uint8Array(rgba.length / 4);
+        const rgba = await this.readGpu(web.readRgba()), mask = new Uint8Array(rgba.length / 4);
         for (let i = 0; i < mask.length; i++) {
           const p = i * 4;
           const red = Math.max(0, rgba[p] - rgba[p + 1]);
@@ -173,12 +245,7 @@ class ViewportReadback {
         }
         return mask;
       } finally {
-        if (!web.disposed) {
-          if (!this.overlay && display.vectors) web.setVectorLayers(display.vectors);
-          web.setMaterials(submitted.scene.materials);
-          web.setScatterBatches(submitted.scene.batches);
-          web.setLighting(lights);
-        }
+        this.restoreScene(submitted, lights, display);
       }
     });
   }
@@ -192,7 +259,6 @@ class ViewportReadback {
       const web = this.#web, { camera } = submitted;
       const dark = new module.LightCollection();
       dark.setExposure(0);
-      const materials = submitted.scene.materials;
       const ground = owner !== undefined && owner === submitted.ground?.id;
       const maskPass = objectMaskPass(module, submitted.scene, id => id === owner, ground);
       const materialIndex = ground ? 2 : owner ? 0 : 1;
@@ -201,7 +267,7 @@ class ViewportReadback {
       const offset = 4 * (y * submitted.width + x);
       try {
         web.setLighting(dark.snapshot());
-        if (!this.overlay && display.vectors) web.setVectorLayers(null);
+        if (display.vectors) this.setVectors(null);
         web.setMaterials(maskPass.materials);
         // The marker spans the entire sample. Its plane moves by one 24-bit
         // depth increment in the last comparison and never reaches the canvas.
@@ -213,7 +279,7 @@ class ViewportReadback {
           }, { name: "pick-depth", materialIndex, color: [1, 1, 1, 1] });
           try {
             web.setScatterBatches([...batches, triangle.toBatch()]);
-            const rgba = await web.readRgba();
+            const rgba = await this.readGpu(web.readRgba());
             const red = rgba[offset] - rgba[offset + 1];
             // The black marker must hide every sample of the picked object.
             // The last visible red sample identifies its nearest depth.
@@ -221,23 +287,18 @@ class ViewportReadback {
           } finally { triangle.dispose(); }
         });
       } finally {
-        if (!web.disposed) {
-          if (!this.overlay && display.vectors) web.setVectorLayers(display.vectors);
-          web.setMaterials(materials);
-          web.setScatterBatches(submitted.scene.batches);
-          web.setLighting(lights);
-        }
+        this.restoreScene(submitted, lights, display);
       }
     });
   }
 
   private async pixels() {
-    const rgba = await this.#web.readRgba();
+    const rgba = this.map ? await this.map.readRgba() : await this.#web.readRgba();
     return this.overlay ? this.overlay.compositeReadback(rgba) : rgba;
   }
   readRgba() { return this.track(() => this.pixels()); }
   readTerrainHeights() { return this.track(() => this.#web.readTerrainHeights()); }
-  screenshot() { return this.track(() => this.overlay
+  screenshot() { return this.track(() => this.overlay || this.map
     ? this.pixels().then(pixels => this.encodePng(this.width, this.height, pixels)) : this.#web.screenshot()); }
 }
 
@@ -260,7 +321,7 @@ export class ForgeTerrainViewport {
   private signalRelease?: () => void;
   private owner = 0;
   private mounted = true;
-  private failure?: { reason: string; inputs?: string };
+  private failure?: { reason: string; inputs?: string; strokes?: MapStrokeLayer[] };
   private scope?: { id: string | null; generation: number; preference: RendererPreference };
   private uploaded?: UploadedTerrain;
   private imports = new Map<string, Map<string | null, ImportedDraws>>();
@@ -272,7 +333,17 @@ export class ForgeTerrainViewport {
   private icons?: ReturnType<typeof helperVectors>;
   private display?: ReturnType<typeof helperVectors>;
   private materialHelpers?: MaterialHelpers;
+  private mapPresentation?: MapPresentation;
+  private readonly compactMaps = new WeakSet<NonNullable<DisplayVectors["vectors"]>>();
+  private mapScratch?: MapScratch;
+  private vectorUploads = 0;
+  private polygonOverlay = false;
+  private readonly mapPackets = new WeakSet<NonNullable<DisplayVectors["vectors"]>>();
   private boxKey?: string;
+  private mapStrokes?: MapStrokeLayer[];
+  private mapPixelRatio = 1;
+  private mapExposure = 1;
+  private editorMapStrokes = false;
   private lastSelection?: readonly string[];
   private boxes = new Map<string, THREE.Box3>();
   private module?: WebModule;
@@ -312,6 +383,7 @@ export class ForgeTerrainViewport {
   }
 
   private hide() {
+    this.mapPresentation?.hide();
     this.canvas.hidden = true;
     this.submitted = undefined;
   }
@@ -337,6 +409,9 @@ export class ForgeTerrainViewport {
     this.#web = undefined;
     this.materialHelpers?.dispose();
     this.materialHelpers = undefined;
+    this.mapPresentation?.dispose();
+    this.mapPresentation = undefined;
+    this.mapScratch = undefined;
     this.readback = undefined;
     web?.dispose();
     this.signalRelease?.();
@@ -394,7 +469,16 @@ export class ForgeTerrainViewport {
         this.lights = new module.LightCollection();
         this.maxDimension = caps.maxTextureDimension2D;
         this.module = module;
-        const readback = new ViewportReadback(web, module.encodePng);
+        const readback = new ViewportReadback(web, module.encodePng, () => {
+          if (this.#web !== web) return;
+          this.objectsKey = this.boxKey = undefined;
+          this.lightKey = "";
+          this.hide();
+          this.invalidate();
+        }, () => {
+          const frame = this.submitted;
+          if (frame && this.#web === web && !this.render(frame.camera, frame.terrain)) this.invalidate();
+        }, vectors => this.setVectors(web,vectors), this.canvas.getContext("webgpu")?.getConfiguration()?.device);
         const released = new Promise<void>(resolve => { this.signalRelease = resolve; });
         this.#web = web;
         this.readback = readback;
@@ -425,7 +509,7 @@ export class ForgeTerrainViewport {
     if (!this.#web || this.failure) return false;
     try {
       const state = this.#web.getCapabilities().deviceState;
-      if (state === "ready") return false;
+      if (state === "ready" && !this.readback?.deviceLost) return false;
       this.failure = { reason: state === "disposed" ? "RUNTIME_DISPOSED" : "DEVICE_LOST" };
     } catch (error) { this.failure = { reason: viewportErrorReason(error) }; }
     return true;
@@ -499,7 +583,7 @@ export class ForgeTerrainViewport {
       const revisions = new Set(frame.objects.map(object => object.meshRevision));
       for (const key of this.imports.keys()) if (!revisions.has(key)) this.imports.delete(key);
     }
-    if (this.failure?.inputs !== undefined && this.failure.inputs !== drawInputs(view)) this.failure = undefined;
+    if (this.failure?.inputs !== undefined && (this.failure.inputs !== drawInputs(view) || this.failure.strokes !== view.mapStrokes)) this.failure = undefined;
     if (this.uploaded && (projectChanged || !visibleSource(frame, this.uploaded.terrain))) {
       // The pinned runtime keeps the heightfield even after setScene(empty).
       // Disposing its owner is what removes it from the next frame.
@@ -513,6 +597,7 @@ export class ForgeTerrainViewport {
     return viewportTerrainBackend(view.frame, view.preference, {
       gpu: !!(navigator as Navigator & { gpu?: unknown }).gpu,
       failure: this.failure?.reason,
+      failedTerrains: view.failedTerrains,
       sunShadowsDisabled: view.editor?.sunShadowsDisabled,
       editorAvailable: !!view.editor,
     });
@@ -671,16 +756,25 @@ export class ForgeTerrainViewport {
       if (changed || facesChanged || rasterChanged || records.length !== scene.drawn.length || records.some((r,i) => r !== scene.drawn[i])
           || this.paletteSun !== sun.join(",")) {
         submitObjectBatches(this.module!, scene, records, sun);
+        const compactMap = !!this.mapScratch;
+        if (compactMap) {
+          // Replacing materials may temporarily reserve an HDR capture for
+          // the old batch list. Reinstall the map after both setters commit.
+          this.setVectors(web,null);
+          this.boxKey = undefined;
+        }
         web.setMaterials(scene.materials);
         web.setScatterBatches(scene.batches);
+        // W11 sizes its actual HDR capture on the first draw with the new
+        // batches. Resolve its temporary reservation before readmitting W12.
+        if (compactMap && !scene.solid && !web.render()) throw new Error("Material capture was declined");
         this.paletteSun = sun.join(",");
       }
       this.batchProjection = projectionKey;
     }
   }
 
-  private setBoxes(selection: readonly string[], ground?: SubmittedFrame["terrain"]) {
-    this.lastSelection = selection;
+  private setBoxes(selection: readonly string[], ground?: SubmittedFrame["terrain"], editorAvailable = false): SelectionFrame | undefined {
     const boxes = new Map<string, THREE.Box3>();
     for (const id of selection) {
       const bounds = this.objects!.records.get(id)?.bounds;
@@ -693,25 +787,123 @@ export class ForgeTerrainViewport {
       }
     }
     const key = JSON.stringify([...boxes]);
-    if (this.boxKey === key) return false;
-    this.boxKey = key;
-    this.boxes = boxes;
-    this.display = boxes.size ? helperVectors(this.module!, this.objects!.records, boxes) : this.icons!;
-    this.#web!.setVectorLayers(this.objects!.solid ? this.display.vectors : null);
-    return true;
+    if (this.boxKey === key) return;
+    const helpers = boxes.size ? helperVectors(this.module!, this.objects!.records, boxes) : this.icons!;
+    return { key, boxes, ...this.installDisplay(helpers, ground, editorAvailable) };
+  }
+
+  private setVectors(web: Forge3DRuntime, vectors: DisplayVectors["vectors"]) {
+    if (vectors && this.compactMaps.has(vectors)) {
+      this.mapScratch = uploadCompactMap(this.canvas,web,vectors);
+    } else {
+      web.setVectorLayers(vectors);
+      this.mapScratch = undefined;
+    }
+    this.vectorUploads++;
+  }
+
+  private installDisplay(helpers: DisplayVectors, ground: SubmittedFrame["terrain"], editorAvailable: boolean) {
+    let vectors = this.objects!.solid ? helpers.vectors : null;
+    const maps = this.mapStrokes?.some(layer => layer.lines.length) ? this.mapStrokes : undefined;
+    if (maps && ground) {
+      vectors = new this.module!.VectorLayers();
+      addMapStrokes(vectors, maps, ground.upload.terrain.preview, this.mapPixelRatio, helpers.features.length + 1, this.mapExposure);
+      this.mapPackets.add(vectors);
+      if (this.objects!.solid && helpers.features.length) {
+        vectors.add({ name: "Studio helpers", style: { lineWidth: 1, depthBias: .01 }, features: helpers.features });
+      }
+    }
+    let editorMapStrokes = false;
+    try {
+      this.setVectors(this.#web!,vectors);
+      if (vectors && maps && this.needsMapResolve()) {
+        const web=this.#web!, { budgetBytes,currentBytes }=web.getMemoryReport();
+        const segments=maps.reduce((total,layer)=>total+layer.lines.reduce((n,line)=>n+line.endpoints.length/6,0),0)
+          + (this.objects!.solid ? helpers.features.length : 0);
+        if (MapPresentation.allocationBytes(web.width,web.height,segments,this.polygonOverlay) > budgetBytes-currentBytes) {
+          if (editorAvailable) throw new this.module!.Forge3DError("RESOURCE_LIMIT_EXCEEDED","Map display exceeds GPU memory budget");
+          vectors.setCulling("cpu");
+          this.compactMaps.add(vectors);
+          this.setVectors(web,vectors);
+        }
+      }
+    } catch (error) {
+      // The vector pass needs framebuffer-sized targets even for a single line.
+      // A small device budget can still admit the terrain and its editor depth proxy.
+      if (!editorAvailable || !maps || !resourceLimit(error)) throw error;
+      vectors = this.objects!.solid ? helpers.vectors : null;
+      this.setVectors(this.#web!,vectors);
+      editorMapStrokes = true;
+    }
+    return { display: { ...helpers, vectors }, editorMapStrokes };
+  }
+
+  private acceptSelection(selection: readonly string[], frame?: SelectionFrame) {
+    this.lastSelection = selection;
+    if (!frame) return;
+    this.editorMapStrokes = frame.editorMapStrokes;
+    this.boxKey = frame.key;
+    this.boxes = frame.boxes;
+    this.display = frame.display;
   }
 
   // Selection acknowledgements can arrive during another click. Repaint only
   // decorations, preserving the scene revision that owns the in-flight pick.
   refreshSelection(selection: readonly string[]) {
-    if (selection === this.lastSelection || !this.submitted || this.readback?.idle || this.canvas.hidden) return;
-    if (this.setBoxes(selection, this.submitted.terrain)) this.render(this.submitted.camera, this.submitted.terrain);
+    if (!this.submitted || this.readback?.idle || this.canvas.hidden) return;
+    if (selection === this.lastSelection) {
+      if (this.problem?.startsWith(selectionWarningPrefix)) this.report(this.status);
+      return;
+    }
+    const previous = this.display!, revision = this.vectorUploads;
+    try {
+      const frame = this.setBoxes(selection, this.submitted.terrain);
+      if (frame && !this.render(this.submitted.camera, this.submitted.terrain, frame.display))
+        throw new Error("Selection frame was declined");
+      this.acceptSelection(selection, frame);
+      if (this.problem?.startsWith(selectionWarningPrefix)) this.report(this.status);
+    } catch (error) {
+      if (this.vectorUploads !== revision) {
+        // A setter admitted the provisional packet. Restore native picking
+        // and repaint even if the failed render had already presented colour.
+        try {
+          this.setVectors(this.#web!,previous.vectors);
+          if (!this.render(this.submitted.camera,this.submitted.terrain)) throw error;
+        } catch {
+          this.objectsKey = this.boxKey = undefined;
+          this.hide();
+          this.invalidate();
+        }
+      }
+      this.report(this.status, selectionWarningPrefix + viewportErrorReason(error));
+      return false;
+    }
   }
 
-  private render(camera: Camera, ground?: SubmittedFrame["terrain"]) {
+  private needsMapResolve() {
+    return !this.objects!.solid || this.polygonOverlay ||
+      this.mapStrokes?.some(layer => layer.lines.some(line => line.colour[3] < 1));
+  }
+
+  private render(camera: Camera, ground?: SubmittedFrame["terrain"], display = this.display!) {
     const web = this.#web!;
-    if (!web.render()) return false;
-    const scene = this.objects!, display = this.display!;
+    const scene = this.objects!;
+    if (display.vectors && this.mapPackets.has(display.vectors) &&
+      this.needsMapResolve()) {
+      if (this.mapPresentation && this.mapPresentation.usesScratch !== !!this.mapScratch) {
+        this.mapPresentation.dispose();
+        this.mapPresentation = undefined;
+      }
+      this.mapPresentation ??= new MapPresentation(this.canvas,!!this.mapScratch);
+      if (!this.mapPresentation.render(display.vectors,camera,web.width,web.height,
+        this.polygonOverlay,()=>web.render(),()=>this.mapScratch)) return false;
+      this.readback!.map=this.mapPresentation;
+    } else {
+      if (!web.render()) return false;
+      this.readback!.map=undefined;
+      this.mapPresentation?.dispose();
+      this.mapPresentation=undefined;
+    }
     if (!scene.solid && (display.features.length || scene.drawn.some(record => record.surface!.kind === "light"))) {
       this.materialHelpers ??= new MaterialHelpers(this.canvas);
       this.materialHelpers.draw(camera, web.width, web.height, scene, display, ground?.upload);
@@ -769,7 +961,17 @@ export class ForgeTerrainViewport {
       const appearanceError = decoded?.error ?? (skyIntensity ? this.sky?.error : undefined);
       if (appearanceError) throw new Error(appearanceError);
       const { width, height } = dimensions;
-      if (web.width !== width || web.height !== height) web.resize({ width, height, devicePixelRatio: 1 });
+      if (web.width !== width || web.height !== height) {
+        // W12 checks the new depth target against the still-live old packet.
+        // Release size-dependent vectors before replacing both at the new size.
+        if (this.mapStrokes?.length) {
+          this.setVectors(web,null);
+          this.boxKey = undefined;
+          this.mapPresentation?.dispose();
+          this.mapPresentation = this.readback!.map = undefined;
+        }
+        web.resize({ width, height, devicePixelRatio: 1 });
+      }
       if (view.background !== this.background) {
         this.canvas.style.backgroundColor = view.background.getStyle();
         this.background = view.background;
@@ -865,13 +1067,38 @@ export class ForgeTerrainViewport {
       const displayed = objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
       previewError ??= importError;
-      this.setBoxes(view.editor ? [] : view.selection, presentedTerrain);
-      if (!this.render(frameCamera, presentedTerrain)) {
+      const strokes = presentedTerrain ? view.mapStrokes : undefined;
+      if (this.polygonOverlay !== !!view.polygonOverlay) {
+        this.polygonOverlay = !!view.polygonOverlay;
+        this.boxKey = undefined;
+      }
+      const mapExposure = settings.exposure;
+      if (this.mapStrokes !== strokes || this.mapPixelRatio !== dimensions.pixelRatio || this.mapExposure !== mapExposure) {
+        this.mapExposure = mapExposure;
+        this.boxKey = undefined;
+        this.mapStrokes = strokes;
+        this.mapPixelRatio = dimensions.pixelRatio;
+      }
+      let selection = view.editor ? [] : view.selection;
+      let selectionFrame: SelectionFrame | undefined;
+      try {
+        selectionFrame = this.setBoxes(selection, presentedTerrain, !!view.editor);
+      } catch (error) {
+        if (!selection.length || !resourceLimit(error)) throw error;
+        // The outline is optional. Rebuild the current camera's scene without
+        // it, still applying any map edits or terrain changes in this draw.
+        selection = [];
+        selectionFrame = this.setBoxes(selection, presentedTerrain, !!view.editor);
+        previewError ??= selectionWarningPrefix + viewportErrorReason(error);
+      }
+      if (!this.render(frameCamera, presentedTerrain, selectionFrame?.display)) {
+        this.boxKey = undefined;
         this.hide();
         this.report("Viewport forge3d-web · Waiting for WebGPU frame", previewError);
         this.invalidate();
         return { submitted: false };
       }
+      this.acceptSelection(selection, selectionFrame);
       // Check material and overlay support on the successfully submitted frame.
       if (this.verifyUpload) {
         if (!web.getTerrainMaterialReport().enabled) throw new Error("Material path unavailable");
@@ -898,14 +1125,17 @@ export class ForgeTerrainViewport {
         ground, terrain: presentedTerrain };
       this.canvas.hidden = false;
       this.presentedAppearance = { skyIntensity: this.appliedSkyIntensity,
+        mapDisplayBytes: this.mapPresentation?.allocationBytes ?? 0,
         drape: image && { width: image.width, height: image.height, level, settled: image === decoded?.image } };
-      this.report(status, previewError);
-      return { submitted: true, terrain: presentedTerrain && mesh, objectIds: displayed.map(o => o.id) };
+      const editorMapStrokes = this.editorMapStrokes;
+      const strokeStatus = editorMapStrokes ? " · Editor map strokes (GPU memory limit)" : "";
+      this.report(status + strokeStatus, previewError ?? view.failedTerrains?.values().next().value);
+      return { submitted: true, editorMapStrokes, polygonInk: this.mapPresentation?.polygonInk, terrain: presentedTerrain && mesh, objectIds: displayed.map(o => o.id) };
     } catch (error) {
       const reason = viewportErrorReason(error);
       const deviceFailure = error && typeof error === "object" && "code" in error &&
         (error.code === "DEVICE_LOST" || error.code === "RUNTIME_DISPOSED");
-      this.failure = { reason, inputs: deviceFailure ? undefined : drawInputs(view) };
+      this.failure = { reason, inputs: deviceFailure ? undefined : drawInputs(view), strokes: view.mapStrokes };
       this.release();
       this.fallback(view, reason);
       this.invalidate();

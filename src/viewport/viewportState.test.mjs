@@ -199,6 +199,29 @@ test("backend eligibility follows the headless project's mode, environment and s
   assert.equal(choose().backend, "native");
 });
 
+test("a failed sibling DEM does not disqualify the admitted terrain from WebGPU", () => {
+  const project = structuredClone(bryce);
+  project.viewport.mode = "solid";
+  project.render.shadows = project.render.sunVisibility = false;
+  const first = project.scene.objects[0];
+  const second = { ...first, id: "second" };
+  project.scene.objects = [first, second];
+  const model = new ViewportModel(project, 1);
+  const choose = (failedTerrains, editorAvailable) => viewportTerrainBackend(model.current, "auto", {
+    gpu: true, failedTerrains, editorAvailable,
+  });
+  const good = model.acceptTerrain(model.beginTerrain(second.id, 2), brycePreview());
+  for (const editorAvailable of [true, false]) {
+    assert.equal(choose(new Map(), editorAvailable).backend, "three", "unresolved siblings still need probing");
+    const result = choose(new Map([[first.id, "missing DEM"]]), editorAvailable);
+    assert.equal(result.backend, "forge3d-web");
+    assert.equal(result.object.id, second.id);
+    assert.equal(result.terrain, good);
+  }
+  model.acceptTerrain(model.beginTerrain(first.id, 2), brycePreview());
+  assert.equal(choose(new Map(), false).reason, "Multiple visible terrains");
+});
+
 test("untextured primitives share the terrain backend and keep their UUIDs without a DEM", () => {
   const model = new ViewportModel();
   const choose = (objects, editorAvailable, layers = []) => {

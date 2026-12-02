@@ -1,3 +1,5 @@
+import { prepareStrokes, type MapStrokeLayer } from "./mapStrokes";
+import type { VectorGeometry, GraticuleGeometry } from "../bridge/types";
 import { primitiveGeometry, buildCameraGizmo, buildLightGizmo } from "./viewportGeometry";
 import { isEditable } from "../state/shortcuts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -32,7 +34,7 @@ import { ViewportTransform } from "./viewportTransform";
 import { NorthArrow } from "./NorthArrow";
 import { formatDistance, mapFrame } from "./mapGrid";
 import { buildMapGrid, type MapGridHandle } from "./mapGridLayer";
-import type { Asset, CartographyLayer, Material, Project, TerrainPreview } from "../bridge/types";
+import type { Asset, Material, Project, TerrainPreview } from "../bridge/types";
 import {
   base64ToArrayBuffer,
   clearAssetCaches,
@@ -42,13 +44,11 @@ import {
 import { viewStore } from "./viewStore";
 import { isRemoteDemPath, previewResolutionForDistance, TERRAIN_RUNGS } from "../state/terrainLadder";
 import {
-  graticuleLayers,
   labelLayers,
   plateLayer,
   polygonLayers,
   topImagery,
   topRamp,
-  vectorLayers,
 } from "../state/cartography";
 import { sceneSun, lightingRig, type LightingRig } from "./lighting";
 import { rampColor } from "./colormap";
@@ -56,8 +56,6 @@ import { TERRAIN_VIEW_SIZE } from "./viewMath";
 import {
   anchorWorld,
   drapeLift,
-  drapePolylines,
-  expandPairs,
 } from "./cartography";
 import { bakeSunVisibility, visibilityBytesToRgba } from "./sunVisibility";
 import { buildPolygonMesh } from "./polygonMesh";
@@ -687,7 +685,51 @@ function disposeOverlayObjects(group: THREE.Group): void {
   }
 }
 
-/** Rebuild the label divs to match the current anchors. */
+function addEditorStrokes(runtime: Runtime, container: HTMLElement, layer: MapStrokeLayer, order: number) {
+  const groups = new Map<string, { colour: number[]; positions: number[] }>();
+  for (const { colour, endpoints } of layer.lines) {
+    const key = colour.join(",");
+    const group = groups.get(key) ?? { colour, positions: [] };
+    for (const coordinate of endpoints) group.positions.push(coordinate);
+    groups.set(key, group);
+  }
+  for (const { colour, positions } of groups.values()) {
+    const geometry = new LineSegmentsGeometry().setPositions(positions);
+    const material = new LineMaterial({ color: new THREE.Color(colour[0], colour[1], colour[2]),
+      linewidth: layer.width, transparent: true, opacity: colour[3], depthTest: true, depthWrite: false });
+    material.resolution.set(container.clientWidth, container.clientHeight);
+    const line = new LineSegments2(geometry, material);
+    line.frustumCulled = false;
+    line.renderOrder = 4 + order;
+    runtime.overlay.add(line);
+    runtime.lineMaterials.push(material);
+  }
+}
+
+function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, matrix: THREE.Matrix4,
+  camera: THREE.PerspectiveCamera, width: number, height: number) {
+  const screen = new THREE.Vector3();
+  for (const anchor of anchors) {
+    const div = divs.get(anchor.id);
+    if (!div) continue;
+    // Behind the camera: a view-space test, not the projected z.
+    screen.copy(anchor.local).applyMatrix4(matrix).applyMatrix4(camera.matrixWorldInverse);
+    if (screen.z >= -0.05 || anchor.occluded) {
+      div.style.display = "none";
+      continue;
+    }
+    screen.applyMatrix4(camera.projectionMatrix);
+    const x = (screen.x * 0.5 + 0.5) * width;
+    const y = (-screen.y * 0.5 + 0.5) * height;
+    if (x < -80 || y < -40 || x > width + 80 || y > height + 40) {
+      div.style.display = "none";
+      continue;
+    }
+    div.style.display = "";
+    div.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -115%)`;
+  }
+}
+
 function rebuildCartographyLabels(
   layer: HTMLDivElement,
   anchors: CartographyAnchor[],
@@ -926,6 +968,7 @@ export function Viewport3D({ preference, onBackend }: {
   const [cursorElevation, setCursorElevation] = useState<number | null>(null);
   const [size, setSize] = useState({ width: 960, height: 600 });
   const [problem, setProblem] = useState<string | null>(null);
+  const [mapProblem, setMapProblem] = useState<string | null>(null);
   const [backendProblem, setBackendProblem] = useState<string>();
   const [editorAvailable, setEditorAvailable] = useState(false);
   /** Shown when the GPU probe had to downgrade a feature (see Runtime.glStep). */
@@ -938,6 +981,9 @@ export function Viewport3D({ preference, onBackend }: {
 
   /** Draped cartography (vector lines, graticule): geometry loaded per stack
    *  change; the group is rebuilt, cameras never refetch. */
+  const labelLayerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<{ terrain: ViewportTerrain; layers: MapStrokeLayer[]; hasPolygon: boolean } | undefined>(undefined);
+  const strokeCache = useMemo(() => new Map<string, Promise<VectorGeometry | GraticuleGeometry>>(), [project?.id, projectGeneration]);
   const anchorsRef = useRef<CartographyAnchor[]>([]);
   const labelDivsRef = useRef(new Map<string, HTMLDivElement>());
   /** The map grid draped on the terrain (eastings/northings + edge rulers). */
@@ -1268,10 +1314,25 @@ export function Viewport3D({ preference, onBackend }: {
       if (pointer && !hoverFrameCurrent()) clearHover();
       invalidate();
     };
+    type TerrainBackend = ReturnType<ForgeTerrainViewport["prepare"]>;
+    type PendingPreview = { request: TerrainPreviewRequest; owner: TerrainBackend["runtime"]; samplingCurrent(): boolean; error?: string };
+    const previews = new Map<string, PendingPreview>();
     const view = () => {
       const runtime = runtimeRef.current;
       const frame = viewport.current;
-      return { frame, projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
+      const map = mapRef.current;
+      const mapStrokes = map && frame.terrains.get(map.terrain.request.objectId) === map.terrain ? map.layers : undefined;
+      const failedTerrains = new Map<string, string>();
+      for (const object of frame.objects) {
+        if (object.visible && object.kind.type === "terrain" && object.terrainRevision === null) {
+          failedTerrains.set(object.id, "Missing DEM asset · relink it in the Assets panel");
+        }
+      }
+      for (const [id, entry] of previews) {
+        if (entry.error && viewport.isCurrent(entry.request) && entry.samplingCurrent()) failedTerrains.set(id, entry.error);
+      }
+      return { frame, failedTerrains, mapStrokes, polygonOverlay: !!(runtime && map?.hasPolygon),
+        projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
         editor: runtime ? { objects: runtime.objects,
@@ -1280,9 +1341,6 @@ export function Viewport3D({ preference, onBackend }: {
         editorError: editorErrorRef.current };
     };
 
-    type TerrainBackend = ReturnType<ForgeTerrainViewport["prepare"]>;
-    type PendingPreview = { request: TerrainPreviewRequest; owner: TerrainBackend["runtime"]; backend: TerrainBackend["backend"]; error?: string };
-    const previews = new Map<string, PendingPreview>();
     const preparePreviews = (choice: TerrainBackend) => {
       const { runtime: owner, maxTextureDimension2D: limit } = choice;
       for (const [id, entry] of previews) {
@@ -1291,7 +1349,7 @@ export function Viewport3D({ preference, onBackend }: {
       const frame = viewport.current;
       const objects = choice.backend === "native" || (choice.backend === "forge3d-web" && owner)
         ? choice.object ? [choice.object] : []
-        : choice.backend === "three" && runtimeRef.current ? frame.objects : [];
+        : choice.backend === "three" && (runtimeRef.current || choice.reason === "Multiple visible terrains") ? frame.objects : [];
       let error: string | undefined;
       for (const object of objects) {
         if (!object.visible || object.kind.type !== "terrain") continue;
@@ -1315,15 +1373,16 @@ export function Viewport3D({ preference, onBackend }: {
         const previous = previews.get(object.id);
         // Retiring a failed surface can create another runtime for the same request.
         // Keep the diagnostic until the user changes the terrain or sampling request.
-        if (previous?.request.resolution === resolution && (previous.owner === owner ||
-            (previous.error && previous.backend === choice.backend))) {
+        if (previous?.request.resolution === resolution &&
+            (previous.error ? previous.samplingCurrent() : previous.owner === owner)) {
           error ??= previous.error;
           continue;
         }
         const request = viewport.beginTerrain(object.id, resolution);
         if (!request) continue;
         if (accepted) previewsChanged(version => version + 1);
-        const entry: PendingPreview = { request, owner, backend: choice.backend };
+        const requested = sampleResolution(asset, source.worldSpanXz);
+        const entry: PendingPreview = { request, owner, samplingCurrent: () => requested === sampleResolution(asset, source.worldSpanXz) };
         previews.set(object.id, entry);
         const current = () => mounted && viewport.isCurrent(request) && desiredResolution() === resolution &&
           (terrainViewport.backend(view()).backend === "forge3d-web"
@@ -1383,6 +1442,7 @@ export function Viewport3D({ preference, onBackend }: {
     let revision = 0;
     let lastTerrain: TerrainPresentation | undefined;
     let lastPreviewError: string | undefined;
+    let rejectedSelection: readonly string[] | undefined;
     const freeCamera = new FreeCamera(camera, target);
     // Hybrid and fallback both have an editor. Its canvas already owns input.
     const hostNavigates = () => !runtimeRef.current && owner === "orbit" && !transformHandles.active;
@@ -1667,13 +1727,16 @@ export function Viewport3D({ preference, onBackend }: {
       const redrawSelection = runtime?.selectionNeedsRender;
       if (runtime) runtime.selectionNeedsRender = false;
       if (!dirty && !navigationChanged && !moved && !runtime?.needsRender && !lost) {
-        if (!runtime) terrainViewport.refreshSelection(selection.current);
+        if (!runtime && rejectedSelection !== selection.current) {
+          rejectedSelection = terrainViewport.refreshSelection(selection.current) === false ? selection.current : undefined;
+        }
         if (redrawSelection && displayed) editor?.present(lastTerrain, lastPreviewError, displayedCamera);
         // CSS can remap the existing pixels without resizing or submitting a new buffer.
         if (layoutChanged && pointer && hoverTimer === undefined) sampleHover();
         return;
       }
       dirty = false;
+      rejectedSelection = undefined;
       if (runtime) runtime.needsRender = false;
       viewport.setCamera(readCamera());
       if (navigationChanged) {
@@ -1694,6 +1757,16 @@ export function Viewport3D({ preference, onBackend }: {
       lastTerrain = presented;
       lastPreviewError = previewError;
       editor?.present(presented, previewError);
+      if (!editor && labelLayerRef.current) {
+        const obj = presented?.submitted && viewport.current.objects.find(object => object.id === mapRef.current?.terrain.request.objectId);
+        const visible = obj && mapRef.current?.terrain === viewport.current.terrains.get(obj.id) && anchorsRef.current.length;
+        labelLayerRef.current.style.display = visible ? "" : "none";
+        if (obj && visible) {
+          const matrix = new THREE.Matrix4().makeScale(...obj.scale).setPosition(...obj.translation);
+          camera.updateMatrixWorld();
+          projectLabels(anchorsRef.current, labelDivsRef.current, matrix, camera, container.clientWidth, container.clientHeight);
+        }
+      }
       if (pointer && (displayed?.gpu !== !!presented?.submitted || !hoverFrameCurrent())) clearHover();
       const viewChanged = pointer && (layoutChanged || displayed?.frame.dimensions !== viewport.current.dimensions ||
         !displayedCamera.position.equals(camera.position) || !displayedCamera.quaternion.equals(camera.quaternion) ||
@@ -2010,10 +2083,7 @@ export function Viewport3D({ preference, onBackend }: {
     overlay.name = "cartography-overlay";
     overlay.userData.owned = true;
     scene.add(overlay);
-    const labelLayer = document.createElement("div");
-    labelLayer.className = "viewport-cartography";
-    labelLayer.setAttribute("aria-hidden", "true");
-    container.appendChild(labelLayer);
+    const labelLayer = labelLayerRef.current;
 
     const gl = renderer.getContext();
     const runtime: Runtime = {
@@ -2132,8 +2202,8 @@ export function Viewport3D({ preference, onBackend }: {
       // when the camera actually moved.
       runtime.overlay.visible = viewportModeRef.current !== "rendered" && viewport.current.terrains.size > 0;
       const hasOverlay = runtime.overlay.children.length > 0 || anchorsRef.current.length > 0;
-      const surface = runtime.overlay.visible && hasOverlay ? firstVisibleTerrain(viewport.current) : undefined;
-      const terrainGroup = surface && runtime.objects.get(surface.id);
+      const surfaceId = runtime.overlay.visible && hasOverlay && mapRef.current?.terrain.request.objectId;
+      const terrainGroup = surfaceId ? runtime.objects.get(surfaceId) : undefined;
       if (terrainGroup) {
         // The overlay and terrain group are siblings. Follow live gizmo edits
         // as well as project edits without fetching the layer geometry again.
@@ -2185,26 +2255,7 @@ export function Viewport3D({ preference, onBackend }: {
             occlusionVersionRef.current = anchorsVersionRef.current;
           }
           labelLayerEl.style.display = "";
-          const screen = new THREE.Vector3();
-          for (const anchor of anchorsRef.current) {
-            const div = labelDivsRef.current.get(anchor.id);
-            if (!div) continue;
-            // Behind the camera: a view-space test, not the projected z.
-            screen.copy(anchor.local).applyMatrix4(runtime.overlay.matrixWorld).applyMatrix4(camera.matrixWorldInverse);
-            if (screen.z >= -0.05 || anchor.occluded) {
-              div.style.display = "none";
-              continue;
-            }
-            screen.applyMatrix4(camera.projectionMatrix);
-            const x = (screen.x * 0.5 + 0.5) * width;
-            const y = (-screen.y * 0.5 + 0.5) * height;
-            if (x < -80 || y < -40 || x > width + 80 || y > height + 40) {
-              div.style.display = "none";
-              continue;
-            }
-            div.style.display = "";
-            div.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -115%)`;
-          }
+          projectLabels(anchorsRef.current, labelDivsRef.current, runtime.overlay.matrixWorld, camera, width, height);
         } else {
           labelLayerEl.style.display = "none";
         }
@@ -2223,6 +2274,9 @@ export function Viewport3D({ preference, onBackend }: {
       for (const helper of runtime.helpers) helper.update();
       return moved;
     };
+    let polygonTexture: THREE.CanvasTexture | undefined;
+    let polygonVersion = -1;
+    const polygonViewport = new THREE.Vector2();
     const depthMaterials = new WeakMap<THREE.Material, THREE.Material>();
     const depthOnly = (source: THREE.Material) => {
       let material = depthMaterials.get(source);
@@ -2258,6 +2312,34 @@ export function Viewport3D({ preference, onBackend }: {
         for (const helper of runtime.helpers) {
           if (helper.object === group) helper.visible = group.visible;
         }
+      }
+      const ink = frame?.submitted && frame.polygonInk;
+      if (!ink || polygonTexture?.image !== ink.canvas) {
+        polygonTexture?.dispose();
+        polygonTexture = undefined;
+        polygonVersion = -1;
+      }
+      if (ink) {
+        if (!polygonTexture) {
+          polygonTexture = new THREE.CanvasTexture(ink.canvas);
+          polygonTexture.generateMipmaps = false;
+          polygonTexture.minFilter = polygonTexture.magFilter = THREE.NearestFilter;
+          polygonTexture.premultiplyAlpha = true;
+        }
+        if (polygonVersion !== ink.version) {
+          polygonTexture.needsUpdate = true;
+          renderer.initTexture(polygonTexture);
+          polygonVersion = ink.version;
+        }
+        renderer.getDrawingBufferSize(polygonViewport);
+      } else polygonViewport.set(0,0);
+      for (const child of runtime.overlay.children) {
+        const uniforms = child instanceof THREE.Mesh && child.material.userData?.mapInk;
+        if (uniforms) {
+          uniforms.texture.value = polygonTexture ?? null;
+          uniforms.size.value.copy(polygonViewport);
+        }
+        if (child instanceof LineSegments2) child.visible = !frame || (frame.submitted && frame.editorMapStrokes);
       }
       if (!accepted.size || (frame && !depthTerrain)) {
         runtime.overlay.visible = false;
@@ -2335,9 +2417,10 @@ export function Viewport3D({ preference, onBackend }: {
       disposeOverlayObjects(overlay);
       scene.remove(overlay);
       overlay.clear();
-      labelLayer.remove();
+
       mapGridRef.current?.dispose();
       mapGridRef.current = null;
+      polygonTexture?.dispose();
       renderer.dispose();
       runtimeRef.current = null;
     };
@@ -2705,6 +2788,7 @@ export function Viewport3D({ preference, onBackend }: {
           .map((layer) => [
             layer.id,
             layer.type,
+            layer.name,
             layer.asset ?? "",
             layer.colour?.join(",") ?? "",
             layer.widthPx ?? 0,
@@ -2718,27 +2802,25 @@ export function Viewport3D({ preference, onBackend }: {
       )
     : "";
   // The overlay uses the same accepted grid and exaggeration as the surface.
-  const overlayTerrainId = visibleTerrain?.id;
-  // The dependency list is the rebuild rule: the visible stack's signature,
-  // the terrain key above, or the sampling resolution (the drape must
-  // follow the mesh). No extra "same signature" guard: a re-run
-  // with an unchanged signature has just cancelled the build in flight (React
-  // StrictMode runs every effect twice on mount), so skipping it left the
-  // map overlay empty until a layer was edited.
-  useEffect(() => {
+  const admittedTerrain = scene?.objects.find(object =>
+    object.kind.type === "terrain" && visibility.get(object.id) && viewport.current.terrains.has(object.id));
+  const overlayTerrainId = admittedTerrain?.id;
+  const overlayAssets = project?.assets.map(asset => assetRevision(asset, assetGenerations.get(asset.id))).join("|");
+  useLayoutEffect(() => {
     const runtime = runtimeRef.current;
     const container = containerRef.current;
-    if (!runtime || !container) return;
+    if (!container) return;
     let cancelled = false;
-
-    // The overlay always mirrors the stack: whatever it had, it drops.
-    disposeOverlayObjects(runtime.overlay);
-    runtime.overlay.visible = viewportModeRef.current !== "rendered";
-    if (runtime.labelLayer) {
-      runtime.labelLayer.style.display = runtime.overlay.visible ? "" : "none";
-      runtime.labelLayer.replaceChildren();
+    setMapProblem(null);
+    mapRef.current = undefined;
+    hostSyncRef.current?.();
+    if (runtime) {
+      disposeOverlayObjects(runtime.overlay);
+      runtime.overlay.visible = viewportModeRef.current !== "rendered";
+      runtime.lineMaterials = [];
+      runtime.needsRender = true;
     }
-    runtime.lineMaterials = [];
+    labelLayerRef.current?.replaceChildren();
     labelDivsRef.current = new Map();
     anchorsRef.current = [];
 
@@ -2746,91 +2828,59 @@ export function Viewport3D({ preference, onBackend }: {
     const terrain = overlayTerrainId && viewport.current.terrains.get(overlayTerrainId);
     const source = project?.scene.objects.find(object => object.id === overlayTerrainId)?.kind;
     const terrainAsset = source?.type === "terrain" ? project?.assets.find(asset => asset.id === source.asset) : undefined;
-    if (!project || !terrain || !terrainAsset) {
-      runtime.needsRender = true;
-      return;
-    }
+    if (!project || !terrain || !terrainAsset) return;
     const { zScale, preview } = terrain;
 
     (async () => {
       const spanXz = terrainGroundSpan(preview);
       const lift = drapeLift(spanXz, [preview.minElevation, preview.maxElevation], zScale);
-      const lineMaterials: LineMaterial[] = [];
       const anchors: CartographyAnchor[] = [];
-      const addDraped = (
-        lines: [number, number][][],
-        layer: CartographyLayer,
-        colourOverride?: [number, number, number, number],
-      ) => {
-        if (lines.length === 0) return;
-        const { positions, pairs } = drapePolylines(lines, preview, spanXz, zScale, lift);
-        if (pairs.length === 0) return;
-        const geometry = new LineSegmentsGeometry();
-        geometry.setPositions(expandPairs(positions, pairs));
-        const rgba = colourOverride ?? layer.colour ?? [1, 0.62, 0.2, 1];
-        const material = new LineMaterial({
-          color: new THREE.Color(rgba[0], rgba[1], rgba[2]),
-          linewidth: Math.max(1, layer.widthPx ?? 2),
-          transparent: true,
-          opacity: rgba[3],
-          depthTest: true,
-          // Lines drape ON the terrain: the depth test keeps the hidden
-          // stretch of a line behind a ridge hidden.
-          depthWrite: false,
-        });
-        material.resolution.set(container.clientWidth, container.clientHeight);
-        const line = new LineSegments2(geometry, material);
-        // Instanced bounding boxes are unreliable here; the overlay is tiny.
-        line.frustumCulled = false;
-        line.renderOrder = 4;
-        runtime.overlay.add(line);
-        lineMaterials.push(material);
-      };
-      for (const layer of vectorLayers(project)) {
-        const assetId = layer.asset;
-        const file = assetId
-          ? project.assets.find((entry) => entry.id === assetId)
-          : undefined;
-        if (!file) continue;
+      const layers: MapStrokeLayer[] = [];
+      const used = new Set<string>();
+      for (const layer of project.cartography ?? []) {
+        if (!layer.visible || (layer.type !== "vector" && layer.type !== "graticule")) continue;
+        const file = project.assets.find(asset => asset.id === layer.asset);
+        if (layer.type === "vector" && !file) continue;
+        const legend = layer.legendField?.trim() ?? "";
+        const interval = layer.intervalDeg ?? 1, labels = layer.labels ?? true;
+        const key = JSON.stringify([layer.type, assetRevision(terrainAsset, assetGenerations.get(terrainAsset.id)),
+          file && assetRevision(file, assetGenerations.get(file.id)), legend, interval, labels]);
+        used.add(key);
         try {
-          const legend = (layer.legendField ?? "").trim();
-          const result = await bridge.vectorGeometry(
-            terrainAsset.path,
-            file.path,
-            "",
-            legend,
-          );
+          let pending = strokeCache.get(key);
+          if (!pending) {
+            pending = layer.type === "vector" ? bridge.vectorGeometry(terrainAsset.path, file!.path, "", legend)
+              : bridge.graticuleGeometry(terrainAsset.path, interval, labels);
+            strokeCache.set(key, pending);
+            const request = pending;
+            request.catch(() => { if (strokeCache.get(key) === request) strokeCache.delete(key); });
+          }
+          const geometry = await pending;
           if (cancelled) return;
-          if (legend && result.categories && result.palette) {
-            const groups = new Map<string, [number, number][][]>();
-            for (const [index, line] of result.lines.entries()) {
-              const category = result.categories[index] ?? "";
-              const bucket = groups.get(category) ?? [];
-              bucket.push(line);
-              groups.set(category, bucket);
+          const strokes = prepareStrokes(layer, geometry, preview, zScale);
+          if (strokes.lines.some(line => line.colour[3] > 0)) {
+            layers.push(strokes);
+            if (runtime) addEditorStrokes(runtime, container, strokes, layers.length);
+          }
+          if ("labels" in geometry) {
+            const ink = labelInk(layer.colour);
+            for (const [index, annotation] of geometry.labels.entries()) {
+              anchors.push({ id: `${layer.id}:g${index}`, text: annotation.text,
+                className: `cartography-label--graticule cartography-label--${annotation.kind}`, ...ink,
+                fontSizePx: 12, local: new THREE.Vector3(...anchorWorld(preview, spanXz, zScale, annotation.u, annotation.v)),
+                occluded: false });
             }
-            const alpha = layer.colour?.[3] ?? 1;
-            for (const [value, subLines] of groups) {
-              const rgb = result.palette[value];
-              // A category absent from the palette (uncategorised) keeps the
-              // layer colour — the same rule the still applies.
-              addDraped(
-                subLines,
-                layer,
-                rgb ? [rgb[0], rgb[1], rgb[2], alpha] : layer.colour,
-              );
-            }
-          } else {
-            addDraped(result.lines, layer);
           }
         } catch (cause) {
-          if (!cancelled) {
-            setProblem(
-              `"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`,
-            );
-          }
+          if (cancelled) return;
+          setMapProblem(`"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`);
         }
       }
+      if (cancelled) return;
+      for (const key of strokeCache.keys()) if (!used.has(key)) strokeCache.delete(key);
+      const map = { terrain, layers, hasPolygon: false };
+      mapRef.current = map;
+      hostSyncRef.current?.();
       for (const layer of labelLayers(project)) {
         const source = project.cartography.find((entry) => entry.id === layer.source);
         const file = source?.asset
@@ -2861,48 +2911,8 @@ export function Viewport3D({ preference, onBackend }: {
             });
           }
         } catch (cause) {
-          if (!cancelled) {
-            setProblem(
-              `"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`,
-            );
-          }
-        }
-      }
-      for (const layer of graticuleLayers(project)) {
-        const interval = layer.intervalDeg ?? 1;
-        try {
-          const result = await bridge.graticuleGeometry(
-            terrainAsset.path,
-            interval,
-            layer.labels ?? true,
-          );
           if (cancelled) return;
-          // Drawn now: drop this layer's earlier failure (an interval edit or
-          // an engine fix), and leave any other problem standing.
-          const failure = `"${layer.name}" could not be drawn:`;
-          setProblem((current) => (current?.startsWith(failure) ? null : current));
-          addDraped(result.lines, layer);
-          const ink = labelInk(layer.colour);
-          for (const [index, annotation] of result.labels.entries()) {
-            anchors.push({
-              id: `${layer.id}:g${index}`,
-              text: annotation.text,
-              className: `cartography-label--graticule cartography-label--${annotation.kind}`,
-              ...ink,
-              // The engine's own grid annotation size.
-              fontSizePx: 12,
-              local: new THREE.Vector3(
-                ...anchorWorld(preview, spanXz, zScale, annotation.u, annotation.v),
-              ),
-              occluded: false,
-            });
-          }
-        } catch (cause) {
-          if (!cancelled) {
-            setProblem(
-              `"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`,
-            );
-          }
+          setMapProblem(`"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`);
         }
       }
       for (const layer of polygonLayers(project)) {
@@ -2910,7 +2920,7 @@ export function Viewport3D({ preference, onBackend }: {
         const file = assetId
           ? project.assets.find((entry) => entry.id === assetId)
           : undefined;
-        if (!file) continue;
+        if (!file || !runtime) continue;
         try {
           const result = await bridge.polygonGeometry(terrainAsset.path, file.path);
           if (cancelled) return;
@@ -2923,26 +2933,29 @@ export function Viewport3D({ preference, onBackend }: {
             lift,
             layer.colour ?? [0.2, 0.55, 0.75, 0.7],
           );
-          if (mesh) runtime.overlay.add(mesh);
-        } catch (cause) {
-          if (!cancelled) {
-            setProblem(
-              `"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`,
-            );
+          if (mesh) {
+            runtime.overlay.add(mesh);
+            if (!map.hasPolygon && layer.colour?.[3] !== 0) {
+              map.hasPolygon = true;
+              hostSyncRef.current?.();
+            }
           }
+        } catch (cause) {
+          if (cancelled) return;
+          setMapProblem(`"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`);
         }
       }
       if (cancelled) return;
-      runtime.lineMaterials = lineMaterials;
       anchorsRef.current = anchors;
       anchorsVersionRef.current += 1;
-      if (runtime.labelLayer) {
-        labelDivsRef.current = rebuildCartographyLabels(runtime.labelLayer, anchors);
+      if (labelLayerRef.current) {
+        labelDivsRef.current = rebuildCartographyLabels(labelLayerRef.current, anchors);
       }
-      runtime.needsRender = true;
+      if (runtime) runtime.needsRender = true;
+      hostSyncRef.current?.();
     })().catch((cause) => {
       if (!cancelled) {
-        setProblem(
+        setMapProblem(
           `the map overlay could not be built: ${cause instanceof Error ? cause.message : String(cause)}`,
         );
       }
@@ -2950,7 +2963,7 @@ export function Viewport3D({ preference, onBackend }: {
     return () => {
       cancelled = true;
     };
-  }, [cartographySignature, overlayTerrainId, previewVersion, projectGeneration, viewport]);
+  }, [cartographySignature, overlayAssets, overlayTerrainId, previewVersion, strokeCache, viewport, editorAvailable]);
 
   // A project HDRI replaces the studio sky for Material and Rendered. The
   // viewport decodes and pre-filters it here (Rendered receives the path and
@@ -3042,7 +3055,8 @@ export function Viewport3D({ preference, onBackend }: {
   type RenderScale = "1" | "2" | "4" | "project" | "dem";
   const [renderScale, setRenderScale] = useState<RenderScale>("1");
 
-  const terrainKind = visibleTerrain?.kind.type === "terrain" ? visibleTerrain.kind : null;
+  const sourceTerrain = mode === "rendered" ? visibleTerrain : admittedTerrain ?? visibleTerrain;
+  const terrainKind = sourceTerrain?.kind.type === "terrain" ? sourceTerrain.kind : null;
   const demDims = terrainKind?.dimensions ?? null;
   const terrainSource = terrainKind
     ? (state?.project.assets.find((asset) => asset.id === terrainKind.asset)?.name ?? null)
@@ -3308,6 +3322,7 @@ export function Viewport3D({ preference, onBackend }: {
   return (
     <div className="viewport" ref={containerRef}>
       <canvas ref={canvasRef} className="viewport-canvas" />
+      <div ref={labelLayerRef} className="viewport-cartography" aria-hidden="true" />
       <div className="world-x-handle" hidden>
         <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
           aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight"
@@ -3496,7 +3511,7 @@ export function Viewport3D({ preference, onBackend }: {
         </span>
         {gpuNote && <span className="viewport-gpu-note">{gpuNote}</span>}
       </div>
-      {(backendProblem || problem) && !renderedMode && <div className="viewport-problem">{backendProblem ?? problem}</div>}
+      {(backendProblem || problem || mapProblem) && !renderedMode && <div className="viewport-problem">{backendProblem ?? problem ?? mapProblem}</div>}
       {renderedMode && render.error && (
         <div className="viewport-problem">{render.error}</div>
       )}

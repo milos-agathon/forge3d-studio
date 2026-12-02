@@ -115,7 +115,7 @@ export function buildObjects(module: WebModule, objects: ViewportObject[], hiera
       const helper = kind.type === "camera" ? buildCameraGizmo(kind) : buildLightGizmo(kind);
       if (kind.type === "light") {
         const authored = new THREE.Color(...kind.color);
-        record.helperColor = helperDisplayColor(authored, settings.exposure);
+        record.helperColor = vectorDisplayColor(authored, settings.exposure);
       }
       helper.traverse(child => {
         if (child instanceof THREE.Line) {
@@ -123,7 +123,7 @@ export function buildObjects(module: WebModule, objects: ViewportObject[], hiera
           record.bounds.union(child.geometry.boundingBox!.clone().applyMatrix4(relative));
           const pos = child.geometry.attributes.position;
           const line = child.material as THREE.LineBasicMaterial;
-          if (kind.type === "camera") record.helperColor = helperDisplayColor(line.color.clone(), settings.exposure);
+          if (kind.type === "camera") record.helperColor = vectorDisplayColor(line.color.clone(), settings.exposure);
           record.opacity = line.opacity;
           for (let i = 0; i + 1 < pos.count; i += 2) {
             const endpoints = [i,i+1].map(j => new THREE.Vector3().fromBufferAttribute(pos,j).applyMatrix4(relative));
@@ -367,7 +367,7 @@ const acesOutput = new THREE.Matrix3().set(
   -.00327, -.07276, 1.07602,
 );
 
-function helperDisplayColor(color: THREE.Color, exposure: number): Triple {
+export function vectorDisplayColor(color: THREE.Color, exposure: number): Triple {
   color.multiplyScalar(exposure / .6).applyMatrix3(acesInput);
   const fit = (v: number) =>
     (v * (v + .0245786) - .000090537) / (v * (.983729 * v + .432951) + .238081);

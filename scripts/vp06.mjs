@@ -444,11 +444,20 @@ async function studio(cdp) {
     return colour === cubeOnly[i] ? C : T;
   });
   await crossSelectionReply([397,379], [397,363], 0);
-  const sampled = await cdp.evaluate(`(async () => {
-    const v=${D}, ids=[];
-    for (const pixel of ${json(pixels)}) ids.push((await v.terrainViewport.pick(v.frame,pixel))?.hit?.id);
-    return ids;
-  })()`);
+  // Keep the same frame for all 81 depth reads. Give each read its own CDP
+  // command so the transport deadline measures one GPU request.
+  await cdp.evaluate(`{
+    const { terrainViewport, frame } = ${D};
+    window.vp06PatchOwner = async pixel => (await terrainViewport.pick(frame, pixel))?.hit?.id;
+  }`);
+  const sampled = [];
+  try {
+    for (const pixel of pixels) {
+      sampled.push(await cdp.evaluate(`vp06PatchOwner(${json(pixel)})`));
+    }
+  } finally {
+    await cdp.evaluate("delete window.vp06PatchOwner");
+  }
   assert.deepEqual(sampled, owners);
   report.depthPatch = { pixels, both, groundOnly, cubeOnly, owners, sampled };
   for (const pixel of [[397,363],[397,367]]) {
@@ -521,8 +530,12 @@ function binaryGltf(document, binary) {
 async function editorControl(cdp) {
   // Exercise the mixed renderer explicitly. The transparent cartographic layer
   // keeps the meshes in the editor while WebGPU owns the relief depth.
-  const graticule = { type:"graticule", id:"1db12067-bdc6-4897-8047-f75986e6f080",
-    name:"Depth control", visible:true, intervalDeg:1, colour:[0,0,0,0], widthPx:1, labels:false };
+  const asset = { id:"06fbcdf6-ec38-4ff1-b46f-7a8bd4b2ba18", kind:"vector", name:"Depth control",
+    path:join(dirname(path), "depth-control.geojson") };
+  const geojson = JSON.stringify({type:"FeatureCollection", crs:{type:"name",properties:{name:"EPSG:26912"}}, features:[]});
+  await writeFile(asset.path, geojson);
+  const polygon = { type:"polygon", id:"1db12067-bdc6-4897-8047-f75986e6f080",
+    name:"Depth control", visible:true, asset:asset.id, colour:[0,0,0,0] };
   const file = join(dirname(path), "hybrid.studio3d");
   const scene = structuredClone(fixture);
   const sphere = structuredClone(scene.scene.objects.find(o => o.id === C));
@@ -531,7 +544,8 @@ async function editorControl(cdp) {
   sphere.kind.source.primitive = {type:"sphere",radius:1};
   sphere.transform.translation.x = 100;
   scene.scene.objects.push(sphere);
-  (scene.cartography ??= []).push(graticule);
+  scene.assets.push({...asset, byteSize:Buffer.byteLength(geojson)});
+  (scene.cartography ??= []).push(polygon);
   await writeFile(file, json(scene));
   await openBryce(cdp, file);
   await until(cdp, `${S}?.visibleIds.join() === "${T}" && ${S}.width === 794 && ${S}.height === 727 && !!${D}.runtime`);

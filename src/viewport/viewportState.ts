@@ -75,7 +75,7 @@ interface ViewportProjectSettings {
   terrainSunShadows: boolean;
   imageryAsset: string | null;
   elevationRamp: boolean;
-  drapedLayers: boolean;
+  editorCartography: boolean;
   studioSkyIntensity: number;
   sun: LightingSun | null;
   exposure: number;
@@ -87,25 +87,27 @@ function viewportProjectSettings(project: Project | null, objects: ViewportObjec
     sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
     imageryAsset: topImagery(project)?.asset ?? null,
     elevationRamp: !!topRamp(project),
-    drapedLayers: project?.cartography?.some(layer => layer.visible &&
-      (layer.type === "vector" || layer.type === "polygon" || layer.type === "graticule" || layer.type === "labels")) ?? false,
+    editorCartography: project?.cartography?.some(layer => layer.visible &&
+      (layer.type === "polygon" || layer.type === "labels")) ?? false,
     studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,
-  device: Pick<BackendState, "gpu" | "failure"> & { sunShadowsDisabled?: boolean; editorAvailable?: boolean }) {
-  const terrains = frame.objects.filter(object => object.visible && object.kind.type === "terrain");
-  const object = terrains[0];
+  device: Pick<BackendState, "gpu" | "failure"> & { sunShadowsDisabled?: boolean; editorAvailable?: boolean;
+    failedTerrains?: ReadonlyMap<string, string> }) {
+  const { sunShadowsDisabled, editorAvailable, failedTerrains, ...capabilities } = device;
+  const visible = frame.objects.filter(object => object.visible && object.kind.type === "terrain");
+  const terrains = visible.filter(object => !failedTerrains?.has(object.id));
+  const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
   const { mode, hasHdri, sunShadows, terrainSunShadows } = frame.settings;
-  const { sunShadowsDisabled, editorAvailable, ...capabilities } = device;
   const choice = chooseViewportBackend({ ...capabilities, preference, mode, hasHdri,
     terrainCount: terrains.length,
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
     terrainShadows: terrainSunShadows || (sunShadows && !sunShadowsDisabled) });
   const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
-  const terrainNeedsEditor = object && (frame.settings.drapedLayers ||
+  const terrainNeedsEditor = object && (frame.settings.editorCartography ||
     (mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp)));
   const gpuMeshes = choice.backend === "forge3d-web" && !terrainNeedsEditor && !(editorAvailable && sunShadows && !sunShadowsDisabled)
     ? meshes.filter(({ kind }) => kind.type === "mesh" &&
@@ -114,7 +116,7 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
     ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
   if (choice.backend === "forge3d-web" && editorAvailable === false) {
     const editorReason = meshes.length > gpuMeshes.length ? "Mesh objects"
-      : object && frame.settings.drapedLayers ? "Cartographic layers"
+      : object && frame.settings.editorCartography ? "Cartographic layers"
       : object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp) ? "Terrain material layers"
       : null;
     if (editorReason) return { backend: "three" as const, reason: editorReason + " require three.js", object, terrain, objects: [] as ViewportObject[] };

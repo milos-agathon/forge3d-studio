@@ -46,7 +46,7 @@ for name, low, high, sx, sz in [
         dst.write(data, 1)
 `;
 
-export async function fixtures(root, dir) {
+export async function fixtures(root, dir, { terrainFootprints = false } = {}) {
   execFileSync(process.env.FORGE3D_STUDIO_PYTHON ?? "python", ["-c", writeRasters, dir]);
   const src = JSON.parse(await readFile(join(root, "samples/bryce-terrain.studio3d"), "utf8"));
   const result = {};
@@ -70,6 +70,13 @@ export async function fixtures(root, dir) {
     Object.assign(project.viewport, { mode: "solid", gridVisible: false, hillshade: false });
     Object.assign(project.render, { shadows: false, sunVisibility: false, environment: null });
     const terrain = project.scene.objects.find(o => o.kind.type === "terrain");
+    // The footprint oracle compares every nontransparent pixel with the DEM.
+    // Camera and sun icons share the framebuffer with terrain since VP-05.
+    if (terrainFootprints && raster !== "bryce") {
+      for (const object of project.scene.objects) {
+        if (object.kind.type === "camera" || object.kind.type === "light") object.visible = false;
+      }
+    }
     const asset = project.assets.find(a => a.id === terrain.kind.asset);
     asset.path = raster === "bryce" ? resolve(root, "samples", asset.path) : join(dir, raster + ".tif");
     asset.byteSize = (await stat(asset.path)).size;

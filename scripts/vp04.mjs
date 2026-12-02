@@ -36,7 +36,7 @@ for (const path of ["src/viewport/Viewport3D.tsx", "src/viewport/forge3dWebViewp
   "scripts/vp04/exaggeration.mjs", "scripts/vp04/fixtures.mjs", "scripts/vp04/hover.mjs", "scripts/vp04/page.mjs", "scripts/vp04/projection.mjs"]) {
   report.sourceSha256[path] = sha256(await readFile(join(root, path)));
 }
-const projects = await fixtures(root, out);
+const projects = await fixtures(root, out, { terrainFootprints: true });
 console.log("VP-04 evidence", out);
 
 const desktop = (role, run, beforeStudio) => runDesktop({ root, field, out, values, report, role, beforeStudio,
