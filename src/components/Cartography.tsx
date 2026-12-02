@@ -69,6 +69,7 @@ export function LayerStack() {
           return (
             <li
               key={layer.id}
+              data-layer-id={layer.id}
               className={`layerrow${
                 layer.id === selectedLayerId ? " is-selected" : ""
               }${layer.visible ? "" : " is-hidden"}`}

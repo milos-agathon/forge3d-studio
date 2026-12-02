@@ -110,6 +110,21 @@ export function buildPolygonMesh(
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
   });
+  // The GPU canvas already contains the displayed ground ink. Shade the
+  // polygon under that same ink, using the editor's normal scene depth test.
+  // Foreground objects then cover both the terrain and the polygon naturally.
+  const ink = { texture: { value: null as THREE.Texture | null }, size: { value: new THREE.Vector2() } };
+  material.userData.mapInk = ink;
+  material.onBeforeCompile = shader => {
+    shader.uniforms.mapInk = ink.texture;
+    shader.uniforms.mapViewport = ink.size;
+    shader.fragmentShader = "uniform sampler2D mapInk;\nuniform vec2 mapViewport;\n" + shader.fragmentShader.replace(
+      "#include <colorspace_fragment>", `#include <colorspace_fragment>
+      if (mapViewport.x > 0.) {
+        vec4 stroke = texture2D(mapInk, gl_FragCoord.xy / mapViewport);
+        gl_FragColor.rgb = stroke.rgb + gl_FragColor.rgb * (1. - stroke.a);
+      }`);
+  };
   const mesh = new THREE.Mesh(geometry, material);
   mesh.renderOrder = 3;
   mesh.frustumCulled = false;
