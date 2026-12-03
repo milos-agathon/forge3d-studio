@@ -245,6 +245,13 @@ test("untextured primitives share the terrain backend and keep their UUIDs witho
   assert.equal(choose([meshObject, duplicate], false).backend, "forge3d-web");
   assert.deepEqual(choose([meshObject, duplicate], true).objects.map(o => o.id), [meshObject.id, duplicate.id]);
   assert.equal(choose([{ ...meshObject, visible: false }], false).objects.length, 0);
+  const labels = [{ type: "labels", visible: true }];
+  assert.equal(choose([meshObject, terrainObject], false, labels).backend, "forge3d-web");
+  assert.equal(choose([meshObject, terrainObject], true, labels).objects[0].id, meshObject.id);
+  const polygon = [{ type: "polygon", visible: true }];
+  const cartography = choose([meshObject, terrainObject], false, [...polygon, ...labels]);
+  assert.equal(cartography.backend, "forge3d-web");
+  assert.equal(cartography.objects[0].id, meshObject.id);
   const imagery = [{ type: "imagery", visible: true, asset: "photo" }];
   assert.equal(choose([meshObject, terrainObject], true, imagery).objects.length, 0);
   assert.equal(choose([meshObject, terrainObject], false, imagery).backend, "three");

@@ -75,7 +75,6 @@ interface ViewportProjectSettings {
   terrainSunShadows: boolean;
   imageryAsset: string | null;
   elevationRamp: boolean;
-  editorCartography: boolean;
   studioSkyIntensity: number;
   iblIntensity: number;
   sun: LightingSun | null;
@@ -88,8 +87,6 @@ function viewportProjectSettings(project: Project | null, objects: ViewportObjec
     sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
     imageryAsset: topImagery(project)?.asset ?? null,
     elevationRamp: !!topRamp(project),
-    editorCartography: project?.cartography?.some(layer => layer.visible &&
-      layer.type === "labels") ?? false,
     studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
     iblIntensity: project?.render.iblIntensity ?? 0,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
@@ -109,8 +106,7 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
     terrainShadows: terrainSunShadows || (sunShadows && !sunShadowsDisabled) });
   const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
-  const terrainNeedsEditor = object && (frame.settings.editorCartography ||
-    (mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp)));
+  const terrainNeedsEditor = object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp);
   const gpuMeshes = choice.backend === "forge3d-web" && !terrainNeedsEditor && !(editorAvailable && sunShadows && !sunShadowsDisabled)
     ? meshes.filter(({ kind }) => kind.type === "mesh" &&
         (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture))) : [];
@@ -118,8 +114,7 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
     ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
   if (choice.backend === "forge3d-web" && editorAvailable === false) {
     const editorReason = meshes.length > gpuMeshes.length ? "Mesh objects"
-      : object && frame.settings.editorCartography ? "Cartographic layers"
-      : object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp) ? "Terrain material layers"
+      : terrainNeedsEditor ? "Terrain material layers"
       : null;
     if (editorReason) return { backend: "three" as const, reason: editorReason + " require three.js", object, terrain, objects: [] as ViewportObject[] };
   }
