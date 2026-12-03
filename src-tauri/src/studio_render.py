@@ -618,7 +618,7 @@ class StudioRenderer:
             src = rgba[..., :3][mask].astype(np.float32)
             out[mask] = np.clip(src, 0, 255).astype(np.uint8)
             rendered += 1
-        return out, {"meshesRendered": rendered, "meshesSkipped": skipped, "eye": list(eye)}
+        return out, {"meshesRendered": rendered, "meshesSkipped": skipped, "eye": list(orbit["eye"])}
 
     def _mapscene_still(
         self,
