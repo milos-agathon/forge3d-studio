@@ -1,6 +1,6 @@
 // Installed on the gated desktop page before opening the fixture. Keep the
 // actual IPC responses and the vectors attached at successful runtime draws.
-export async function observePage(studio) {
+export async function observePage(studio, trace = false) {
   const originalFetch=window.fetch;
   window.geometryCalls=[];
   window.fetch=async function(resource,init) {
@@ -10,7 +10,7 @@ export async function observePage(studio) {
     if (url.hostname==="ipc.localhost" && cmd==="open_project") {
       window.vp14Open=await response.clone().json();
     }
-    if (url.hostname==="ipc.localhost" && ["vector_geometry","graticule_geometry"].includes(cmd)) {
+    if (url.hostname==="ipc.localhost" && ["vector_geometry","graticule_geometry","polygon_geometry"].includes(cmd)) {
       const body=await response.clone().json();
       geometryCalls.push({cmd,args:JSON.parse(init.body),body});
     }
@@ -21,16 +21,26 @@ export async function observePage(studio) {
   window.vp14Camera=module.Camera;
   const proto=module.Forge3DRuntime.prototype;
   const vectors=new WeakMap(), set=proto.setVectorLayers, render=proto.render;
+  let passes;
+  if (trace) {
+    const begin = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function(desc) {
+      if (passes) passes.push(desc.label ?? "");
+      return begin.call(this,desc);
+    };
+  }
   proto.setVectorLayers=function(layers) {
     const result=set.call(this,layers);
     vectors.set(this,layers);
     return result;
   };
   proto.render=function() {
+    if (trace) passes=[];
     const result=render.call(this);
     if (result && window.forge3dViewportDiagnostics?.().terrainViewport.owns(this)) {
       window.vp14Layers=vectors.get(this)?.snapshot().layers??[];
       window.vp14VectorReport=this.getVectorReport();
+      if (trace) window.vp15Trace={passes,postFx:this.getPostFxReport()};
       if(window.vp14Audit) window.vp14Audit.push(window.vp14Layers.filter(l=>l.name!=="Studio helpers"));
     }
     return result;

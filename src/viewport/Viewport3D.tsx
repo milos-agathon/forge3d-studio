@@ -1,5 +1,9 @@
 import { prepareStrokes, type MapStrokeLayer } from "./mapStrokes";
-import type { VectorGeometry, GraticuleGeometry } from "../bridge/types";
+import { EditorMapComposite } from "./editorMapComposite";
+import { EditorDepthImage } from "./editorDepthImage";
+import { prepareFill, type MapFillLayer } from "./mapPolygons";
+import { diffuseEnvironment } from "./polygonEnvironment";
+import type { PolygonGeometry, VectorGeometry, GraticuleGeometry } from "../bridge/types";
 import { primitiveGeometry, buildCameraGizmo, buildLightGizmo } from "./viewportGeometry";
 import { isEditable } from "../state/shortcuts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -47,6 +51,7 @@ import {
   labelLayers,
   plateLayer,
   polygonLayers,
+  DEFAULT_POLYGON_COLOUR,
   topImagery,
   topRamp,
 } from "../state/cartography";
@@ -58,7 +63,7 @@ import {
   drapeLift,
 } from "./cartography";
 import { bakeSunVisibility, visibilityBytesToRgba } from "./sunVisibility";
-import { buildPolygonMesh } from "./polygonMesh";
+import { buildPolygonMesh, placePolygons } from "./polygonMesh";
 import { groundSpanMetres } from "../state/groundScale";
 import { publishGroundScale, useGroundScale } from "../state/groundScaleStore";
 
@@ -149,7 +154,7 @@ interface EditorViewport {
   cursorElevation(clientX: number, clientY: number, camera: THREE.PerspectiveCamera): number | null;
   resize(dimensions: ViewportDimensions): void;
   update(): boolean;
-  present(frame: TerrainPresentation | undefined, previewError?: string, camera?: THREE.PerspectiveCamera): void;
+  present(frame: TerrainPresentation | undefined, previewError?: string, camera?: THREE.PerspectiveCamera, mapDepth?: number): void;
 }
 
 /** Per-mesh shading state: what the built content looks like, and its clay. */
@@ -162,6 +167,47 @@ interface ShadingRecord {
   ramp?: boolean;
   /** Terrain only: the baked hillshade texture (grey multiplier, below). */
   hillshade?: THREE.Texture | null;
+}
+
+function makeEditorEnvironment(path: string, texData: ReturnType<HDRLoader["parse"]>, pmrem: THREE.PMREMGenerator): LoadedEnvironment {
+  const { width, height } = texData;
+  if (!width || !height) throw new Error("the HDRI has no dimensions");
+  const source = new THREE.DataTexture(
+    texData.data as unknown as Uint16Array,
+    texData.width,
+    texData.height,
+    THREE.RGBAFormat,
+    texData.type ?? THREE.HalfFloatType,
+  );
+  source.mapping = THREE.EquirectangularReflectionMapping;
+  source.colorSpace = THREE.LinearSRGBColorSpace;
+  source.minFilter = THREE.LinearFilter;
+  source.magFilter = THREE.LinearFilter;
+  source.generateMipmaps = false;
+  source.flipY = texData.flipY ?? true;
+  source.needsUpdate = true;
+  // PMREM is what `scene.environment` expects; the source doubles as the
+  // Material background (PMREM output cannot be drawn as a skybox).
+  // A display-referred copy for the backdrop: some webviews reject a
+  // half-float texture when it is filtered, and the background is a
+  // fallback path anyway (values above 1 clip to white).
+  const background = new THREE.DataTexture(
+    // HDRLoader defaults to HalfFloatType; that is what the clamp reads.
+    clampHalfFloatToByte(texData.data as Uint16Array, width, height),
+    texData.width,
+    texData.height,
+    THREE.RGBAFormat,
+    THREE.UnsignedByteType,
+  );
+  background.mapping = THREE.EquirectangularReflectionMapping;
+  background.colorSpace = THREE.LinearSRGBColorSpace;
+  background.minFilter = THREE.LinearFilter;
+  background.magFilter = THREE.LinearFilter;
+  background.generateMipmaps = false;
+  background.flipY = source.flipY;
+  background.needsUpdate = true;
+  const target = pmrem.fromEquirectangular(source);
+  return { path, source, background, environment: target.texture, target };
 }
 
 /** Clamp half-float RGBA data to 8-bit linear values for a safe backdrop. */
@@ -982,7 +1028,8 @@ export function Viewport3D({ preference, onBackend }: {
   /** Draped cartography (vector lines, graticule): geometry loaded per stack
    *  change; the group is rebuilt, cameras never refetch. */
   const labelLayerRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<{ terrain: ViewportTerrain; layers: MapStrokeLayer[]; hasPolygon: boolean } | undefined>(undefined);
+  const mapRef = useRef<{ terrain: ViewportTerrain; layers: MapStrokeLayer[]; fills: MapFillLayer[] } | undefined>(undefined);
+  const polygonCache = useMemo(() => new Map<string, PolygonGeometry>(), [project?.id, projectGeneration]);
   const strokeCache = useMemo(() => new Map<string, Promise<VectorGeometry | GraticuleGeometry>>(), [project?.id, projectGeneration]);
   const anchorsRef = useRef<CartographyAnchor[]>([]);
   const labelDivsRef = useRef(new Map<string, HTMLDivElement>());
@@ -1164,55 +1211,7 @@ export function Viewport3D({ preference, onBackend }: {
 
   /** The project HDRI currently decoded for this viewport (one at a time). */
   const environmentRef = useRef<LoadedEnvironment | null>(null);
-  const loadEnvironment = useCallback(
-    async (path: string): Promise<LoadedEnvironment> => {
-      const runtime = runtimeRef.current;
-      if (!runtime?.pmrem) throw new Error("the viewport is not ready");
-      const payload = await bridge.readHdr(path);
-      const texData = new HDRLoader().parse(base64ToArrayBuffer(payload.base64));
-      if (!texData.data || !texData.width || !texData.height) {
-        throw new Error("the HDRI has no image data");
-      }
-      const source = new THREE.DataTexture(
-        texData.data as unknown as Uint16Array,
-        texData.width,
-        texData.height,
-        THREE.RGBAFormat,
-        texData.type ?? THREE.HalfFloatType,
-      );
-      source.mapping = THREE.EquirectangularReflectionMapping;
-      source.colorSpace = THREE.LinearSRGBColorSpace;
-      source.minFilter = THREE.LinearFilter;
-      source.magFilter = THREE.LinearFilter;
-      source.generateMipmaps = false;
-      source.flipY = texData.flipY ?? true;
-      source.needsUpdate = true;
-      // PMREM is what `scene.environment` expects; the source doubles as the
-      // Material background (PMREM output cannot be drawn as a skybox).
-      // A display-referred copy for the backdrop: some webviews reject a
-      // half-float texture when it is filtered, and the background is a
-      // fallback path anyway (values above 1 clip to white).
-      const background = new THREE.DataTexture(
-        // HDRLoader defaults to HalfFloatType; that is what the clamp reads.
-        clampHalfFloatToByte(texData.data as Uint16Array, texData.width, texData.height),
-        texData.width,
-        texData.height,
-        THREE.RGBAFormat,
-        THREE.UnsignedByteType,
-      );
-      background.mapping = THREE.EquirectangularReflectionMapping;
-      background.colorSpace = THREE.LinearSRGBColorSpace;
-      background.minFilter = THREE.LinearFilter;
-      background.magFilter = THREE.LinearFilter;
-      background.generateMipmaps = false;
-      background.flipY = source.flipY;
-      background.needsUpdate = true;
-      const target = runtime.pmrem.fromEquirectangular(source);
-      return { path, source, background, environment: target.texture, target };
-    },
-    [],
-  );
-
+  const fillEnvironmentRef = useRef<{ generation: number; sample: ReturnType<typeof diffuseEnvironment> } | null>(null);
   const lastRenderRequest = useRef(0);
   const finishCameraMove = () => {
     if (!modeRef.current) return;
@@ -1294,6 +1293,25 @@ export function Viewport3D({ preference, onBackend }: {
       setBackendProblem(error);
     }, (source, resolution, heights, owner) => {
       if (viewport.admitTerrain(source, resolution, heights, owner)) previewsChanged(version => version + 1);
+    }, (pixel, frame, depth) => {
+      const runtime = runtimeRef.current, editor = editorRef.current;
+      if (!editor || !runtime) return false;
+      if (!displayed?.gpu || displayed.frame !== frame || viewport.current !== frame || !lastTerrain?.submitted) return true;
+      const rect = terrainCanvas.getBoundingClientRect();
+      const x = rect.left + (pixel[0] + .5) * rect.width / terrainCanvas.width;
+      const y = rect.top + (pixel[1] + .5) * rect.height / terrainCanvas.height;
+      const gl = runtime.renderer.getContext();
+      const editorPixel = canvasPixel(x, y, canvas.getBoundingClientRect(),
+        {width: gl.drawingBufferWidth, height: gl.drawingBufferHeight});
+      if (!editorPixel) return true;
+      const rgba = new Uint8Array(4);
+      try {
+        editor.present(lastTerrain, lastPreviewError, displayedCamera, depth);
+        gl.readPixels(editorPixel[0], gl.drawingBufferHeight - 1 - editorPixel[1], 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return rgba[3] === 255;
+      } finally {
+        if (depth !== undefined) editor.present(lastTerrain, lastPreviewError, displayedCamera);
+      }
     });
     const transformHandles = new ViewportTransform(grip, terrainCanvas, () => {
       const selected = transformTargetRef.current;
@@ -1321,7 +1339,7 @@ export function Viewport3D({ preference, onBackend }: {
       const runtime = runtimeRef.current;
       const frame = viewport.current;
       const map = mapRef.current;
-      const mapStrokes = map && frame.terrains.get(map.terrain.request.objectId) === map.terrain ? map.layers : undefined;
+      const mappedTerrain = map && frame.terrains.get(map.terrain.request.objectId) === map.terrain ? map : undefined;
       const failedTerrains = new Map<string, string>();
       for (const object of frame.objects) {
         if (object.visible && object.kind.type === "terrain" && object.terrainRevision === null) {
@@ -1331,7 +1349,9 @@ export function Viewport3D({ preference, onBackend }: {
       for (const [id, entry] of previews) {
         if (entry.error && viewport.isCurrent(entry.request) && entry.samplingCurrent()) failedTerrains.set(id, entry.error);
       }
-      return { frame, failedTerrains, mapStrokes, polygonOverlay: !!(runtime && map?.hasPolygon),
+      const environment = fillEnvironmentRef.current;
+      return { frame, failedTerrains, fillEnvironment: environment?.generation === frame.projectGeneration ? environment.sample : undefined,
+        mapStrokes: mappedTerrain?.layers, mapFills: mappedTerrain?.fills, mapTerrain: mappedTerrain?.terrain,
         projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
@@ -1749,14 +1769,22 @@ export function Viewport3D({ preference, onBackend }: {
       setQuaternion(previous => previous.some((value, index) => Math.abs(value - quaternion[index]) > 1e-4) ? quaternion : previous);
       const choice = terrainViewport.prepare(view());
       const previewError = preparePreviews(choice);
-      const presented = terrainViewport.draw(view(), previewError);
+      const inputs = view();
+      let presented = terrainViewport.draw(inputs, previewError);
       // The standalone renderer consumes pose arrays. Refresh the pan basis
       // on submission, as three.js does when it renders the Field camera.
       if (!editor && presented?.submitted) camera.updateMatrix();
       transformHandles.refresh();
+      try {
+        editor?.present(presented, previewError);
+      } catch (error) {
+        if (!presented?.submitted || !presented.mixedMap) throw error;
+        terrainViewport.rejectDisplay(inputs, error);
+        presented = undefined;
+        editor?.present(presented, previewError);
+      }
       lastTerrain = presented;
       lastPreviewError = previewError;
-      editor?.present(presented, previewError);
       if (!editor && labelLayerRef.current) {
         const obj = presented?.submitted && viewport.current.objects.find(object => object.id === mapRef.current?.terrain.request.objectId);
         const visible = obj && mapRef.current?.terrain === viewport.current.terrains.get(obj.id) && anchorsRef.current.length;
@@ -2274,9 +2302,7 @@ export function Viewport3D({ preference, onBackend }: {
       for (const helper of runtime.helpers) helper.update();
       return moved;
     };
-    let polygonTexture: THREE.CanvasTexture | undefined;
-    let polygonVersion = -1;
-    const polygonViewport = new THREE.Vector2();
+
     const depthMaterials = new WeakMap<THREE.Material, THREE.Material>();
     const depthOnly = (source: THREE.Material) => {
       let material = depthMaterials.get(source);
@@ -2297,7 +2323,15 @@ export function Viewport3D({ preference, onBackend }: {
       }
       return material;
     };
-    const present: EditorViewport["present"] = (frame, previewError, drawCamera = camera) => {
+    const depthImage = new EditorDepthImage();
+    let composite: EditorMapComposite | undefined;
+    const present: EditorViewport["present"] = (frame, previewError, drawCamera = camera, mapDepth) => {
+      const mixedMap = frame?.submitted ? frame.mixedMap : undefined;
+      if (composite && composite.device !== mixedMap?.device) {
+        composite.dispose();
+        composite = undefined;
+        canvas.style.opacity = "";
+      }
       // While WebGPU owns terrain presentation, the editor can only use the
       // successfully submitted terrain, and only for depth.
       const depthTerrain = frame?.submitted ? frame.terrain : undefined;
@@ -2313,33 +2347,10 @@ export function Viewport3D({ preference, onBackend }: {
           if (helper.object === group) helper.visible = group.visible;
         }
       }
-      const ink = frame?.submitted && frame.polygonInk;
-      if (!ink || polygonTexture?.image !== ink.canvas) {
-        polygonTexture?.dispose();
-        polygonTexture = undefined;
-        polygonVersion = -1;
-      }
-      if (ink) {
-        if (!polygonTexture) {
-          polygonTexture = new THREE.CanvasTexture(ink.canvas);
-          polygonTexture.generateMipmaps = false;
-          polygonTexture.minFilter = polygonTexture.magFilter = THREE.NearestFilter;
-          polygonTexture.premultiplyAlpha = true;
-        }
-        if (polygonVersion !== ink.version) {
-          polygonTexture.needsUpdate = true;
-          renderer.initTexture(polygonTexture);
-          polygonVersion = ink.version;
-        }
-        renderer.getDrawingBufferSize(polygonViewport);
-      } else polygonViewport.set(0,0);
       for (const child of runtime.overlay.children) {
-        const uniforms = child instanceof THREE.Mesh && child.material.userData?.mapInk;
-        if (uniforms) {
-          uniforms.texture.value = polygonTexture ?? null;
-          uniforms.size.value.copy(polygonViewport);
+        if (child instanceof LineSegments2 || child instanceof THREE.Mesh) {
+          child.visible = !frame || (frame.submitted && frame.editorMapStrokes);
         }
-        if (child instanceof LineSegments2) child.visible = !frame || (frame.submitted && frame.editorMapStrokes);
       }
       if (!accepted.size || (frame && !depthTerrain)) {
         runtime.overlay.visible = false;
@@ -2359,8 +2370,28 @@ export function Viewport3D({ preference, onBackend }: {
         const background = scene.background;
         scene.background = null;
         renderer.setClearAlpha(0);
-        try { renderer.render(scene, drawCamera); }
-        finally {
+        const autoClear = renderer.autoClear;
+        try {
+          if (mapDepth !== undefined) {
+            // Both cameras use the same normalized window depth. Seed the editor
+            // depth buffer with the native hit, so only foreground coverage
+            // (including the real material's alpha test) reaches this probe.
+            const levels = 2 ** Math.min(24,runtime.depthBits) - 1;
+            renderer.state.buffers.depth.setClear(Math.max(0, Math.ceil(mapDepth * levels) - 1) / levels);
+            renderer.clear();
+            renderer.state.buffers.depth.setClear(1);
+            renderer.autoClear = false;
+          }
+          if (mixedMap && mapDepth === undefined) {
+            composite ??= new EditorMapComposite(mixedMap.device, canvas, depthImage);
+            composite.present(renderer, scene, drawCamera, mixedMap);
+            canvas.style.opacity = "0";
+          } else {
+            renderer.render(scene, drawCamera);
+          }
+        } finally {
+          renderer.autoClear = autoClear;
+          renderer.state.buffers.depth.setClear(1);
           for (const { surface, order, material } of saved) {
             surface.material = material;
             surface.renderOrder = order;
@@ -2389,6 +2420,8 @@ export function Viewport3D({ preference, onBackend }: {
 
     return () => {
       editorRef.current = null;
+      composite?.dispose();
+      canvas.style.opacity = "";
       gizmo.detach();
       gizmo.dispose();
       orbit.dispose();
@@ -2420,7 +2453,6 @@ export function Viewport3D({ preference, onBackend }: {
 
       mapGridRef.current?.dispose();
       mapGridRef.current = null;
-      polygonTexture?.dispose();
       renderer.dispose();
       runtimeRef.current = null;
     };
@@ -2878,8 +2910,35 @@ export function Viewport3D({ preference, onBackend }: {
       }
       if (cancelled) return;
       for (const key of strokeCache.keys()) if (!used.has(key)) strokeCache.delete(key);
-      const map = { terrain, layers, hasPolygon: false };
-      mapRef.current = map;
+      const fills: MapFillLayer[] = [];
+      const activeKeys = new Set<string>();
+      for (const layer of polygonLayers(project)) {
+        const file = project.assets.find(entry => entry.id === layer.asset);
+        if (!file) continue;
+        const key = JSON.stringify([assetRevision(terrainAsset, assetGenerations.get(terrainAsset.id)),
+          assetRevision(file, assetGenerations.get(file.id))]);
+        activeKeys.add(key);
+        try {
+          const raw = polygonCache.get(key) ?? await bridge.polygonGeometry(terrainAsset.path, file.path);
+          if (cancelled) return;
+          polygonCache.set(key, raw);
+          const parts = placePolygons(raw.exteriors, raw.holes, preview, spanXz, zScale, lift);
+          const colour = layer.colour ?? DEFAULT_POLYGON_COLOUR;
+          if (!parts.length || !colour[3]) continue;
+          const fill = prepareFill(layer.id, colour, parts, preview);
+          if (fill) fills.push(fill);
+          if (runtime) {
+            const mesh = buildPolygonMesh(parts, colour);
+            if (mesh) runtime.overlay.add(mesh);
+          }
+        } catch (cause) {
+          if (cancelled) return;
+          setMapProblem(`"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`);
+        }
+      }
+      if (cancelled) return;
+      for (const key of polygonCache.keys()) if (!activeKeys.has(key)) polygonCache.delete(key);
+      mapRef.current = { terrain, layers, fills };
       hostSyncRef.current?.();
       for (const layer of labelLayers(project)) {
         const source = project.cartography.find((entry) => entry.id === layer.source);
@@ -2915,37 +2974,6 @@ export function Viewport3D({ preference, onBackend }: {
           setMapProblem(`"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`);
         }
       }
-      for (const layer of polygonLayers(project)) {
-        const assetId = layer.asset;
-        const file = assetId
-          ? project.assets.find((entry) => entry.id === assetId)
-          : undefined;
-        if (!file || !runtime) continue;
-        try {
-          const result = await bridge.polygonGeometry(terrainAsset.path, file.path);
-          if (cancelled) return;
-          const mesh = buildPolygonMesh(
-            result.exteriors,
-            result.holes,
-            preview,
-            spanXz,
-            zScale,
-            lift,
-            layer.colour ?? [0.2, 0.55, 0.75, 0.7],
-          );
-          if (mesh) {
-            runtime.overlay.add(mesh);
-            if (!map.hasPolygon && layer.colour?.[3] !== 0) {
-              map.hasPolygon = true;
-              hostSyncRef.current?.();
-            }
-          }
-        } catch (cause) {
-          if (cancelled) return;
-          setMapProblem(`"${layer.name}" could not be drawn: ${cause instanceof Error ? cause.message : String(cause)}`);
-        }
-      }
-      if (cancelled) return;
       anchorsRef.current = anchors;
       anchorsVersionRef.current += 1;
       if (labelLayerRef.current) {
@@ -2963,75 +2991,59 @@ export function Viewport3D({ preference, onBackend }: {
     return () => {
       cancelled = true;
     };
-  }, [cartographySignature, overlayAssets, overlayTerrainId, previewVersion, strokeCache, viewport, editorAvailable]);
+  }, [cartographySignature, overlayAssets, overlayTerrainId, previewVersion, strokeCache, polygonCache, viewport, editorAvailable]);
 
-  // A project HDRI replaces the studio sky for Material and Rendered. The
-  // viewport decodes and pre-filters it here (Rendered receives the path and
-  // lets the engine upload it); a replaced map is freed after the new one is
-  // bound, and a failed load keeps whatever was lighting the scene before.
-  // The rig owns the project→renderer mapping, including which HDRI file the
-  // project points at; keep one lookup.
-  const environmentPath = state ? lightingRig(state.project).environment : null;
+  // Decode the project HDR once for both the editor PMREM and WebGPU fills.
+  const environmentAsset = project?.assets.find(asset => asset.id === project.render.environment);
+  const environmentPath = environmentAsset?.path;
+  const environmentRevision = environmentAsset && assetRevision(environmentAsset, assetGenerations.get(environmentAsset.id));
+  const needsEnvironment = editorAvailable || !!polygonLayers(project).length;
   useEffect(() => {
     const runtime = runtimeRef.current;
-    if (!runtime) return;
     let cancelled = false;
-    const settings = stateRef.current?.project.render;
     const apply = () => {
-      applyEnvironment(
-        runtime,
-        viewportModeRef.current === "solid" ? "solid" : "material",
-        settings?.iblIntensity ?? 1,
-        settings?.environmentBackgroundIntensity ?? 1,
-      );
-      runtime.needsRender = true;
+      if (runtime) {
+        const settings = stateRef.current?.project.render;
+        applyEnvironment(runtime, viewportModeRef.current === "solid" ? "solid" : "material",
+          settings?.iblIntensity ?? 1, settings?.environmentBackgroundIntensity ?? 1);
+        runtime.needsRender = true;
+      }
+      hostSyncRef.current?.();
     };
-
-    if (!environmentPath) {
+    const replaceEditorEnvironment = (loaded: LoadedEnvironment | null) => {
       const previous = environmentRef.current;
-      environmentRef.current = null;
+      environmentRef.current = loaded;
+      if (runtime) {
+        runtime.environment = loaded?.environment ?? runtime.studioEnvironment;
+        runtime.environmentBackground = loaded?.background ?? null;
+      }
       previous?.source.dispose();
       previous?.background.dispose();
       previous?.target.dispose();
-      runtime.environment = runtime.studioEnvironment;
-      runtime.environmentBackground = null;
+    };
+    if (!environmentPath || !needsEnvironment) {
+      fillEnvironmentRef.current = null;
+      replaceEditorEnvironment(null);
       apply();
       return;
     }
-
-    void loadEnvironment(environmentPath)
-      .then((loaded) => {
-        if (cancelled) {
-          loaded.source.dispose();
-          loaded.target.dispose();
-          return;
-        }
-        const previous = environmentRef.current;
-        environmentRef.current = loaded;
-        runtime.environment = loaded.environment;
-        runtime.environmentBackground = loaded.background;
-          // The PMREM output is new; let the probe see this texture.
+    void bridge.readHdr(environmentPath).then(payload => {
+      if (cancelled) return;
+      const decoded = new HDRLoader().parse(base64ToArrayBuffer(payload.base64));
+      if (!decoded.data || !decoded.width || !decoded.height) throw new Error("the HDRI has no image data");
+      const sample = diffuseEnvironment(decoded.data as Uint16Array, decoded.width, decoded.height);
+      if (runtime?.pmrem) {
+        replaceEditorEnvironment(makeEditorEnvironment(environmentPath, decoded, runtime.pmrem));
         runtime.glProbed = false;
-        apply();
-        if (previous && previous.path !== loaded.path) {
-          previous.source.dispose();
-          previous.background.dispose();
-          previous.target.dispose();
-        }
-        setProblem((current) =>
-          current && current.startsWith("Could not load HDRI") ? null : current,
-        );
-      })
-      .catch((cause) => {
-        if (cancelled) return;
-        setProblem(
-          `Could not load HDRI ${environmentPath}: ${cause instanceof Error ? cause.message : cause}`,
-        );
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [environmentPath, loadEnvironment]);
+      }
+      fillEnvironmentRef.current = { generation: projectGeneration, sample };
+      apply();
+      setProblem(current => current?.startsWith("Could not load HDRI") ? null : current);
+    }).catch(cause => {
+      if (!cancelled) setProblem(`Could not load HDRI ${environmentPath}: ${cause instanceof Error ? cause.message : cause}`);
+    });
+    return () => { cancelled = true; };
+  }, [environmentPath, environmentRevision, needsEnvironment, projectGeneration]);
 
   // The decoded HDRI belongs to the viewport, not the cache, so free it here.
   useEffect(

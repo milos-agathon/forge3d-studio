@@ -11,6 +11,8 @@ import * as THREE from "three";
 import type { HeightPreview } from "./cartography.ts";
 import { worldPosition } from "./cartography.ts";
 
+export const polygonRenderOrder = 3;
+
 export interface PolygonMeshData {
   positions: Float32Array;
   indices: Uint32Array;
@@ -27,106 +29,77 @@ function signedArea(ring: [number, number][]): number {
   return area / 2;
 }
 
-/**
- * Triangulate a layer's polygons (exterior + holes) onto the terrain.
- *
- * Ring windings are normalised first (exterior CCW, holes CW) so the
- * tessellator gets the orientation it expects regardless of the file's own
- * winding.
- */
-export function buildPolygonGeometry(
-  exteriors: [number, number][][],
-  holes: [number, number][][][],
-  preview: HeightPreview,
-  spanXz: [number, number],
-  zScale: number,
-  lift: number,
-): PolygonMeshData {
-  const positions: number[] = [];
-  const indices: number[] = [];
-  for (let feature = 0; feature < exteriors.length; feature += 1) {
-    const exterior = exteriors[feature];
-    if (!exterior || exterior.length < 3) continue;
-    const contour = [...exterior];
-    if (signedArea(contour) < 0) contour.reverse();
-    const holesOfFeature = (holes[feature] ?? [])
-      .filter((ring) => ring && ring.length >= 3)
-      .map((ring) => (signedArea(ring) > 0 ? [...ring].reverse() : ring));
-    const contourVecs = contour.map(([u, v]) => new THREE.Vector2(u, v));
-    const holeVecs = holesOfFeature.map((ring) => ring.map(([u, v]) => new THREE.Vector2(u, v)));
-    const triangles = THREE.ShapeUtils.triangulateShape(contourVecs, holeVecs);
-    if (triangles.length === 0) continue;
-    const base = positions.length / 3;
-    // Input order is preserved: contour vertices first, then the hole rings
-    // in order — triangulateShape's indices refer to that order.
-    const all = [...contour, ...holesOfFeature.flat()];
-    for (const [u, v] of all) {
-      const [x, y, z] = worldPosition(preview, spanXz, zScale, u, v, lift);
-      positions.push(x, y, z);
-    }
-    for (const triangle of triangles) {
-      indices.push(base + triangle[0], base + triangle[1], base + triangle[2]);
-    }
-  }
-  return {
-    positions: new Float32Array(positions),
-    indices: new Uint32Array(indices),
-  };
+type UV = [number, number];
+export type Position = [number, number, number];
+export type PolygonPart = Position[][] & { triangles?: number[][] };
+
+function normalizeRing(raw: UV[], exterior: boolean) {
+  const ring = raw.filter(([u,v], i) => !i || u !== raw[i-1][0] || v !== raw[i-1][1]);
+  const area = signedArea(ring);
+  if (ring.length < 3 || !Number.isFinite(area) || !area) return [];
+  if ((area > 0) !== exterior) ring.reverse();
+  if (ring[0][0] === ring.at(-1)![0] && ring[0][1] === ring.at(-1)![1]) ring.pop();
+  return ring;
 }
 
-/** One mesh per polygon layer: colour/opacity from the layer, one draw call. */
-export function buildPolygonMesh(
-  exteriors: [number, number][][],
-  holes: [number, number][][][],
-  preview: HeightPreview,
-  spanXz: [number, number],
-  zScale: number,
-  lift: number,
-  colour: [number, number, number, number],
-): THREE.Mesh | null {
-  const { positions, indices } = buildPolygonGeometry(
-    exteriors,
-    holes,
-    preview,
-    spanXz,
-    zScale,
-    lift,
-  );
-  if (positions.length === 0) return null;
+function triangulate(rings: UV[][]) {
+  const [outer, ...holes] = rings.map(ring => ring.map(([x,y]) => new THREE.Vector2(x,y)));
+  return THREE.ShapeUtils.triangulateShape(outer, holes);
+}
+
+export function polygonTriangles(part: PolygonPart) {
+  return part.triangles ?? triangulate(part.map(ring => ring.map(([x,,z]) => [x,z])));
+}
+
+export function placePolygons(exteriors: UV[][], holes: UV[][][], preview: HeightPreview,
+  span: [number,number], zScale: number, lift: number): PolygonPart[] {
+  const parts: PolygonPart[] = [];
+  for (const [i, raw] of exteriors.entries()) {
+    const outer = normalizeRing(raw, true);
+    if (!outer.length) continue;
+    const interiors = (holes[i] ?? []).map(r => normalizeRing(r, false)).filter(r => r.length);
+    const rings = [outer, ...interiors];
+    const part: PolygonPart = rings.map(ring => ring.map(([u,v]) => worldPosition(preview, span, zScale, u, v, lift)));
+    // Field makes its diagonal and hole-bridge choices in source UV space.
+    // A non-square DEM can change Earcut's choices if triangulated in metres.
+    part.triangles = triangulate(rings);
+    if (part.triangles.length) parts.push(part);
+  }
+  return parts;
+}
+
+function meshData(parts: PolygonPart[]): PolygonMeshData {
+  const positions: number[] = [], indices: number[] = [];
+  for (const rings of parts) {
+    const triangles = polygonTriangles(rings);
+    if (!triangles.length) continue;
+    const base = positions.length / 3;
+    for (const ring of rings) for (const p of ring) positions.push(...p);
+    for (const tri of triangles) indices.push(base + tri[0], base + tri[1], base + tri[2]);
+  }
+  return { positions: new Float32Array(positions), indices: new Uint32Array(indices) };
+}
+
+export function buildPolygonGeometry(exteriors: UV[][], holes: UV[][][], preview: HeightPreview,
+  span: [number,number], zScale: number, lift: number) {
+  return meshData(placePolygons(exteriors, holes, preview, span, zScale, lift));
+}
+
+export function buildPolygonMesh(parts: PolygonPart[], colour: [number, number, number, number]) {
+  const { positions, indices } = meshData(parts);
+  if (!positions.length) return null;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   geometry.computeVertexNormals();
   const material = new THREE.MeshStandardMaterial({
     color: new THREE.Color(colour[0], colour[1], colour[2]),
-    roughness: 0.95,
-    metalness: 0.0,
-    transparent: colour[3] < 1,
-    opacity: colour[3],
-    side: THREE.DoubleSide,
-    // It is a drape, not a rival surface: lose the depth fight politely.
-    depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -2,
+    roughness: 0.95, metalness: 0, transparent: colour[3] < 1, opacity: colour[3],
+    side: THREE.DoubleSide, depthWrite: false, polygonOffset: true,
+    polygonOffsetFactor: -2, polygonOffsetUnits: -2,
   });
-  // The GPU canvas already contains the displayed ground ink. Shade the
-  // polygon under that same ink, using the editor's normal scene depth test.
-  // Foreground objects then cover both the terrain and the polygon naturally.
-  const ink = { texture: { value: null as THREE.Texture | null }, size: { value: new THREE.Vector2() } };
-  material.userData.mapInk = ink;
-  material.onBeforeCompile = shader => {
-    shader.uniforms.mapInk = ink.texture;
-    shader.uniforms.mapViewport = ink.size;
-    shader.fragmentShader = "uniform sampler2D mapInk;\nuniform vec2 mapViewport;\n" + shader.fragmentShader.replace(
-      "#include <colorspace_fragment>", `#include <colorspace_fragment>
-      if (mapViewport.x > 0.) {
-        vec4 stroke = texture2D(mapInk, gl_FragCoord.xy / mapViewport);
-        gl_FragColor.rgb = stroke.rgb + gl_FragColor.rgb * (1. - stroke.a);
-      }`);
-  };
   const mesh = new THREE.Mesh(geometry, material);
-  mesh.renderOrder = 3;
+  mesh.renderOrder = polygonRenderOrder;
   mesh.frustumCulled = false;
   return mesh;
 }

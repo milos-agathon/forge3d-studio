@@ -528,14 +528,16 @@ function binaryGltf(document, binary) {
 }
 
 async function editorControl(cdp) {
-  // Exercise the mixed renderer explicitly. The transparent cartographic layer
-  // keeps the meshes in the editor while WebGPU owns the relief depth.
+  // An empty label layer keeps the meshes in the editor while WebGPU owns
+  // the relief depth. Its source adds no visible marks to the pick fixture.
   const asset = { id:"06fbcdf6-ec38-4ff1-b46f-7a8bd4b2ba18", kind:"vector", name:"Depth control",
     path:join(dirname(path), "depth-control.geojson") };
   const geojson = JSON.stringify({type:"FeatureCollection", crs:{type:"name",properties:{name:"EPSG:26912"}}, features:[]});
   await writeFile(asset.path, geojson);
-  const polygon = { type:"polygon", id:"1db12067-bdc6-4897-8047-f75986e6f080",
-    name:"Depth control", visible:true, asset:asset.id, colour:[0,0,0,0] };
+  const source = { type:"vector", id:"1db12067-bdc6-4897-8047-f75986e6f080",
+    name:"Depth control source", visible:false, asset:asset.id, widthPx:1, colour:[0,0,0,1] };
+  const labels = { type:"labels", id:"45f6f7a8-b741-4fab-9e44-1bbdfac62d18",
+    name:"Depth control", visible:true, source:source.id, field:"name", sizePx:12, colour:[0,0,0,1] };
   const file = join(dirname(path), "hybrid.studio3d");
   const scene = structuredClone(fixture);
   const sphere = structuredClone(scene.scene.objects.find(o => o.id === C));
@@ -545,7 +547,7 @@ async function editorControl(cdp) {
   sphere.transform.translation.x = 100;
   scene.scene.objects.push(sphere);
   scene.assets.push({...asset, byteSize:Buffer.byteLength(geojson)});
-  (scene.cartography ??= []).push(polygon);
+  (scene.cartography ??= []).push(source,labels);
   await writeFile(file, json(scene));
   await openBryce(cdp, file);
   await until(cdp, `${S}?.visibleIds.join() === "${T}" && ${S}.width === 794 && ${S}.height === 727 && !!${D}.runtime`);
@@ -578,7 +580,10 @@ async function editorControl(cdp) {
     let projected;
     if (actual) {
       assert.deepEqual(result.pick.pixel, pixel);
-      const s = submittedAtClick ?? result.submission;
+      // Pointer release may submit a final orbit pose. The pick observer
+      // captures that exact submission synchronously at the host call.
+      const s = result.submission ?? submittedAtClick;
+      if (submittedAtClick) assert.equal(s.sequence,actual.frameRevision,label+" pick frame");
       if (s) {
         const pos = actual.worldPosition.map((v,i) => (v-s.placement.translation[i])/s.placement.scale);
         projected = new Camera(s.camera).worldToScreen(pos, s);
@@ -588,7 +593,8 @@ async function editorControl(cdp) {
           return {x:(p.x+1)*renderer.domElement.width/2, y:(1-p.y)*renderer.domElement.height/2};
         })()`);
       }
-      assert.ok(Math.hypot(projected.x-pixel[0]-.5, projected.y-pixel[1]-.5) < .001);
+      assert.ok(Math.hypot(projected.x-pixel[0]-.5, projected.y-pixel[1]-.5) < .001,
+        JSON.stringify({label,pixel,projected,revision:actual.frameRevision,submission:s?.sequence,beforePress:submittedAtClick?.sequence}));
     }
     report.clicks.push({label, disposition:calls.length ? "applied" : "ignored", frameRevision:actual?.frameRevision,
       mode:result.mode, backend:backend ?? (expected === C || !calls.length ? "three.js (WebGPU terrain)" : "forge3d-web (editor enabled)"), dpr:result.dpr, pixel,

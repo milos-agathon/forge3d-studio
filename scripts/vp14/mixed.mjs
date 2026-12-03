@@ -35,13 +35,14 @@ export async function checkMixedGrid(cdp, fixture, out) {
   await button("Graticule");
   const state = `(() => {
     const h=forge3dViewportDiagnostics(), children=h.runtime?.overlay.children ?? [];
-    return {maps:(window.vp14Layers??[]).filter(l=>l.name!=="Studio helpers").map(l=>l.name),
+    return {maps:(window.vp14Layers??[]).filter(l=>l.features.some(f=>f.kind==="line") && l.name!=="Studio helpers").map(l=>l.name),
       editorLines:children.filter(o=>o.visible && o.type==="LineSegments2").length,
-      fills:children.filter(o=>o.visible && o.type==="Mesh" && o.renderOrder===3).length,
+      fills:(window.vp14Layers??[]).filter(l=>l.features.some(f=>f.kind==="polygon")).map(l=>l.name),
+      editorFills:children.filter(o=>o.visible && o.type==="Mesh" && o.renderOrder===3).length,
       labels:document.querySelectorAll(".cartography-label--graticule").length,
       webgl:h.runtime?.renderer.getContext().constructor.name,mode:h.frame.settings.mode};
   })()`;
-  const ready = (maps,fills) => wait(`((s)=>s.maps.length===${maps} && s.fills===${fills} &&
+  const ready = (maps,fills) => wait(`((s)=>s.maps.length===${maps} && JSON.stringify(s.fills)===${JSON.stringify(JSON.stringify(fills?[fixture.polygonId]:[]))} && s.editorFills===0 &&
     s.editorLines===0 && s.labels===${maps ? 5 : 0})(${state})`);
   const results = [];
   for (const mode of ["Solid","Material"]) {

@@ -11,6 +11,8 @@
  * Runs with zero dependencies:
  *   npm test   (node --experimental-strip-types src/viewport/lighting.test.ts)
  */
+import { DataUtils, Vector3 } from "three";
+import { diffuseEnvironment } from "./polygonEnvironment.ts";
 import { lightingRig } from "./lighting.ts";
 import fixtureJson from "../../tests/fixtures/lighting-rig.json" with { type: "json" };
 import type { Project, RenderSettings } from "../bridge/types";
@@ -135,5 +137,22 @@ near("first effectively visible sun",lightingRig(parented).sun!.color[2],1);
 
 if (failures > 0) {
   throw new Error(`${failures} lighting-rig assertion(s) failed`);
+}
+
+
+// The upper and lower hemispheres have different RGB. Irradiance follows the
+// normal and the HDR loader's north-first row order, including the sRGB-free scale.
+const width = 32, height = 16;
+const data = new Uint16Array(width * height * 4);
+for (let y = 0; y < height; y++) {
+  for (let x = 0; x < width; x++) {
+    const rgb = y < height / 2 ? [2, .5, .25] : [.25, .5, 2];
+    data.set([...rgb, 1].map(DataUtils.toHalfFloat), 4 * (y * width + x));
+  }
+}
+const sample = diffuseEnvironment(data, width, height);
+for (const [direction, expected] of [[1, [2, .5, .25]], [-1, [.25, .5, 2]]] as const) {
+  const actual = sample(new Vector3(0, direction, 0));
+  if (actual.some((v, i) => Math.abs(v - expected[i]) > .02)) throw Error("HDRI irradiance " + actual);
 }
 console.log("lightingRig: all assertions passed");
