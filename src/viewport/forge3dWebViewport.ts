@@ -1236,7 +1236,7 @@ export class ForgeTerrainViewport {
         mapDisplayBytes: (this.mapPresentation?.allocationBytes ?? 0) + (packet?.mixedBytes ?? 0),
         drape: image && { width: image.width, height: image.height, level, settled: image === decoded?.image } };
       const editorMapStrokes = this.editorMapStrokes;
-      const strokeStatus = editorMapStrokes ? " · Editor map strokes (GPU memory limit)" : "";
+      const strokeStatus = editorMapStrokes ? " Â· Editor map strokes (GPU memory limit)" : "";
       this.report(status + strokeStatus, previewError ?? view.failedTerrains?.values().next().value);
       return { submitted: true, editorMapStrokes, mixedMap, terrain: presentedTerrain && mesh, objectIds: displayed.map(o => o.id) };
     } catch (error) {

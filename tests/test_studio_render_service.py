@@ -795,12 +795,7 @@ def test_the_clouds_are_the_engines_own_settings():
 
 @engine_required
 def test_the_cartography_is_prepared_for_the_engine_own_pass():
-    """The map's lines and labels become the engine's GPU batches.
-
-    The engine draws them in the terrain's own pass, so the ground occludes
-    them; the numpy overlays are the plain path's fallback (the AOV renderer
-    has no quality surface).
-    """
+    """Prepare depth-tested vector batches and label plans for the still."""
     service = load_service()
     points = str(REPO / "assets/gpkg/Mount_Fuji_places.gpkg")
     visible = [
@@ -836,9 +831,6 @@ def test_the_cartography_is_prepared_for_the_engine_own_pass():
         def project_terrain_depth(self, heights, size_px, a, b, c):
             return np.full((size_px[1], size_px[0]), 0.99, dtype=np.float32)
 
-    class _Renderer:
-        pass
-
     prepared = service.prepare_cartography(
         _Params(),
         visible,
@@ -855,11 +847,10 @@ def test_the_cartography_is_prepared_for_the_engine_own_pass():
     assert batch["depth"].shape == (240, 320)
     assert batch["depth_test"] is True
     assert batch["layer"] == "Places"
-    # The label layer became a plan the engine can draw.
+    # The still composites the labels from their accepted placements.
     assert len(prepared.label_plans) == 1
-    assert prepared.label_batches, "the engine's glyph batches must be built"
-    assert "atlas" in prepared.label_batches[0]
-    assert prepared.label_batches[0]["rects"], "the labels must have glyph rects"
+    _, plan = prepared.label_plans[0]
+    assert plan.accepted, "the label plan must place a visible label"
 
 
 def test_a_line_behind_the_ground_is_hidden_by_it():
