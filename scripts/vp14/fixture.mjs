@@ -84,6 +84,13 @@ for name, crs, bounds in [('ridge',32612,(400000,4100000,400120,4100060)),('flat
   geo.assets.push(polygonAsset);
   const polygonId=randomUUID();
   geo.cartography.push({id:polygonId,name:"Green",type:"polygon",asset:polygonAsset.id,visible:true,colour:[0,1,0,1]});
+  // An independently editor-owned layer keeps the mixed mesh depth test
+  // active when polygon fills and graticules both belong to WebGPU.
+  const labelSource=randomUUID();
+  geo.cartography.push({id:labelSource,name:"Label source",type:"vector",visible:false,
+    asset:polygonAsset.id,widthPx:2,colour:[1,1,1,1]});
+  geo.cartography.push({id:randomUUID(),name:"Labels",type:"labels",visible:true,
+    source:labelSource,field:"name",colour:[1,1,1,1],sizePx:12});
   const foreground = structuredClone(cube);
   foreground.transform.translation = {x:0,y:.45,z:1.9};
   geo.scene.objects.push(foreground);

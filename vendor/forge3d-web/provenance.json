@@ -3,7 +3,7 @@
   "commit": "d6459a26f04c637909360a0351c7ed98d6e0b84a",
   "tree": "1d8209975d7da1c9bedaaef6de52bf12b0e68c7c",
   "upstreamArchiveSha256": "abafa69a5eeeb219cb8d7f8ff67b3c49c1263512ddbca2abd0ec1ca64b0d5850",
-  "sha256": "dbd09a86356ee93b86542ba30ccf2bfbc37e15d2c1752f2ed97085b91ae2b4d2",
+  "sha256": "d00c78da6350185b8f9beef7407664c48ff885919484d50887a86e97129a52ee",
   "archiveIncludes": [
     "package.json",
     "README.md",
@@ -24,8 +24,16 @@
   },
   "baseStudioArchiveSha256": "523493d8e22434def1091d68a7b427e55aac18588861b0932ea99fcf41b83eaa",
   "patchSha256": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
-  "wasmSha256": "7e009533f012c70c44da653ddfb759f13d77bd7c79edcd1a372804b0a9adc2fd",
+  "wasmSha256": "d31abb2c20fc3d23b51733431cb44e154ab49ee18e116913af66f78d1bd641fc",
   "sourceCheckout": {
     "coreAutocrlf": true
+  },
+  "vp15": {
+    "baseArchiveSha256": "dbd09a86356ee93b86542ba30ccf2bfbc37e15d2c1752f2ed97085b91ae2b4d2",
+    "baseWasmSha256": "7e009533f012c70c44da653ddfb759f13d77bd7c79edcd1a372804b0a9adc2fd",
+    "patchSha256": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
+    "typescript": "5.9.3",
+    "build": "python scripts/vp15/vendor_runtime.py <forge3d-web checkout> <output.tgz>",
+    "earcut": "3.0.2 (three 0.187.0)"
   }
 }

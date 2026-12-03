@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as forge from "@forge3d/web";
-import { Color } from "three";
+import { buildPolygonMesh, placePolygons } from "./polygonMesh.ts";
+import { compileVectorPacket } from "../../node_modules/@forge3d/web/dist/vector-geometry.js";
+import { prepareFill, orderFills, addMapFills } from "./mapPolygons.ts";
+import { Color, Vector3 } from "three";
 import { buildObjects, updateFaces, submitObjectBatches, objectMaskBatches, helperVectors } from "./viewportObjects.ts";
 import { TerrainDataset } from "@forge3d/web";
 import { queryTerrainDataset } from "./forge3dWebMapping.ts";
@@ -666,4 +669,68 @@ test("default empty projects can add a primitive in the standalone viewport", ()
   const choice = viewportTerrainBackend(model.current,"auto",{gpu:true,editorAvailable:false});
   assert.equal(choice.backend,"forge3d-web");
   assert.deepEqual(choice.objects.map(o=>o.id),[meshObject.id]);
+});
+
+test("polygon parts retain their own open rings, unclipped footprint and triangle heights", () => {
+  const close = points => [...points,points[0],points[0]];
+  const first = close([[-.2,0],[0,.2],[0,0]]);
+  const outer = close([[0,0],[0,1],[1,1],[1,0]]);
+  const hole = close([[.45,.45],[.55,.45],[.55,.55],[.45,.55]]);
+  const grid = {resolution:2,heights:[0,8,8,0],minElevation:0,maxElevation:8,spanXz:[8,4]};
+  const placed = placePolygons([first,outer,[[0,0],[1,0],[2,0]]],[[],[hole,[[0,0]]]],grid,grid.spanXz,2,.03);
+  const fill = prepareFill("red",[1,0,0,.5],placed,grid);
+  assert.deepEqual(fill.parts.map(part=>part.map(r=>r.length)),[[3],[4,4]]);
+  const area = ring => ring.reduce((a,[x,,z],i) => a+x*ring[(i+1)%ring.length][2]-z*ring[(i+1)%ring.length][0],0);
+  assert.ok(fill.parts.every(([outer,...holes])=>area(outer)>0 && holes.every(r=>area(r)<0)));
+  assert.ok(fill.parts[0][0].some(([x])=>x < -4));
+  const [x,y,z] = fill.parts[1][1].find(([x,,z])=>x<0 && z<0);
+  assert.ok(Math.abs(x+.4)<1e-10 && Math.abs(z+.2)<1e-10 && Math.abs(y-14.42)<1e-6);
+  const blue={...fill,uuid:"blue"};
+  const camera = new forge.Camera({position:[0,5,10],target:[0,0,0]});
+  assert.deepEqual(orderFills([blue,fill],camera).map(f=>f.uuid),["blue","red"]);
+  const far={...blue,center:[0,0,-10]};
+  assert.deepEqual(orderFills([fill,far],camera).map(f=>f.uuid),["blue","red"]);
+  const packet = new forge.VectorLayers();
+  assert.equal(addMapFills(packet,[far,fill],7,1,1,{sun:{direction:[0,-1,0],
+    color:[1,1,1],intensity:3},view:new Vector3(0,1,0),sky:0}),11);
+  assert.deepEqual(packet.snapshot().layers.flatMap(l=>l.features.map(f=>f.id)),[7,8,9,10]);
+});
+
+test("the emitted fill preserves Field holes, saddle diagonal, shading and Float32 sort ties", () => {
+  const grid = {resolution:9, heights:Array(81).fill(0), minElevation:0, maxElevation:8, spanXz:[12,12]};
+  const rectangle = (x,z,w,h) => [[x,0,z],[x+w,0,z],[x+w,0,z+h],[x,0,z+h]];
+  const outer = rectangle(-5,-5,10,10);
+  const color = [1,.4,.1,.5];
+  const light = { sun:{direction:[.6,-.8,0],color:[1,1,1],intensity:3},
+    view:new Vector3(0,1,0),sky:0 };
+  function packet(part) {
+    const fill = prepareFill("polygon",color,[part],grid);
+    const layers = new forge.VectorLayers();
+    addMapFills(layers,[fill],11,0,1,light);
+    return compileVectorPacket(layers);
+  }
+  for (const [part,count] of [
+    [[outer,rectangle(-2,-2,1,1).reverse()],8],
+    [[outer,rectangle(-4,-4,1,1).reverse(),rectangle(-4,-2,1,1).reverse()],14],
+  ]) {
+    const vertices = packet(part).vertices;
+    assert.equal(vertices.length,count*3);
+    const field = buildPolygonMesh([part],color).geometry;
+    assert.deepEqual(vertices.map(v=>v.slice(0,3)),Array.from(field.index.array,i=>
+      new Vector3().fromBufferAttribute(field.attributes.position,i).toArray()));
+  }
+  const saddle = [rectangle(-3,-3,1.5,1.5)];
+  saddle[0].forEach((p,i)=>{ p[1]=(i%2)*8+.01; });
+  const shaded = packet(saddle);
+  assert.equal(shaded.featureCount,1);
+  assert.ok(shaded.vertices.every(v=>v[20]===11));
+  // Every emitted vertex must remain on one of Field's two original planes.
+  for (const [x,y,z] of shaded.vertices)
+    assert.ok(Math.abs(y-(.01+8*Math.abs(x-z)/1.5))<2e-6);
+  assert.ok(new Set(shaded.vertices.map(v=>v.slice(16,19).join(","))).size>3);
+  const camera = {forward:[Math.SQRT1_2,-Math.SQRT1_2,0]};
+  const ties = [0,1e-8].map((shift,i)=>prepareFill(String(i),color,[[rectangle(-1+shift,-1,2,2)]],grid));
+  assert.deepEqual(ties.map(f=>f.center),[[0,0,0],[0,0,0]]);
+  assert.deepEqual(orderFills(ties,camera),ties);
+  assert.deepEqual(orderFills(ties.toReversed(),camera),ties.toReversed());
 });

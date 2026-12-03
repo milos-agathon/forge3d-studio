@@ -9,6 +9,8 @@ import type { CartographyLayer, Project } from "../bridge/types";
  * inspector cannot disagree about it.
  */
 
+export const DEFAULT_POLYGON_COLOUR: [number, number, number, number] = [0.2, 0.55, 0.75, 0.7];
+
 /** The visible layers, in draw order. */
 function visibleLayers(project: Project | null | undefined): CartographyLayer[] {
   return (project?.cartography ?? []).filter((layer) => layer.visible);

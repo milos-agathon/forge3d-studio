@@ -1,0 +1,202 @@
+diff --git a/crates/forge3d-web/src/runtime/vector/draw.wgsl b/crates/forge3d-web/src/runtime/vector/draw.wgsl
+index dc47e99..8c0b665 100644
+--- a/crates/forge3d-web/src/runtime/vector/draw.wgsl
++++ b/crates/forge3d-web/src/runtime/vector/draw.wgsl
+@@ -5,7 +5,7 @@ struct Params { vp:mat4x4<f32>, viewport:vec4<f32>, eye:vec4<f32>, forward:vec4<
+ @group(0) @binding(2) var atlas:texture_2d<f32>;
+ @group(0) @binding(3) var atlas_sampler:sampler;
+ struct Out { @builtin(position) clip:vec4<f32>, @location(0) color:vec4<f32>, @location(1) uv:vec4<f32>, @location(2) world:vec3<f32>, @location(3) @interpolate(flat) tags:vec4<u32>, @location(4) @interpolate(flat) opaque:u32 };
+-// Pass classification uses source alpha, not perspective interpolation of 1.0.
++// Classify passes using source alpha.
+ @vertex fn vs(@builtin(vertex_index) index:u32)->Out {let v=vertices[index];return Out(v.clip,v.color,v.uv,v.world.xyz,v.tags,select(0u,1u,v.color.a>=1.0));}
+ fn coverage(v:Out)->vec4<f32> {
+  var color=v.color;if(v.opaque!=0u){color.a=1.0;}let shape=v.tags.y;var distance=-1.0;
+@@ -17,7 +17,7 @@ fn coverage(v:Out)->vec4<f32> {
+  let aa=max(fwidth(distance),.0001);color.a*=1.0-smoothstep(-aa,aa,distance);
+  if(shape==5u){color*=textureSample(atlas,atlas_sampler,v.uv.zw);}
+  if(shape==6u){let z=sqrt(max(0.0,1.0-dot(v.uv.xy,v.uv.xy)));color=vec4<f32>(color.rgb*(.25+.75*z),color.a);}
+- if(color.a<=.01){discard;}return color;
++ if(color.a<=select(.01,0.,shape==0u&&v.uv.y>.5)){discard;}return color;
+ }
+ struct Weighted { @location(0) accum:vec4<f32>, @location(1) reveal:vec4<f32> };
+ @fragment fn fs_opaque(v:Out)->@location(0) vec4<f32>{if(v.opaque==0u){discard;}let c=coverage(v);return vec4<f32>(c.rgb*c.a,c.a);}
+diff --git a/crates/forge3d-web/src-ts/vector-geometry.ts b/crates/forge3d-web/src-ts/vector-geometry.ts
+index 49374d7..0982f6d 100644
+--- a/crates/forge3d-web/src-ts/vector-geometry.ts
++++ b/crates/forge3d-web/src-ts/vector-geometry.ts
+@@ -57,7 +57,7 @@ export function compileVectorPacket(source: VectorLayers | VectorSnapshot, terra
+                 throw vectorInvalid("cannot drape onto nodata"); return [p[0], (q.elevation - dataset.domain[0]) * dataset.exaggeration + s.drapeOffset, p[2]]; };
+             const tileX = atlas ? s.atlasTile % (atlas.width / atlas.tileSize) : 0, tileY = atlas ? Math.floor(s.atlasTile / (atlas.width / atlas.tileSize)) : 0;
+             const uvrect = atlas ? [tileX * atlas.tileSize / atlasWidth, (atlasY + tileY * atlas.tileSize) / atlasHeight, atlas.tileSize / atlasWidth, atlas.tileSize / atlasHeight] : [0, 0, 1, 1];
+-            const emit = (p: P, prev: P, next: P, expand: number, offset: number[], uv: number[], shape: number, elevation = 0) => { vertices.push([...p, elevation, ...prev, expand, ...next, s.miterLimit, ...offset, ...uv, ...color, feature.id, shape, 0, 0, ...uvrect, s.depthBias, s.lodThreshold, .5 / atlasWidth, .5 / atlasHeight]); };
++            const emit = (p: P, prev: P, next: P, expand: number, offset: number[], uv: number[], shape: number, elevation = 0, tint = color) => { vertices.push([...p, elevation, ...prev, expand, ...next, s.miterLimit, ...offset, ...uv, ...tint, feature.id, shape, 0, 0, ...uvrect, s.depthBias, s.lodThreshold, .5 / atlasWidth, .5 / atlasHeight]); };
+             const point = (p: P, size: number, shape: number) => { for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]])
+                 emit(p, p, p, 1, [x! * (size / 2 + 1), y! * (size / 2 + 1)], [x! * (1 + 2 / size), y! * (1 + 2 / size)], shape); };
+             if (feature.kind === "point")
+@@ -119,18 +119,26 @@ export function compileVectorPacket(source: VectorLayers | VectorSnapshot, terra
+                         }
+                 }
+             }
+-            if (feature.kind === "polygon") {
++            if (feature.kind === "polygon" && feature.shadedVertices) {
++                const data = feature.shadedVertices;
++                for (let i = 0; i < data.length; i += 6) {
++                    const p: P = [data[i]!, data[i+1]!, data[i+2]!];
++                    emit(p, p, p, 0, [0, 0], [0, 1], 0, 0,
++                        [data[i+3]!, data[i+4]!, data[i+5]!, color[3]!]);
++                }
++            } else if (feature.kind === "polygon") {
++                // Shape zero shares the triangle pipeline with line joins. Its unused UV.y identifies polygon coverage.
+                 const midpoint = (a: P, b: P): P => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+                 const roof = (a: P, b: P, c: P, level: number): void => {
+                     if (level === 0) {
+                         for (const source of [a, b, c]) {
+                             const p = drape(source);
+-                            emit(p, p, p, 0, [0, 0], [0, 0], 0, s.extrusion);
++                            emit(p, p, p, 0, [0, 0], [0, 1], 0, s.extrusion);
+                         }
+                         if (s.extrusion > 0)
+                             for (const source of [c, b, a]) {
+                                 const p = drape(source);
+-                                emit(p, p, p, 0, [0, 0], [0, 0], 0, 0);
++                                emit(p, p, p, 0, [0, 0], [0, 1], 0, 0);
+                             }
+                         return;
+                     }
+@@ -153,7 +161,7 @@ export function compileVectorPacket(source: VectorLayers | VectorSnapshot, terra
+                                     P,
+                                     number
+                                 ][])
+-                                    emit(p, p, p, 0, [0, 0], [0, 0], 0, e);
++                                    emit(p, p, p, 0, [0, 0], [0, 1], 0, e);
+                             }
+                         }
+             }
+diff --git a/crates/forge3d-web/src-ts/vector-triangulation.ts b/crates/forge3d-web/src-ts/vector-triangulation.ts
+index 319f77b..53eb213 100644
+--- a/crates/forge3d-web/src-ts/vector-triangulation.ts
++++ b/crates/forge3d-web/src-ts/vector-triangulation.ts
+@@ -1,67 +1,26 @@
++import earcut, {deviation} from "./earcut.js";
+ import {vectorInvalid} from "./vector-layers.js";
+ import type {VectorPosition as P} from "./vector-types.js";
+-const cross = (a: P, b: P, c: P) => (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+-function inside(p: P, a: P, b: P, c: P): boolean { return cross(a, b, p) >= -1e-10 && cross(b, c, p) >= -1e-10 && cross(c, a, p) >= -1e-10; }
+-function area(r: P[]): number { return r.reduce((sum, p, i) => { const q = r[(i + 1) % r.length]!; return sum + p[0] * q[2] - q[0] * p[2]; }, 0) / 2; }
+-function inRing(p: P, r: P[]): boolean { let hit = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+-    const a = r[i]!, b = r[j]!;
+-    if ((a[2] > p[2]) !== (b[2] > p[2]) && p[0] < (b[0] - a[0]) * (p[2] - a[2]) / (b[2] - a[2]) + a[0])
+-        hit = !hit;
+-} return hit; }
+-function same(a: P, b: P): boolean { return a[0] === b[0] && a[2] === b[2]; }
+-function intersects(a: P, b: P, c: P, d: P): boolean { return cross(a, b, c) * cross(a, b, d) < -1e-12 && cross(c, d, a) * cross(c, d, b) < -1e-12; }
+-/** Ear clipping with visible bridges for holes. Invalid/self-intersecting rings fail. */
++
++/** Use Field's Earcut topology in XZ while retaining the original lifted XYZ vertices. */
+ export function triangulateVectorPolygon(input: P[][]): P[][] {
+-    const rings = input.map(r => { const out = r.map(p => [...p] as P); if (out.length > 3 && same(out[0]!, out.at(-1)!))
+-        out.pop(); if (Math.abs(area(out)) < 1e-12)
+-        throw vectorInvalid("degenerate polygon ring"); return out; });
+-    let outer = rings[0]!;
+-    if (area(outer) < 0)
+-        outer.reverse();
+-    for (const hole of rings.slice(1)) {
+-        if (area(hole) > 0)
+-            hole.reverse();
+-        let hi = 0;
+-        for (let i = 1; i < hole.length; i++)
+-            if (hole[i]![0] > hole[hi]![0])
+-                hi = i;
+-        const h = hole[hi]!;
+-        let best = -1, bestDistance = Infinity;
+-        for (let i = 0; i < outer.length; i++) {
+-            const v = outer[i]!, mid: P = [(v[0] + h[0]) / 2, 0, (v[2] + h[2]) / 2];
+-            if (!inRing(mid, outer) || rings.slice(1).some(r => inRing(mid, r)))
+-                continue;
+-            if ([outer, ...rings.slice(1)].some(r => r.some((a, k) => { const b = r[(k + 1) % r.length]!; return !same(a, h) && !same(b, h) && !same(a, v) && !same(b, v) && intersects(h, v, a, b); })))
+-                continue;
+-            const d = (v[0] - h[0]) ** 2 + (v[2] - h[2]) ** 2;
+-            if (d < bestDistance) {
+-                best = i;
+-                bestDistance = d;
+-            }
++    const points: P[] = [], xz: number[] = [], holes: number[] = [];
++    for (const ring of input) {
++        if (points.length) holes.push(points.length);
++        const first = ring[0]!, last = ring[ring.length - 1]!;
++        const count = ring.length - Number(first[0] === last[0] && first[2] === last[2]);
++        if (count < 3) throw vectorInvalid("degenerate polygon ring");
++        for (let i = 0; i < count; i++) {
++            const point = ring[i]!;
++            points.push(point);
++            xz.push(point[0], point[2]);
+         }
+-        if (best < 0)
+-            throw vectorInvalid("polygon hole has no visible bridge");
+-        const ordered = [...hole.slice(hi), ...hole.slice(0, hi)];
+-        outer = [...outer.slice(0, best + 1), ...ordered, h, outer[best]!, ...outer.slice(best + 1)];
+     }
+-    const triangles: P[][] = [], points = [...outer];
+-    while (points.length > 3) {
+-        let clipped = false;
+-        for (let i = 0; i < points.length; i++) {
+-            const a = points[(i + points.length - 1) % points.length]!, b = points[i]!, c = points[(i + 1) % points.length]!;
+-            if (cross(a, b, c) <= 1e-12)
+-                continue;
+-            if (points.some((p, k) => k !== i && k !== (i + points.length - 1) % points.length && k !== (i + 1) % points.length && !same(p, a) && !same(p, b) && !same(p, c) && inside(p, a, b, c)))
+-                continue;
+-            triangles.push([a, b, c]);
+-            points.splice(i, 1);
+-            clipped = true;
+-            break;
+-        }
+-        if (!clipped)
+-            throw vectorInvalid("polygon is self-intersecting or degenerate");
+-    }
+-    if (points.length === 3 && Math.abs(cross(points[0]!, points[1]!, points[2]!)) > 1e-12)
+-        triangles.push(points);
++    const indices = earcut(xz, holes, 2);
++    if (!indices.length || deviation(xz, holes, 2, indices) > 1e-8)
++        throw vectorInvalid("polygon is self-intersecting or degenerate");
++    const triangles: P[][] = [];
++    for (let i = 0; i < indices.length; i += 3)
++        triangles.push([points[indices[i]!]!, points[indices[i+1]!]!, points[indices[i+2]!]!]);
+     return triangles;
+ }
+diff --git a/crates/forge3d-web/src-ts/vector-types.ts b/crates/forge3d-web/src-ts/vector-types.ts
+index 8d82dd5..091299a 100644
+--- a/crates/forge3d-web/src-ts/vector-types.ts
++++ b/crates/forge3d-web/src-ts/vector-types.ts
+@@ -47,6 +47,8 @@ export interface VectorPolygonFeature {
+     id: VectorFeatureId;
+     kind: "polygon";
+     rings: VectorPosition[][];
++    /** Optional prelifted, lit roof triangles, with interleaved XYZ and display RGB. */
++    shadedVertices?: Float32Array;
+     style?: VectorStyle;
+     properties?: Record<string, unknown>;
+ }
+diff --git a/crates/forge3d-web/src-ts/vector-work-plan.ts b/crates/forge3d-web/src-ts/vector-work-plan.ts
+index 0f41561..30b3f3d 100644
+--- a/crates/forge3d-web/src-ts/vector-work-plan.ts
++++ b/crates/forge3d-web/src-ts/vector-work-plan.ts
+@@ -18,7 +18,18 @@ export function planVectorWork(snapshot:VectorSnapshot,spacing?:readonly number[
+     for(let i=0;i<feature.positions.length-1;i++){const a=feature.positions[i]!,b=feature.positions[i+1]!,n=style.drape?Math.max(1,Math.ceil(Math.hypot(b[0]-a[0],b[2]-a[2])/step)):1;if(n>100000)limit();segments.push(n);dense+=n;if(a[0]!==b[0]||a[2]!==b[2]||(!style.drape&&a[1]!==b[1]))nonzero+=n;}
+     vertices=nonzero*6+(style.cap==='round'?12:0)+Math.max(0,dense-2)*(style.join==='miter'?12:6);
+    }
+-   if(feature.kind==='polygon'){
++   if (feature.kind === 'polygon' && feature.shadedVertices !== undefined) {
++    const shaded = feature.shadedVertices;
++    if (style.drape || style.extrusion || !(shaded instanceof Float32Array) || !shaded.length || shaded.length % 18)
++        throw vectorInvalid('shaded polygon roof requires complete prelifted XYZ/RGB triangles');
++    vertices = shaded.length / 6;
++    if (vertices + total > 3000000) limit();
++    for (let i = 0; i < shaded.length; i++) {
++        const value = shaded[i]!;
++        if (!Number.isFinite(value) || (i % 6 < 3 ? Math.abs(value) > 1e12 : value < 0 || value > 1))
++            throw vectorInvalid('invalid shaded polygon vertex');
++    }
++   } else if(feature.kind==='polygon'){
+     triangles=triangulateVectorPolygon(feature.rings);let longest=0;
+     for(const triangle of triangles)for(let i=0;i<3;i++){const a=triangle[i]!,b=triangle[(i+1)%3]!;longest=Math.max(longest,Math.hypot(b[0]-a[0],b[2]-a[2]));}
+     levels=style.drape?Math.max(0,Math.ceil(Math.log2(longest/step))):0;if(levels>9)limit();

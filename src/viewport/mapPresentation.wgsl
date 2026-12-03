@@ -32,7 +32,15 @@ struct StrokeVertex {
   return StrokeVertex(p, vec2f(select(0.,len,atEnd)+longitudinal,side*(radius+1.)),vec3f(len,radius,style.y),color);
 }
 struct CorrectedInk { @location(0) color: vec4f, @location(1) cap: f32 }
-@fragment fn ink(v: StrokeVertex) -> CorrectedInk {
+struct FillVertex { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+@vertex fn fillVertex(@location(0) point: vec3f, @location(1) color: vec4f) -> FillVertex {
+  let p = frame.vp * vec4(point,1.);
+  return FillVertex(vec4(p.xy,p.z-1e-7*p.w,p.w), color);
+}
+@fragment fn fillInk(v: FillVertex) -> CorrectedInk {
+  return CorrectedInk(vec4(v.color.rgb * v.color.a, v.color.a), 0.);
+}
+fn strokeInk(v: StrokeVertex) -> CorrectedInk {
   let x = max(max(-v.local.x,v.local.x-v.dimensions.x),0.)*v.dimensions.z;
   let distance = length(vec2f(x,v.local.y))-v.dimensions.y;
   let aa = max(fwidth(distance),.0001);
@@ -41,6 +49,7 @@ struct CorrectedInk { @location(0) color: vec4f, @location(1) cap: f32 }
   let nearCap = min(abs(v.local.x),abs(v.local.x-v.dimensions.x)) <= v.dimensions.y+1.;
   return CorrectedInk(vec4(v.color.rgb*alpha,alpha),select(0.,1.,nearCap && v.dimensions.z>0. && v.color.a<.999999));
 }
+@fragment fn ink(v: StrokeVertex) -> CorrectedInk { return strokeInk(v); }
 @vertex fn cover(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4(array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.))[i],0.,1.);
 }
@@ -55,4 +64,21 @@ fn strokeAt(p: vec2i) -> vec4f {
 }
 @fragment fn overlay(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   return strokeAt(vec2i(pos.xy));
+}
+@group(0) @binding(6) var editorDepth: texture_2d<f32>;
+fn editorVisible(p: vec4f) -> bool {
+  let sample = textureLoad(editorDepth,vec2i(p.xy),0);
+  if sample.a == 0. { return true; }
+  let bytes = round(sample.rgb * 255.);
+  let distanceFromFar = exp2(-round(bytes.r / 8.)) * (1. + dot(bytes.gb, vec2f(256.,1.)) / 65535.);
+  return p.z <= 1. - distanceFromFar;
+}
+@fragment fn editorFill(v: FillVertex) -> @location(0) vec4f {
+  if !editorVisible(v.pos) { discard; }
+  return vec4(v.color.rgb * v.color.a,v.color.a);
+}
+@fragment fn editorStroke(v: StrokeVertex) -> @location(0) vec4f {
+  let c = strokeInk(v);
+  if !editorVisible(v.pos) { discard; }
+  return c.color;
 }
