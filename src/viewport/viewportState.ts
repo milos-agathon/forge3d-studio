@@ -77,6 +77,7 @@ interface ViewportProjectSettings {
   elevationRamp: boolean;
   editorCartography: boolean;
   studioSkyIntensity: number;
+  iblIntensity: number;
   sun: LightingSun | null;
   exposure: number;
 }
@@ -88,8 +89,9 @@ function viewportProjectSettings(project: Project | null, objects: ViewportObjec
     imageryAsset: topImagery(project)?.asset ?? null,
     elevationRamp: !!topRamp(project),
     editorCartography: project?.cartography?.some(layer => layer.visible &&
-      (layer.type === "polygon" || layer.type === "labels")) ?? false,
+      layer.type === "labels") ?? false,
     studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
+    iblIntensity: project?.render.iblIntensity ?? 0,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
 }
 

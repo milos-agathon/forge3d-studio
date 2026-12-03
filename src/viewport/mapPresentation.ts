@@ -1,5 +1,6 @@
 /// <reference types="@webgpu/types" />
 import type { Camera, Forge3DRuntime, VectorLayers } from "@forge3d/web";
+import { triangulateVectorPolygon } from "../../node_modules/@forge3d/web/dist/vector-triangulation.js";
 import shader from "./mapPresentation.wgsl?raw";
 
 // The pin has no public accessor for its intermediate attachments. Observe
@@ -36,21 +37,76 @@ export function uploadCompactMap(canvas: HTMLCanvasElement, web: Forge3DRuntime,
   return {ink,caps,vertices};
 }
 
+export const strokeLayout: GPUVertexBufferLayout = { arrayStride: 48, stepMode: "instance", attributes: [
+  { shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x3" },
+  { shaderLocation: 2, offset: 24, format: "float32x4" }, { shaderLocation: 3, offset: 40, format: "float32x2" },
+] };
+
+export const fillLayout: GPUVertexBufferLayout = { arrayStride: 28, attributes: [
+  { shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x4" },
+] };
+
+export type MapLayers = ReturnType<VectorLayers["snapshot"]>["layers"];
+
+export function mapVertices(layers: MapLayers, allFills: boolean) {
+  const rows: number[] = [], fills: number[] = [];
+  const opaqueRanges: [start: number, end: number][] = [];
+  const repairsCaps = layers.some(layer => layer.visible && layer.features.some(feature => {
+    if (feature.kind !== "line") return false;
+    const style = {...layer.style,...feature.style};
+    return style.cap === "round" && (style.color?.[3] ?? 1)*(style.opacity ?? 1) < .999999;
+  }));
+  for (const layer of layers) for (const feature of layer.features) {
+    if (!layer.visible) continue;
+    const style = { ...layer.style, ...feature.style };
+    const [r,g,b,a] = style.color ?? [1,1,1,1];
+    if (feature.kind === "polygon") {
+      if (!allFills && !repairsCaps) continue;
+      const start = fills.length;
+      const surface = feature.shadedVertices;
+      if (surface) {
+        for (let i = 0; i < surface.length; i += 6) {
+          fills.push(surface[i],surface[i+1],surface[i+2],surface[i+3],surface[i+4],surface[i+5],a*(style.opacity ?? 1));
+        }
+      } else for (const tri of triangulateVectorPolygon(feature.rings)) for (const point of tri) {
+        fills.push(...point,r,g,b,a*(style.opacity ?? 1));
+      }
+      // The mixed packet retains the authored alpha in color.a. The opacity
+      // multiplier just keeps opaque-looking fills out of the native depth pass.
+      if (allFills && a === 1 && start !== fills.length) opaqueRanges.push([start, fills.length]);
+      continue;
+    }
+    if (feature.kind !== "line") continue;
+    for (let i=1; i<feature.positions.length; i++) rows.push(...feature.positions[i-1],...feature.positions[i],
+      r,g,b,a*(style.opacity ?? 1),style.lineWidth ?? 1,style.cap==="round" ? 1 : 0);
+  }
+  const data = new Float32Array(rows.length + fills.length);
+  data.set(rows);
+  data.set(fills,rows.length);
+  const opaqueVertices = opaqueRanges.reduce((count, [start, end]) => count + (end - start)/7, 0);
+  const opaquePositions = new Float32Array(opaqueVertices * 3);
+  let offset = 0;
+  for (const [start, end] of opaqueRanges) for (let i = start; i < end; i += 7) {
+    opaquePositions[offset++] = fills[i];
+    opaquePositions[offset++] = fills[i+1];
+    opaquePositions[offset++] = fills[i+2];
+  }
+  return { data, segments: rows.length/12, fillVertices: fills.length/7, opaquePositions };
+}
+
 /** W12 provides the actual depth-tested, ordered ink. W11 applies its tone
  * curve after W12, while editor ink is blended in display space. Resolve
  * those native attachments over the displayed background. W12 overlaps each
  * round endpoint disc with its own shaft; repair just those translucent caps
  * in an independent pass using the same scene depth before vector writes. */
 export class MapPresentation {
-  static allocationBytes(width: number, height: number, segments: number, polygonInk: boolean) {
-    // Premultiplied RGBA + cap mask. Mixed scenes also transfer an RGBA
-    // image to the polygon material in the editor.
-    return (5 + (polygonInk ? 8 : 0)) * width * height + Math.max(48, segments * 48) + 80;
+  static allocationBytes(width: number, height: number, segments: number, fillVertices: number) {
+    return 5 * width * height + Math.max(48, segments * 48 + fillVertices * 28) + 80;
   }
   get allocationBytes() {
     if (this.scratch) return 0;
     return this.corrected ? MapPresentation.allocationBytes(this.corrected.width, this.corrected.height,
-      this.count, !!this.polygonInk) : 0;
+      this.count, this.fillCount) : 0;
   }
   private device: GPUDevice;
   private context: GPUCanvasContext;
@@ -67,9 +123,9 @@ export class MapPresentation {
   private capture?: { buffer: GPUBuffer; bytesPerRow: number };
   private corrected?: GPUTexture;
   private caps?: GPUTexture;
-  polygonInk?: { canvas: HTMLCanvasElement; version: number };
-  private overlayCanvas?: HTMLCanvasElement;
-  private overlayContext?: GPUCanvasContext;
+  private fill: GPURenderPipeline;
+  private fillGroup?: GPUBindGroup;
+  private fillCount = 0;
 
   constructor(canvas: HTMLCanvasElement, private compact: boolean) {
     this.context = canvas.getContext("webgpu")!;
@@ -81,13 +137,16 @@ export class MapPresentation {
     const blend: GPUBlendComponent = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
     const maximum: GPUBlendComponent = { operation: "max", srcFactor: "one", dstFactor: "one" };
     this.capsule = device.createRenderPipeline({ layout: "auto",
-      vertex: { module, entryPoint: "stroke", buffers: [{ arrayStride: 48, stepMode: "instance", attributes: [
-        { shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x3" },
-        { shaderLocation: 2, offset: 24, format: "float32x4" }, { shaderLocation: 3, offset: 40, format: "float32x2" },
-      ] }] },
+      vertex: { module, entryPoint: "stroke", buffers: [strokeLayout] },
       fragment: { module, entryPoint: "ink", targets: [{ format: compact ? "rgba16float" : "rgba8unorm", blend: { color: blend, alpha: blend } },
         { format: compact ? "r16float" : "r8unorm", blend: { color: maximum, alpha: maximum } }] },
       depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" } });
+    this.fill = device.createRenderPipeline({layout: "auto",
+      vertex: {module, entryPoint:"fillVertex", buffers:[fillLayout] },
+      fragment: {module, entryPoint:"fillInk", targets:[
+        {format:compact ? "rgba16float" : "rgba8unorm", blend:{color:blend, alpha:blend}},
+        {format:compact ? "r16float" : "r8unorm", writeMask:0}]},
+      depthStencil:{format:"depth24plus",depthWriteEnabled:false,depthCompare:"less-equal"}});
     this.resolvePipeline = device.createRenderPipeline({ layout: "auto",
       vertex: { module, entryPoint: "cover" },
       fragment: { module, entryPoint: "overlay", targets: [{ format: config.format, blend: { color: blend, alpha: blend } }] } });
@@ -108,6 +167,8 @@ export class MapPresentation {
       if (this.uniform) return;
       this.uniform = this.device.createBuffer({size:80,usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     }
+    this.fillGroup = this.device.createBindGroup({layout:this.fill.getBindGroupLayout(0),
+      entries:[{binding:0,resource:{buffer:this.uniform,size:80}}]});
     this.drawGroup = this.device.createBindGroup({layout:this.capsule.getBindGroupLayout(0),
       entries:[{binding:0,resource:{buffer:this.uniform,size:80}}]});
   }
@@ -125,15 +186,7 @@ export class MapPresentation {
 
   private setStrokes(source: VectorLayers) {
     if (source===this.source) return;
-    const rows: number[] = [];
-    for (const layer of source.snapshot().layers) for (const feature of layer.features) {
-      if (!layer.visible || feature.kind!=="line") continue;
-      const style = { ...layer.style, ...feature.style };
-      const [r,g,b,a] = style.color ?? [1,1,1,1];
-      for (let i=1; i<feature.positions.length; i++) rows.push(...feature.positions[i-1],...feature.positions[i],
-        r,g,b,a*(style.opacity ?? 1),style.lineWidth ?? 1,style.cap==="round" ? 1 : 0);
-    }
-    const data = new Float32Array(rows);
+    const { data, segments, fillVertices } = mapVertices(source.snapshot().layers, false);
     if (!this.scratch) {
       this.instances?.destroy();
       this.instances = this.device.createBuffer({size:Math.max(48,data.byteLength),usage:GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
@@ -141,7 +194,8 @@ export class MapPresentation {
     const offset = this.scratch ? 80 : 0;
     if (offset + data.byteLength > this.instances!.size) throw new Error("Vector scratch buffer too small for map segments");
     if (data.length) this.device.queue.writeBuffer(this.instances!,offset,data);
-    this.count = data.length/12;
+    this.count = segments;
+    this.fillCount = fillVertices;
     this.source = source;
   }
 
@@ -150,6 +204,12 @@ export class MapPresentation {
       colorAttachments: [this.corrected!,this.caps!].map(texture=>({ view: texture.createView(),
         loadOp: "clear" as const, clearValue: [0,0,0,0] as GPUColor, storeOp: "store" as const })),
       depthStencilAttachment: { view: depth, depthReadOnly: true } });
+    if (this.fillCount) {
+      pass.setPipeline(this.fill);
+      pass.setBindGroup(0,this.fillGroup!);
+      pass.setVertexBuffer(0,this.instances!, (this.scratch ? 80 : 0) + this.count*48);
+      pass.draw(this.fillCount);
+    }
     pass.setPipeline(this.capsule);
     pass.setBindGroup(0,this.drawGroup!);
     pass.setVertexBuffer(0,this.instances!,this.scratch ? 80 : 0);
@@ -158,7 +218,7 @@ export class MapPresentation {
   }
 
   render(source: VectorLayers, camera: Camera, width: number, height: number,
-    polygonInk: boolean, render: () => boolean, currentScratch: () => MapScratch | undefined) {
+    render: () => boolean, currentScratch: () => MapScratch | undefined) {
     const scratch = currentScratch();
     // A native resize can reconfigure the swap chain between frames.
     const config=this.context.getConfiguration()!;
@@ -222,7 +282,7 @@ export class MapPresentation {
       { binding: 4, resource: native.ordered }, { binding: 5, resource: native.opaque },
     ]});
     const draw = (target: GPUTexture, loadOp: GPULoadOp) => {
-      const pass = encoder.beginRenderPass({colorAttachments: [{view: target.createView(),
+      const pass = encoder.beginRenderPass({label:"Studio map display resolve",colorAttachments: [{view: target.createView(),
         clearValue: [0,0,0,0], loadOp, storeOp: "store"}]});
       pass.setPipeline(this.resolvePipeline);
       pass.setBindGroup(0,group);
@@ -232,21 +292,8 @@ export class MapPresentation {
     const output = this.context.getCurrentTexture();
     draw(output,"load");
     if (this.capture) encoder.copyTextureToBuffer({texture: output},this.capture,[width,height]);
-    if (polygonInk) {
-      if (!this.overlayCanvas) {
-        this.overlayCanvas = document.createElement("canvas");
-        this.overlayContext = this.overlayCanvas.getContext("webgpu")!;
-        this.overlayContext.configure({ device, format: this.format, alphaMode: "premultiplied" });
-      }
-      const surface = this.overlayCanvas;
-      if (surface.width !== width) surface.width = width;
-      if (surface.height !== height) surface.height = height;
-      draw(this.overlayContext!.getCurrentTexture(),"clear");
-      this.polygonInk ??= { canvas: surface, version: 0 };
-      this.polygonInk.version++;
-    } else this.hide();
     device.queue.submit([encoder.finish()]);
-    this.repeat = () => this.render(source,camera,width,height,polygonInk,render,currentScratch);
+    this.repeat = () => this.render(source,camera,width,height,render,currentScratch);
     return true;
   }
 
@@ -271,14 +318,7 @@ export class MapPresentation {
     }).finally(()=>buffer.destroy());
   }
 
-  hide() {
-    this.polygonInk = undefined;
-    this.overlayContext?.unconfigure();
-    this.overlayContext = undefined;
-    this.overlayCanvas = undefined;
-  }
   dispose() {
-    this.hide();
     this.repeat = undefined;
     if (this.scratch) return; // W12 owns and releases these resources.
     for (const resource of [this.uniform,this.instances,this.corrected,this.caps]) resource?.destroy();

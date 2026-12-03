@@ -1,5 +1,5 @@
 import { useSession } from "../state/session-context";
-import { vectorLayers } from "../state/cartography";
+import { DEFAULT_POLYGON_COLOUR, vectorLayers } from "../state/cartography";
 import { footprintLabel, reliefPercent } from "../state/groundScale";
 import { useGroundScale } from "../state/groundScaleStore";
 import type { CartographyLayer } from "../bridge/types";
@@ -52,6 +52,7 @@ export function CartographyProperties() {
     );
   }
 
+  const polygonColour = layer.colour ?? DEFAULT_POLYGON_COLOUR;
   const update = (patch: Partial<CartographyLayer>) =>
     void actions.updateCartographyLayer({ ...layer, ...patch });
 
@@ -85,17 +86,12 @@ export function CartographyProperties() {
                 <NumberField
                   key={channel}
                   label={channel}
-                  value={layer.colour?.[index] ?? 0}
+                  value={polygonColour[index]}
                   step={0.05}
                   min={0}
                   max={1}
                   onCommit={(value) => {
-                    const colour = [...(layer.colour ?? [0.2, 0.55, 0.75, 1])] as [
-                      number,
-                      number,
-                      number,
-                      number,
-                    ];
+                    const colour: typeof polygonColour = [...polygonColour];
                     colour[index] = value;
                     update({ colour });
                   }}
@@ -104,17 +100,12 @@ export function CartographyProperties() {
             </div>
             <NumberField
               label="Opacity"
-              value={layer.colour?.[3] ?? 1}
+              value={polygonColour[3]}
               step={0.05}
               min={0}
               max={1}
               onCommit={(value) => {
-                const colour = [...(layer.colour ?? [0.2, 0.55, 0.75, 1])] as [
-                  number,
-                  number,
-                  number,
-                  number,
-                ];
+                const colour: typeof polygonColour = [...polygonColour];
                 colour[3] = value;
                 update({ colour });
               }}

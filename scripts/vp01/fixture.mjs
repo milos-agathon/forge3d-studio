@@ -48,6 +48,15 @@ export async function verifyProvenance({ historical = false } = {}) {
         sha256(patch) !== provenance.patchSha256 || sha256(await readFile(archive)) !== provenance.sha256) {
       throw new Error("PROVENANCE_MISMATCH: the VP-13 runtime source patch or archive checksum differs");
     }
+    if (provenance.vp15) {
+      const polygonPatch = await readFile(join(root,"vendor/forge3d-web/vp15-polygon-opacity.patch"));
+      const parent = await readFile(join(root,"vendor/forge3d-web/forge3d-web-d6459a26-vp13-studio.tgz"));
+      const parentSha = "dbd09a86356ee93b86542ba30ccf2bfbc37e15d2c1752f2ed97085b91ae2b4d2";
+      if (provenance.vp15.baseArchiveSha256 !== parentSha || sha256(parent) !== parentSha ||
+          sha256(polygonPatch) !== provenance.vp15.patchSha256) {
+        throw new Error("PROVENANCE_MISMATCH: the VP-15 polygon shader patch or parent archive differs");
+      }
+    }
     return provenance;
   }
   if (!isPinnedProvenance(provenance) || provenance.sha256 !== WEB_STUDIO_SHA256 ||

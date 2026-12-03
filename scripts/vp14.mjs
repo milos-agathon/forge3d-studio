@@ -1,3 +1,4 @@
+import { loadedRuntime } from "./vp14/loaded-runtime.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -32,7 +33,7 @@ for(const file of ["src/viewport/Viewport3D.tsx","src/viewport/polygonMesh.ts","
   "src/viewport/viewportState.ts","src/viewport/viewportObjects.ts","scripts/vp14.mjs","scripts/vp14/page.mjs",
   "scripts/vp14/fixture.mjs","scripts/vp14/pixels.mjs","scripts/vp14/selection.mjs","scripts/vp14/mixed.mjs","src-tauri/src/studio_render.py",
   "vendor/forge3d-web/provenance.json"]) report.sourceSha256[file]=sha256(await readFile(join(root,file)));
-assert.equal(report.runtime.sha256,"dbd09a86356ee93b86542ba30ccf2bfbc37e15d2c1752f2ed97085b91ae2b4d2");
+assert.equal(report.runtime.vp15?.baseArchiveSha256??report.runtime.sha256,"dbd09a86356ee93b86542ba30ccf2bfbc37e15d2c1752f2ed97085b91ae2b4d2");
 const J=JSON.stringify, raf="new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))";
 const D="forge3dViewportDiagnostics()", S=D+".terrainViewport.diagnosticSubmission";
 const native='__TAURI_INTERNALS__.invoke("project_state")';
@@ -143,7 +144,7 @@ async function session(cdp,role) {
   await ev('document.querySelector(\'.recovery button[aria-label="Dismiss"]\')?.click();Object.assign(document.querySelector(".viewport").style,{boxSizing:"content-box",flex:"none",width:"720px",height:"540px"})');
   await ready();
   if(studio) {
-    report.loadedRuntime = await loadedRuntime(cdp);
+    report.loadedRuntime = await loadedRuntime(cdp, report);
     report.saddle=await ev(`(${saddleControl})()`);
     assert.equal(report.saddle.automatic,4);
     assert.equal(report.saddle.groundVertices[4],8);
@@ -457,33 +458,7 @@ async function session(cdp,role) {
     report.clippedAllocation=await checkClippedAllocation({out,fixture,ev,wait,open,eye,raf});
   }
 }
-async function loadedRuntime(cdp) {
-  const expected = new Map([
-    ["index.js", report.candidateRuntime.js],
-    ["vector-layers.js", report.candidateRuntime.vectorLayers],
-    ["vector-geometry.js", report.candidateRuntime.vectorGeometry],
-    ["forge3d_web_bg.wasm", report.runtime.wasmSha256],
-  ]);
-  const scripts = new Map();
-  cdp.on("Debugger.scriptParsed", ({url,scriptId}) => {
-    const name = url?.split("/forge3d-web/")[1]?.split("?")[0];
-    if (expected.has(name)) scripts.set(name,scriptId);
-  });
-  await cdp.send("Debugger.enable");
-  try {
-    const parsed = {};
-    for (const [name,checksum] of expected) {
-      assert.ok(scripts.has(name), "Desktop did not parse " + name);
-      const source = await cdp.send("Debugger.getScriptSource",{scriptId:scripts.get(name)});
-      const bytes = name.endsWith(".wasm") ? Buffer.from(source.bytecode,"base64") : Buffer.from(source.scriptSource);
-      parsed[name] = sha256(bytes);
-      assert.equal(parsed[name],checksum,"Desktop-loaded " + name);
-    }
-    return parsed;
-  } finally {
-    await cdp.send("Debugger.disable");
-  }
-}
+
 try {
   for(const role of ["candidate","field"]) {
     console.log("Running",role);
