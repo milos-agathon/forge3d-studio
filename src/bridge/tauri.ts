@@ -183,6 +183,12 @@ export const tauriBridge: StudioBridge = {
   addPolygonLayer: (path, sessionId, colour, expectedSequence) =>
     invoke<SessionState>("add_polygon_layer", { path, sessionId, colour: colour ?? null, expectedSequence }),
 
+  addBuildingsLayer: (path, sessionId, expectedSequence) =>
+    invoke<SessionState>("add_buildings_layer", { path, sessionId, expectedSequence }),
+
+  buildingFootprints: (demPath, buildingsPath) =>
+    invoke<{ ok: boolean; count: number }>("building_footprints", { demPath, buildingsPath }),
+
   forge3dProbe: (force) => invoke<EngineStatus>("forge3d_probe", { force: force ?? false }),
 
   checkRenderAdmission: (

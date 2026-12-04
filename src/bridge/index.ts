@@ -141,6 +141,11 @@ export interface StudioBridge {
     colour?: [number, number, number, number],
     expectedSequence?: number,
   ): Promise<SessionState>;
+  /** Add a buildings layer from a GeoJSON footprint file. The engine renders
+   *  it inside the recipe; the Solid viewport cannot. */
+  addBuildingsLayer(path: string, sessionId: number, expectedSequence?: number): Promise<SessionState>;
+  /** Check a buildings file with the still's reader; rejects with the reason. */
+  buildingFootprints(demPath: string, buildingsPath: string): Promise<{ ok: boolean; count: number }>;
   /** Add an imagery layer to the map's stack. */
   addImageryLayer(path: string, sessionId: number, opacity?: number, expectedSequence?: number): Promise<SessionState>;
   /** Add a vector layer to the map's stack. The colour is RGBA 0..=1 and the

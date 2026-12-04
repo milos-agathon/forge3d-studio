@@ -1420,30 +1420,9 @@ pub fn add_polygon_layer(
         .state()
         .ok_or_else(|| "no project is open".to_owned())?;
     let path = path.ok_or_else(|| "no file was chosen".to_owned())?;
-    let source = inputs::open(&path, AssetKind::Vector, None)?;
-    let existing = snapshot
-        .project
-        .assets
-        .iter()
-        .find(|asset| asset.path == path && asset.kind == AssetKind::Vector)
-        .cloned();
-    let asset = existing.unwrap_or_else(|| studio_core::Asset {
-        id: studio_core::ids::new_id(),
-        name: std::path::Path::new(&path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "polygons.gpkg".to_owned()),
-        path: path.clone(),
-        kind: studio_core::AssetKind::Vector,
-        byte_size: source.size,
-    });
+    let (asset, new_asset, _source) = layer_asset(&snapshot.project, &path, "polygons.gpkg")?;
     let mut commands = Vec::new();
-    if !snapshot
-        .project
-        .assets
-        .iter()
-        .any(|entry| entry.id == asset.id)
-    {
+    if new_asset {
         commands.push(Command::AddAsset {
             asset: asset.clone(),
         });
@@ -1456,6 +1435,47 @@ pub fn add_polygon_layer(
         layer: studio_core::CartographyLayer::new(studio_core::CartographyLayerKind::Polygon {
             asset: asset.id,
             colour,
+        }),
+        index: None,
+    });
+
+    session
+        .apply(Command::Batch { commands })
+        .map_err(|error| error.to_string())?;
+    session
+        .state()
+        .ok_or_else(|| "no project is open".to_owned())
+}
+
+/// Add a buildings layer: GeoJSON footprints, drawn by the engine's own
+/// `BuildingLayer` inside the MapScene recipe.
+///
+/// The engine anchors the heights to the DEM (a 40 m building stays 40 m on an
+/// 18 km terrain) and refuses a GeoJSON source as textured geometry. Studio
+/// only registers the file and the layer: the Solid viewport cannot draw it,
+/// so the layer is Rendered-only and the panel says so.
+#[tauri::command(async)]
+pub fn add_buildings_layer(
+    state: State<'_, AppState>,
+    path: Option<String>,
+    session_id: Option<u64>,
+    expected_sequence: Option<u64>,
+) -> Result<SessionState, String> {
+    let mut session = lock_project_at(&state, session_id, expected_sequence)?;
+    let snapshot = session
+        .state()
+        .ok_or_else(|| "no project is open".to_owned())?;
+    let path = path.ok_or_else(|| "no file was chosen".to_owned())?;
+    let (asset, new_asset, _source) = layer_asset(&snapshot.project, &path, "buildings.geojson")?;
+    let mut commands = Vec::new();
+    if new_asset {
+        commands.push(Command::AddAsset {
+            asset: asset.clone(),
+        });
+    }
+    commands.push(Command::AddCartographyLayer {
+        layer: studio_core::CartographyLayer::new(studio_core::CartographyLayerKind::Buildings {
+            asset: asset.id,
         }),
         index: None,
     });
@@ -1489,6 +1509,21 @@ pub fn vector_geometry(
         label_field.as_deref().unwrap_or(""),
         legend_field.as_deref().unwrap_or(""),
     )
+}
+
+/// Check a buildings file with the still's own reader: GeoJSON, on the DEM's
+/// CRS, with at least one footprint. Returns the footprint count. The viewport
+/// cannot draw the layer, so this is the only feedback before a render.
+#[tauri::command(async)]
+pub fn building_footprints(
+    forge: State<'_, Forge3dState>,
+    dem_path: String,
+    buildings_path: String,
+) -> Result<serde_json::Value, String> {
+    validate_local_path(Path::new(&buildings_path))?;
+    validate_local_path(Path::new(&dem_path))?;
+    let engine = forge.data_engine();
+    crate::forge3d::building_footprints(&engine, &dem_path, &buildings_path)
 }
 
 /// The polygon layer's rings (exteriors and holes), in the DEM's own frame,
@@ -1824,7 +1859,10 @@ pub fn file_size(path: String) -> Result<u64, String> {
 ///
 /// The file is registered as an asset and the layer goes on top of the stack,
 /// where the author can move it and give it a name.
-#[tauri::command]
+///
+/// `async` like every layer command: the body stats the file and takes the
+/// project lock, and neither may run on the UI thread.
+#[tauri::command(async)]
 pub fn add_imagery_layer(
     state: State<'_, AppState>,
     path: Option<String>,
@@ -1887,12 +1925,48 @@ pub fn add_imagery_layer(
         .ok_or_else(|| "no project is open".to_owned())
 }
 
+/// The asset a file-backed layer draws: one already on that path, or a new
+/// one. The flag says whether it still has to be added to the project. The
+/// opened file comes back too, so the caller holds it until its edit commits.
+///
+/// Three layer commands (vector, polygon, buildings) register a file the same
+/// way; this is that one way.
+fn layer_asset(
+    project: &studio_core::Project,
+    path: &str,
+    fallback_name: &str,
+) -> Result<(studio_core::Asset, bool, inputs::Input), String> {
+    let source = inputs::open(path, AssetKind::Vector, None)?;
+    if let Some(existing) = project
+        .assets
+        .iter()
+        .find(|asset| asset.path == path && asset.kind == AssetKind::Vector)
+    {
+        return Ok((existing.clone(), false, source));
+    }
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| fallback_name.to_owned());
+    let asset = studio_core::Asset {
+        id: studio_core::ids::new_id(),
+        name,
+        path: path.to_owned(),
+        kind: AssetKind::Vector,
+        byte_size: source.size,
+    };
+    Ok((asset, true, source))
+}
+
 /// Add a vector layer to the map's stack.
 ///
 /// The file is a GeoPackage or GeoJSON of lines; the layer keeps its colour and
 /// the line's symbol width in pixels. The service reads the file and projects
 /// the lines through the engine's own camera, so nothing here parses geometry.
-#[tauri::command]
+///
+/// `async` like every layer command: the body stats the file and takes the
+/// project lock, and neither may run on the UI thread.
+#[tauri::command(async)]
 pub fn add_vector_layer(
     state: State<'_, AppState>,
     path: Option<String>,
@@ -1906,30 +1980,9 @@ pub fn add_vector_layer(
         .state()
         .ok_or_else(|| "no project is open".to_owned())?;
     let path = path.ok_or_else(|| "no file was chosen".to_owned())?;
-    let source = inputs::open(&path, AssetKind::Vector, None)?;
-    let existing = snapshot
-        .project
-        .assets
-        .iter()
-        .find(|asset| asset.path == path && asset.kind == AssetKind::Vector)
-        .cloned();
-    let asset = existing.unwrap_or_else(|| studio_core::Asset {
-        id: studio_core::ids::new_id(),
-        name: std::path::Path::new(&path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "vector.gpkg".to_owned()),
-        path: path.clone(),
-        kind: studio_core::AssetKind::Vector,
-        byte_size: source.size,
-    });
+    let (asset, new_asset, _source) = layer_asset(&snapshot.project, &path, "vector.gpkg")?;
     let mut commands = Vec::new();
-    if !snapshot
-        .project
-        .assets
-        .iter()
-        .any(|entry| entry.id == asset.id)
-    {
+    if new_asset {
         commands.push(Command::AddAsset {
             asset: asset.clone(),
         });

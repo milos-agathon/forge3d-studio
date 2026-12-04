@@ -152,7 +152,7 @@ export function materialTarget(project?: Project) {
 }
 
 export type LayerCommand =
-  | { operation: "add"; kind: "imagery" | "vector" | "polygon"; path: string }
+  | { operation: "add"; kind: "imagery" | "vector" | "polygon" | "buildings"; path: string }
   | { operation: "add"; kind: "ramp"; colormap: "viridis" | "magma" | "vik" }
   | { operation: "add"; kind: "graticule" }
   | { operation: "add"; kind: "plate"; title: string }
@@ -170,7 +170,7 @@ function layerCommand([operation, kind, value]: string[]): LayerCommand {
       if (kind === "ramp") return { operation, kind, colormap: choice(value, ["viridis", "magma", "vik"]) };
       if (kind === "plate") return { operation, kind, title: name(value) };
       if (kind === "imagery") return { operation, kind, path: validateAssetPath(value, "orthophoto") };
-      if (kind === "vector" || kind === "polygon") return { operation, kind, path: validateAssetPath(value, "vector") };
+      if (kind === "vector" || kind === "polygon" || kind === "buildings") return { operation, kind, path: validateAssetPath(value, "vector") };
     }
   }
   throw new CommandFailure("invalid", "Use layer add, visibility or remove with the listed arguments.");
@@ -205,7 +205,7 @@ const contracts = {
   close: contract("closed session"),
   import: contract("asset", [option("format", ...importKinds), filename("source", ...Object.values(importFormats).flat())]),
   relink: contract("asset", [target("asset"), filename("source", ...Object.values(assetExtensions).flat())]),
-  dataset: contract("asset", [option("kind", "dem", "overlay", "vector"), target("cached dataset")]),
+  dataset: contract("asset", [option("kind", "dem", "overlay", "vector", "buildings"), target("cached dataset")]),
   layer: contract("layer", [option("operation", "add", "remove", "visibility"), target("kind or layer"),
     { name: "source, ramp, title or visibility", type: "text" }]),
   select: contract("selection", [option("kind", "object", "layer"), target("item")]),
@@ -261,9 +261,9 @@ export const registry = [
   }),
   entry("relink", "file", 'relink "asset name or ID" "C:/Maps/asset.ext"', 2, 2, ([target, source]) =>
     ({ target: name(target), path: path(source, Object.values(assetExtensions).flat()) })),
-  entry("dataset", "file", "dataset dem | overlay | vector name", 2, 2, ([kind, source]) =>
-    ({ kind: choice<DatasetKind>(kind, ["dem", "overlay", "vector"]), name: name(source) })),
-  entry("layer", "file", "layer add imagery/vector/polygon path | ramp viridis/magma/vik | graticule | plate title, visibility target on/off, remove target", 2, 3, layerCommand),
+  entry("dataset", "file", "dataset dem | overlay | vector | buildings name", 2, 2, ([kind, source]) =>
+    ({ kind: choice<DatasetKind>(kind, ["dem", "overlay", "vector", "buildings"]), name: name(source) })),
+  entry("layer", "file", "layer add imagery/vector/polygon/buildings path | ramp viridis/magma/vik | graticule | plate title, visibility target on/off, remove target", 2, 3, layerCommand),
   entry("select", "ui", "select object | layer target", 2, 2, ([kind, target]) =>
     ({ kind: choice(kind, ["object", "layer"] as const), target: name(target) })),
   entry("delete", "object", "delete object-name-or-ID", 1, 1, ([target]) => ({ target: name(target), name: undefined })),

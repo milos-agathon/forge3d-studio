@@ -145,6 +145,12 @@
       "northArrow": false,
       "scaleBar": true,
       "legend": false
+    },
+    {
+      "id": "campus",
+      "type": "buildings",
+      "visible": true,
+      "path": "assets/campus.geojson"
     }
   ],
   "meshes": [],

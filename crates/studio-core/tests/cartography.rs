@@ -209,3 +209,47 @@ fn the_stack_is_the_draw_order_and_survives_a_save() {
         serde_json::from_str(&text).expect("deserialize");
     assert_eq!(back, editor.project().cartography);
 }
+
+#[test]
+fn a_buildings_layer_rides_the_handoff_with_its_file() {
+    let (mut editor, asset) = project_with_terrain();
+    let layer = CartographyLayer::new(CartographyLayerKind::Buildings { asset });
+    assert_eq!(layer.name, "Buildings");
+    assert_eq!(layer.kind.asset(), Some(asset));
+    editor
+        .apply(Command::AddCartographyLayer {
+            layer: layer.clone(),
+            index: None,
+        })
+        .expect("the buildings layer is added");
+
+    let handoff = studio_core::workspace::cartography_handoff(editor.project());
+    let entry = handoff
+        .iter()
+        .find(|entry| entry.id == layer.id)
+        .expect("the buildings layer reaches the renderer");
+    assert_eq!(
+        entry.kind,
+        studio_core::workspace::CartographyLayerHandoffKind::Buildings {
+            path: "/data/luxembourg_rail.gpkg".to_owned(),
+        }
+    );
+
+    // The engine needs a source; a layer without one is refused rather than
+    // rendered as an empty stack entry.
+    let broken = CartographyLayer::new(CartographyLayerKind::Buildings {
+        asset: AssetId::nil(),
+    });
+    assert!(broken.validate().is_err());
+}
+
+#[test]
+fn the_buildings_layer_serializes_as_its_own_kind() {
+    let layer = CartographyLayer::new(CartographyLayerKind::Buildings { asset: new_id() });
+    let value = serde_json::to_value(&layer).expect("serialize");
+    assert_eq!(value["type"], "buildings");
+    assert!(value.get("asset").is_some());
+    // Round trip: the panel edits the same layer model the file stores.
+    let back: CartographyLayer = serde_json::from_value(value).expect("deserialize");
+    assert_eq!(back, layer);
+}

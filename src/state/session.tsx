@@ -22,7 +22,7 @@ import { base64ToArrayBuffer, inspectGltf, putAssetBytes } from "../viewport/ass
 import { assetRevision, assetSource } from "../viewport/assetIdentity";
 import { findRecipe, type RecipeId } from "./recipes";
 import { CommandFailure, materialTarget, resolveNamedTarget, validateAssetPath, validateImportPath, type ImportKind, type LayerCommand } from "./agentCommands";
-import type { DatasetKind } from "./datasets";
+import { datasetEntries, type DatasetKind } from "./datasets";
 import {
   StillAdmissions,
   canCancelJob,
@@ -847,8 +847,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               const terrain = state?.project.scene.objects.find(object => object.kind.type === "terrain");
               const demId = terrain?.kind.type === "terrain" ? terrain.kind.asset : undefined;
               const dem = state?.project.assets.find(entry => entry.id === demId);
-              const polygons = state?.project.cartography.some(layer=>layer.type === "polygon" && layer.asset === assetId);
-              if (!dem || !(await (polygons ? bridge.polygonGeometry(dem.path,path) : bridge.vectorGeometry(dem.path, path))).ok) {
+              const uses = (kind: string) => state?.project.cartography.some(layer=>layer.type === kind && layer.asset === assetId);
+              const [polygons, buildings] = [uses("polygon"), uses("buildings")];
+              if (!dem
+                || polygons && !(await bridge.polygonGeometry(dem.path, path)).ok
+                || buildings && !(await bridge.buildingFootprints(dem.path, path)).ok
+                || !polygons && !buildings && !(await bridge.vectorGeometry(dem.path, path)).ok) {
                 throw new CommandFailure("invalid", "Could not read the vector source against the project DEM.");
               }
             }
@@ -922,7 +926,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
 
   const addLocalLayer = useCallback(async (
-    kind: "imagery" | "vector" | "polygon", path: string, sequence?: number,
+    kind: "imagery" | "vector" | "polygon" | "buildings", path: string, sequence?: number,
     colour?: [number, number, number, number],
   ) => {
     const project = state?.project;
@@ -939,12 +943,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       validateAssetPath(path, "vector");
       const geometry = kind === "polygon"
         ? await bridge.polygonGeometry(dem.path, path)
-        : await bridge.vectorGeometry(dem.path, path);
+        : kind === "buildings"
+          ? await bridge.buildingFootprints(dem.path, path)
+          : await bridge.vectorGeometry(dem.path, path);
       if (!geometry.ok) throw new CommandFailure("invalid", "The map source could not be read against the DEM.");
     }
     const result = await requestProjectSnapshot(id => {
       if (kind === "imagery") return bridge.addImageryLayer(path, id, 0.82, sequence);
       if (kind === "vector") return bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1], 2, sequence);
+      if (kind === "buildings") return bridge.addBuildingsLayer(path, id, sequence);
       return bridge.addPolygonLayer(path, id, colour ?? [0.2, 0.55, 0.75, 0.7], sequence);
     });
     if (!result) throw new CommandFailure("stale", "Project changed before the layer was added.");
@@ -1035,6 +1042,42 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     },
     [addLocalLayer, fail, flash],
   );
+
+  const addBuildingsLayerByName = useCallback(
+    async (name: string) => {
+      try {
+        setBusy(true);
+        const path = await bridge.datasetPath(name);
+        if (await addLocalLayer("buildings", path)) {
+          flash(`Buildings layer added from the engine's dataset "${name}"`);
+        }
+      } catch (cause) {
+        fail(cause);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [addLocalLayer, fail, flash],
+  );
+
+  const addBuildingsLayer = useCallback(async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "Building footprints", extensions: ["geojson", "json"] }],
+      });
+      const path = typeof picked === "string" ? picked : null;
+      if (!path) return;
+      setBusy(true);
+      if (await addLocalLayer("buildings", path)) {
+        flash("Buildings layer added. It draws in Rendered only.");
+      }
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      setBusy(false);
+    }
+  }, [addLocalLayer, fail, flash]);
 
   const addImageryLayer = useCallback(async () => {
     try {
@@ -1682,7 +1725,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return bridge.state();
       },
       async commandDataset(kind: DatasetKind, name, sequence) {
-        const entries = (await bridge.datasetList()).filter(entry => entry.kind === kind && entry.name === name);
+        const entries = datasetEntries(await bridge.datasetList(), kind).filter(entry => entry.name === name);
         if (entries.length > 1) throw new CommandFailure("ambiguous", "More than one dataset has this name.");
         const source = entries[0]?.path;
         if (!source) throw new CommandFailure("unavailable", "This dataset is unavailable locally. Open the dataset picker to download it.");
@@ -1690,7 +1733,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           await importTerrainDem({ path: validateAssetPath(source, "dem"), sequence });
         } else {
           const assetKind = kind === "overlay" ? "orthophoto" : "vector";
-          await addLocalLayer(kind === "overlay" ? "imagery" : "vector", validateAssetPath(source, assetKind), sequence);
+          await addLocalLayer(kind === "overlay" ? "imagery" : kind, validateAssetPath(source, assetKind), sequence);
         }
         return bridge.state();
       },
@@ -1702,7 +1745,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           switch (command.kind) {
             case "imagery":
             case "vector":
-            case "polygon": applied = await addLocalLayer(command.kind, command.path, sequence); break;
+            case "polygon":
+            case "buildings": applied = await addLocalLayer(command.kind, command.path, sequence); break;
             case "ramp": applied = await addRampLayer(command.colormap, sequence); break;
             case "graticule": applied = await addGraticuleLayer(sequence); break;
             case "plate": applied = await addPlateLayer(command.title, sequence); break;
@@ -1865,6 +1909,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       addVectorLayerByName,
       addVectorLayer,
       addPolygonLayer,
+      addBuildingsLayer,
+      addBuildingsLayerByName,
       addImageryLayer,
       async addCartographyLayer(layer, index) { await addCartographyLayer(layer, index); },
       async addRampLayer(colormap) { await addRampLayer(colormap); },
@@ -1932,6 +1978,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       addVectorLayerByName,
       addVectorLayer,
       addPolygonLayer,
+      addBuildingsLayer,
+      addBuildingsLayerByName,
       addImageryLayer,
       addCartographyLayer,
       addRampLayer,

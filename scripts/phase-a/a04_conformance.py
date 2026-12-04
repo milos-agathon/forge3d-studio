@@ -409,6 +409,7 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
          "intervalDeg": 1.0, "colour": [0.3, 0.3, 0.2, 0.6], "widthPx": 1.0, "labels": False},
         {"id": "page", "type": "plate", "visible": True, "title": "Terrain",
          "caption": "Height in metres", "northArrow": False, "scaleBar": True, "legend": False},
+        {"id": "campus", "type": "buildings", "visible": True, "path": "assets/campus.geojson"},
     ]
     stack["expectedCapabilities"] = sorted([*r9["expectedCapabilities"], "frame.terrain_projection"])
     files["valid/features/09c_layer_stack.request.json"] = stack
@@ -747,6 +748,7 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
            ["C:/exports/still.json"])
     mutate("71_worker_exit_no_retry", "policies/receipt_renderer_crashed", ("error", "retryable"), False)
     mutate("72_busy_no_retry", "policies/receipt_renderer_busy", ("error", "retryable"), False)
+    mutate("73_buildings_style_field", layers, ("cartography", 8, "colour"), [0.2, 0.5, 0.3, 0.75])
     return files
 
 

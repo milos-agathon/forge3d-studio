@@ -2070,6 +2070,7 @@ class StudioRenderer:
                         opacity=float(imagery_layer.get("opacity", 0.82)),
                     )
                 ]
+            recipe_layers.extend(building_recipe_layers(visible, self.dem_crs))
             # Place transient beauty PNG AND any engine-written EXR AOVs inside
             # the unique owned per-request directory so normal teardown leaves
             # zero abandoned files (B04).
@@ -3118,6 +3119,117 @@ def read_vector_features(path: str, label_field: str = "", category_field: str =
         return lines, points, crs, categories
     finally:
         connection.close()
+
+
+#: Building layers, keyed by (path, mtime_ns, size, dem CRS, layer id).
+#: The recipe is rebuilt for every rendered frame — preview and still — but
+#: the engine layer is not: a 10 MB footprint file must not be parsed per
+#: frame. LRU, because the caller walks the stack in order: a plain FIFO
+#: would evict and rebuild the first layer on every frame once a project has
+#: more layers than the limit. A changed file (mtime/size) is a new entry.
+#: The service is a single stdio loop, so no lock is needed.
+_BUILDING_LAYER_CACHE: Dict[tuple, Any] = {}
+_BUILDING_LAYER_LIMIT = 16
+
+
+def read_building_features(path: str, dem_crs) -> List[Dict[str, Any]]:
+    """The building footprints of one GeoJSON file, or a reason there are none.
+
+    A file without a polygon must be refused here: the engine would get a
+    building layer with no geometry and fail the whole still with "building
+    geometry did not join the shared native GBuffer". CityJSON is such a file
+    today. The engine counts its objects but does not read their geometry.
+    """
+    import json
+
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            document = json.load(handle)
+    except ValueError as exc:
+        raise RuntimeError("the buildings file %r is not GeoJSON: %s" % (path, exc)) from exc
+    if not isinstance(document, dict):
+        raise RuntimeError("the buildings file %r is not a GeoJSON FeatureCollection" % (path,))
+    if document.get("type") == "CityJSON" or "CityObjects" in document:
+        raise RuntimeError(
+            "the engine cannot draw CityJSON geometry yet; convert the footprints "
+            "to GeoJSON polygons with a height property"
+        )
+    file_code = crs_code(geojson_crs(document))
+    dem_code = crs_code(dem_crs)
+    if dem_code and file_code and dem_code != file_code:
+        raise RuntimeError(
+            "the buildings file is in EPSG:%s and the DEM in EPSG:%s; "
+            "reproject the file onto the DEM's CRS first" % (file_code, dem_code)
+        )
+    items = document.get("features")
+    features = [
+        item
+        for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict)
+        and isinstance(item.get("geometry"), dict)
+        and item["geometry"].get("type") in ("Polygon", "MultiPolygon")
+        and item["geometry"].get("coordinates")
+    ]
+    if not features:
+        raise RuntimeError("the buildings file %r has no polygon footprints" % (path,))
+    return features
+
+
+def _building_layer(path: str, dem_crs, layer_id: str) -> Any:
+    """The engine's `BuildingLayer` for one file, built once per file version."""
+    import os
+
+    import forge3d as f3d
+
+    # An older engine (or a broken checkout shadowing the installed wheel)
+    # has no building layer. Say which build and what to do, instead of
+    # failing later with an AttributeError the panel cannot act on.
+    if not hasattr(f3d, "MapSceneBuildingLayer"):
+        raise RuntimeError(
+            "this engine build has no MapSceneBuildingLayer, so building "
+            "footprints cannot be rendered; install the engine pinned in "
+            "README.md (98040910 or newer)"
+        )
+
+    stat = os.stat(path)
+    key = (path, stat.st_mtime_ns, stat.st_size, crs_code(dem_crs), layer_id)
+    cached = _BUILDING_LAYER_CACHE.pop(key, None)
+    if cached is not None:
+        # Reinsert: the dict's order is the LRU order, oldest first.
+        _BUILDING_LAYER_CACHE[key] = cached
+        return cached
+
+    layer = f3d.MapSceneBuildingLayer.from_geojson(
+        path, features=read_building_features(path, dem_crs), layer_id=layer_id
+    )
+
+    while len(_BUILDING_LAYER_CACHE) >= _BUILDING_LAYER_LIMIT:
+        _BUILDING_LAYER_CACHE.pop(next(iter(_BUILDING_LAYER_CACHE)))
+    _BUILDING_LAYER_CACHE[key] = layer
+    return layer
+
+
+def building_recipe_layers(visible, dem_crs) -> List[Any]:
+    """The engine's own `BuildingLayer` for each buildings layer in `visible`.
+
+    `visible` is the stack the caller already filtered by the eye, like the
+    vector/label/graticule hand-offs. Buildings are rendered inside the
+    MapScene recipe, not composited by the studio: the engine anchors their
+    heights to the DEM and draws them with its own materials. A footprint
+    file must be on the DEM's CRS (the same rule as the polygon layer) so a
+    projected file is never drawn in the wrong frame.
+    """
+    layers: List[Any] = []
+    for layer in visible:
+        if str(layer.get("type", "")) != "buildings":
+            continue
+        path = str(layer.get("path", "") or "").strip()
+        if not path:
+            raise RuntimeError("the buildings layer has no source file")
+        # The layer's own id is stable across renames; the name is not.
+        layer_id = str(layer.get("id") or layer.get("name") or "buildings")
+        layers.append(_building_layer(path, dem_crs, layer_id))
+    return layers
 
 
 def geojson_crs(document) -> Optional[str]:

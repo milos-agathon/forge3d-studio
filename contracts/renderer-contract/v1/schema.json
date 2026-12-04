@@ -162,7 +162,7 @@
       "required": ["id", "type", "visible"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
-        "type": { "enum": ["relief", "elevationRamp", "imagery", "vector", "polygon", "labels", "graticule", "plate"] },
+        "type": { "enum": ["relief", "elevationRamp", "imagery", "vector", "polygon", "buildings", "labels", "graticule", "plate"] },
         "visible": { "type": "boolean" },
         "name": { "type": "string" },
         "colormap": { "type": "string", "minLength": 1 },
@@ -196,6 +196,8 @@
           "propertyNames": { "enum": ["id", "type", "name", "visible", "path", "colour", "widthPx", "legendField"] } },
         { "type": "object", "properties": { "type": { "const": "polygon" } },
           "propertyNames": { "enum": ["id", "type", "name", "visible", "path", "colour"] } },
+        { "type": "object", "properties": { "type": { "const": "buildings" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "path"] } },
         { "type": "object", "properties": { "type": { "const": "labels" } },
           "propertyNames": { "enum": ["id", "type", "name", "visible", "source", "path", "field", "colour", "sizePx"] } },
         { "type": "object", "properties": { "type": { "const": "graticule" } },

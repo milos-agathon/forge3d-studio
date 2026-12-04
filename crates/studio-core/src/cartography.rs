@@ -84,6 +84,14 @@ pub enum CartographyLayerKind {
         /// The fill colour, RGBA in 0..=1.
         colour: [f32; 4],
     },
+    /// Building footprints, drawn by the engine's own `BuildingLayer` inside
+    /// the MapScene recipe: real-world heights anchored to the DEM, not a
+    /// stretched texture.
+    ///
+    /// The engine renders this layer; the Solid viewport cannot draw it, so
+    /// the layer is "Rendered only" and the panel says so. There is no style
+    /// control: the engine's building materials are its own.
+    Buildings { asset: AssetId },
     /// The labels of a vector layer: its named features, drawn by the engine's
     /// own label plan and text compositor.
     Labels {
@@ -136,6 +144,7 @@ impl CartographyLayerKind {
             CartographyLayerKind::Imagery { .. } => "Imagery".to_owned(),
             CartographyLayerKind::Vector { .. } => "Vector layer".to_owned(),
             CartographyLayerKind::Polygon { .. } => "Polygon layer".to_owned(),
+            CartographyLayerKind::Buildings { .. } => "Buildings".to_owned(),
             CartographyLayerKind::Labels { .. } => "Labels".to_owned(),
             CartographyLayerKind::Graticule { .. } => "Graticule".to_owned(),
             CartographyLayerKind::Plate { .. } => "Map plate".to_owned(),
@@ -147,7 +156,8 @@ impl CartographyLayerKind {
         match self {
             CartographyLayerKind::Imagery { asset, .. }
             | CartographyLayerKind::Vector { asset, .. }
-            | CartographyLayerKind::Polygon { asset, .. } => Some(*asset),
+            | CartographyLayerKind::Polygon { asset, .. }
+            | CartographyLayerKind::Buildings { asset, .. } => Some(*asset),
             _ => None,
         }
     }
@@ -173,6 +183,12 @@ impl CartographyLayerKind {
                 }
                 if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
                     return Err("the imagery's opacity must be between 0 and 1".to_owned());
+                }
+                Ok(())
+            }
+            CartographyLayerKind::Buildings { asset } => {
+                if asset.is_nil() {
+                    return Err("the buildings layer has no asset".to_owned());
                 }
                 Ok(())
             }

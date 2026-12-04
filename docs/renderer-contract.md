@@ -195,8 +195,10 @@ The optional settings belong to a specific layer type. A plate can set
 its title and caption as strings, and its legend, scale bar and north
 arrow as booleans. A string such as `"false"` must fail validation.
 Relief uses the terrain itself. It adds no projection or depth requirement.
+Neither do buildings: the engine draws them inside the terrain pass, with its
+own materials, so the layer carries only the path of its GeoJSON file.
 The [layer stack example](../contracts/renderer-contract/v1/fixtures/valid/features/09c_layer_stack.request.json)
-includes the eight Studio handoff types. The schema gives the allowed
+includes the nine Studio handoff types. The schema gives the allowed
 fields and ranges for each, including RGBA components in [0, 1], line
 width in pixels, label size in pixels and grid interval in degrees.
 

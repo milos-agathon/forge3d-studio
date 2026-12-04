@@ -2472,6 +2472,17 @@ if kind == "polygon":
     }))
     raise SystemExit(0)
 
+if kind == "buildings":
+    # The viewport cannot draw footprints, so there is no geometry to return:
+    # this runs the still's reader and its refusals before the layer exists.
+    try:
+        count = len(sr.read_building_features(sys.argv[3], crs))
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "detail": str(exc)}))
+        raise SystemExit(0)
+    print(json.dumps({"ok": True, "kind": "buildings", "count": count}))
+    raise SystemExit(0)
+
 if kind == "graticule":
     interval = float(sys.argv[3])
     with_labels = sys.argv[4] == "1"
@@ -2627,6 +2638,15 @@ pub fn polygon_geometry(
     vector_path: &str,
 ) -> Result<serde_json::Value, String> {
     run_vector_preview(engine, "polygon", dem_path, &[vector_path.to_owned()])
+}
+
+/// Read a buildings file with the still's reader and count its footprints.
+pub fn building_footprints(
+    engine: &EngineStatus,
+    dem_path: &str,
+    buildings_path: &str,
+) -> Result<serde_json::Value, String> {
+    run_vector_preview(engine, "buildings", dem_path, &[buildings_path.to_owned()])
 }
 
 /// Read the graticule's grid (and, when asked, its coordinate annotations)
