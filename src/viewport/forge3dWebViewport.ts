@@ -12,7 +12,7 @@ import * as THREE from "three";
 import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage } from "@forge3d/web";
 import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, imageryOverlays, queryTerrainDataset, runtimeToStudio, terrainInput, terrainTransform,
   type RendererPreference, type TerrainTransform } from "./forge3dWebMapping";
-import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
+import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainOccludes, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
 import { hillshadePixels } from "./hillshade";
 import { cameraTarget, validateTerrainPreview, viewportTerrainBackend,
   type ViewportDimensions, type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
@@ -1273,6 +1273,28 @@ export class ForgeTerrainViewport {
     if (!object || terrain.upload.terrain !== frame.terrains.get(object.id)) return;
     if (!samePlacement(terrain.transform, object)) return;
     return terrain;
+  }
+
+  labelView(terrain: ViewportTerrain) {
+    const submitted = this.submitted;
+    if (!submitted?.ground || submitted.terrain?.upload.terrain !== terrain || this.canvas.hidden) return;
+    const { camera, width, height, ground, source } = submitted;
+    const { transform } = submitted.terrain;
+    const dimensions = source.dimensions!;
+    const { stretchX, stretchY } = framebufferProjection(dimensions, source.camera!.fovYDegrees);
+    // The camera is already relative to the terrain's translation. Convert
+    // the local anchor (including its lift) and the segment offset to ground units.
+    const localScale = transform.objectScale / transform.scale;
+    const eye = new THREE.Vector3(...camera.position);
+    return {
+      cssWidth: dimensions.cssWidth, cssHeight: dimensions.cssHeight,
+      localToWorld: new THREE.Matrix4().makeScale(localScale, localScale, localScale),
+      viewMatrix: new THREE.Matrix4().fromArray(camera.viewMatrix()),
+      projectionMatrix: new THREE.Matrix4().fromArray(camera.projectionMatrix(width / height))
+        .premultiply(new THREE.Matrix4().makeScale(stretchX, stretchY, 1)),
+      studioUnitsPerUnit: transform.scale,
+      occludes: (anchor: THREE.Vector3, endOffset: number) => terrainOccludes(ground.grid, eye, anchor, endOffset / transform.scale),
+    };
   }
 
   cursorElevation(frame: ViewportFrame, clientX: number, clientY: number) {

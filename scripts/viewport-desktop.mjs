@@ -37,7 +37,7 @@ export function buildShell(source, role, origin) {
 }
 
 export async function desktop({ root, field, out, values, report, role, port, metrics = { width: 1440, height: 900 },
-  observeCandidate, candidatePlugins, beforeStudio }, run) {
+  observeCandidate, candidatePlugins, beforeStudio, direct = process.env.FORGE3D_STUDIO_REPLAY_DIRECT === "1" }, run) {
   const blocked = role === "candidate";
   const candidate = role !== "field";
   const source = candidate ? root : field;
@@ -47,13 +47,27 @@ export async function desktop({ root, field, out, values, report, role, port, me
   const shell = values[candidate ? "shell" : "field-shell"] ??
     process.env[candidate ? "FORGE3D_STUDIO_REPLAY_SHELL" : "FORGE3D_STUDIO_REPLAY_FIELD_SHELL"] ??
     buildShell(source, candidate ? "candidate" : "field", origin);
-  const vite = await createServer({ root: source, plugins: candidate ? candidatePlugins : undefined,
-    server: { host: "localhost", port: 0, strictPort: false, hmr: false }, logLevel: "error" });
-  let gate, app;
+  const plugins = candidate ? [...candidatePlugins ?? []] : [];
+  const ready = Promise.withResolvers();
+  if (direct) {
+    // Let the harness attach and seed a project before the app entry starts.
+    plugins.push({ name: "replay-startup", configureServer(server) {
+      server.middlewares.use((request, _response, next) => {
+        if (request.url?.split("?")[0] === "/src/main.tsx") void ready.promise.then(() => next());
+        else next();
+      });
+    } });
+  }
+  const vite = await createServer({ root: source, plugins,
+    optimizeDeps: direct ? { entries: ["index.html"] } : undefined,
+    server: { host: "localhost", port: direct ? Number(origin.port) : 0, strictPort: direct, hmr: false,
+      watch: direct ? null : undefined }, logLevel: "error" });
+  let gate = direct ? { start: ready.resolve, close: ready.resolve } : undefined;
+  let app;
   try {
     await vite.listen();
     const upstream = new URL(vite.resolvedUrls.local[0]);
-    gate = await gateStudio(origin, upstream);
+    gate ??= await gateStudio(origin, upstream);
     app = await launchStudio({ root: source, origin, endpoint: new URL("http://127.0.0.1:0"), shell, dir: join(out, role), blocked });
     const { cdp } = app;
     await cdp.send("Page.enable");
@@ -75,7 +89,7 @@ export async function desktop({ root, field, out, values, report, role, port, me
       if (blocked) assert.equal(await cdp.evaluate('document.createElement("canvas").getContext("webgl2") === null'), true);
       await observeCandidate?.(cdp);
       if (beforeStudio) {
-        gate.startRuntime();
+        gate.startRuntime?.();
         await beforeStudio(cdp);
       }
     } else {

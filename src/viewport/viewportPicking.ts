@@ -137,6 +137,21 @@ function visitTerrain(grid: TerrainDataset, ray: Ray, far: number, visit: Triang
     i => (grid.heights[i] - datum) * grid.exaggeration, true, margin);
 }
 
+/** Does the submitted terrain intersect the eye-to-anchor segment before its end offset? */
+export function terrainOccludes(grid: TerrainDataset, eye: Vector3, anchor: Vector3, endOffset: number) {
+  const direction = anchor.clone().sub(eye);
+  const distance = direction.length();
+  const far = distance - endOffset;
+  if (far <= 0) return false;
+  const ray = new Ray(eye, direction.multiplyScalar(1 / distance));
+  const point = new Vector3(), farSq = far * far;
+  let hit = false;
+  visitTerrain(grid, ray, far, (a, b, c) => {
+    if (!hit && ray.intersectTriangle(a, b, c, false, point)) hit = point.distanceToSquared(eye) <= farSq;
+  });
+  return hit;
+}
+
 /** The submitted ray selects the surface. Measure its face with Field's mesh
  * arithmetic before rounding a raw elevation at a half-metre boundary. */
 export function terrainRayMetres(submittedRay: Ray, measurementRay: Ray,

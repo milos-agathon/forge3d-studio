@@ -115,8 +115,6 @@ interface Runtime {
   camera: THREE.PerspectiveCamera;
   /** Cartography lines (vector, graticule) draped on the terrain; cleared and rebuilt per stack change. */
   overlay: THREE.Group;
-  /** HTML labels for the graticule annotations and the named features. */
-  labelLayer: HTMLDivElement | null;
   /** Line materials, whose resolution follows the canvas size in pixels. */
   lineMaterials: LineMaterial[];
   /** The shadow rig values the renderer is currently configured with. */
@@ -700,8 +698,6 @@ interface CartographyAnchor {
   fontSizePx: number;
   /** Position on the terrain before the terrain object's transform. */
   local: THREE.Vector3;
-  /** Hidden this frame because the ground stands in front of the anchor. */
-  occluded: boolean;
 }
 
 /** Compose a layer RGBA into a readable label colour and its halo. */
@@ -752,22 +748,53 @@ function addEditorStrokes(runtime: Runtime, container: HTMLElement, layer: MapSt
   }
 }
 
-function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, matrix: THREE.Matrix4,
-  camera: THREE.PerspectiveCamera, width: number, height: number) {
+interface LabelView {
+  cssWidth: number;
+  cssHeight: number;
+  localToWorld: THREE.Matrix4;
+  viewMatrix: THREE.Matrix4;
+  projectionMatrix: THREE.Matrix4;
+  studioUnitsPerUnit: number;
+  occludes(anchor: THREE.Vector3, endOffset: number): boolean;
+}
+
+function editorLabelView(runtime: Runtime, terrain: ViewportTerrain, camera: THREE.PerspectiveCamera,
+  { clientWidth, clientHeight }: HTMLElement): LabelView | undefined {
+  const group = runtime.objects.get(terrain.request.objectId);
+  const mesh = group?.children.find(child => child.userData.forgeTerrain === terrain);
+  if (!group?.visible || !mesh) return;
+  const ray = new THREE.Raycaster(), direction = new THREE.Vector3();
+  return {
+    cssWidth: clientWidth, cssHeight: clientHeight, localToWorld: group.matrixWorld,
+    viewMatrix: camera.matrixWorldInverse, projectionMatrix: camera.projectionMatrix,
+    studioUnitsPerUnit: 1,
+    occludes(anchor, endOffset) {
+      direction.subVectors(anchor, camera.position);
+      ray.far = direction.length() - endOffset;
+      if (ray.far <= 0) return false;
+      ray.set(camera.position, direction.normalize());
+      return ray.intersectObject(mesh, false).length > 0;
+    },
+  };
+}
+
+function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, view: LabelView) {
+  const { cssWidth: width, cssHeight: height } = view;
+  const world = new THREE.Vector3();
   const screen = new THREE.Vector3();
   for (const anchor of anchors) {
     const div = divs.get(anchor.id);
     if (!div) continue;
-    // Behind the camera: a view-space test, not the projected z.
-    screen.copy(anchor.local).applyMatrix4(matrix).applyMatrix4(camera.matrixWorldInverse);
-    if (screen.z >= -0.05 || anchor.occluded) {
+    world.copy(anchor.local).applyMatrix4(view.localToWorld);
+    screen.copy(world).applyMatrix4(view.viewMatrix);
+    if (screen.z * view.studioUnitsPerUnit >= -0.05) {
       div.style.display = "none";
       continue;
     }
-    screen.applyMatrix4(camera.projectionMatrix);
+    screen.applyMatrix4(view.projectionMatrix);
     const x = (screen.x * 0.5 + 0.5) * width;
     const y = (-screen.y * 0.5 + 0.5) * height;
-    if (x < -80 || y < -40 || x > width + 80 || y > height + 40) {
+    if (x < -80 || y < -40 || x > width + 80 || y > height + 40 || view.occludes(world, 0.05)) {
       div.style.display = "none";
       continue;
     }
@@ -1045,12 +1072,6 @@ export function Viewport3D({ preference, onBackend }: {
   const mapGridOnRef = useRef(mapGridOn);
   mapGridOnRef.current = mapGridOn;
   const [mapGridInterval, setMapGridInterval] = useState<number | null>(null);
-  /** The camera transform the label occlusion pass last saw. */
-  const occlusionCameraRef = useRef(new THREE.Vector3(Infinity, 0, 0));
-  const occlusionQuatRef = useRef(new THREE.Quaternion(Infinity, 0, 0));
-  const occlusionVersionRef = useRef(-1);
-  const anchorsVersionRef = useRef(0);
-
   const textureCache = useRef(new Map<string, Promise<THREE.Texture>>());
   const loadTexture = useCallback((path: string): Promise<THREE.Texture> => {
     const cache = textureCache.current;
@@ -1785,15 +1806,18 @@ export function Viewport3D({ preference, onBackend }: {
       }
       lastTerrain = presented;
       lastPreviewError = previewError;
-      if (!editor && labelLayerRef.current) {
-        const obj = presented?.submitted && viewport.current.objects.find(object => object.id === mapRef.current?.terrain.request.objectId);
-        const visible = obj && mapRef.current?.terrain === viewport.current.terrains.get(obj.id) && anchorsRef.current.length;
-        labelLayerRef.current.style.display = visible ? "" : "none";
-        if (obj && visible) {
-          const matrix = new THREE.Matrix4().makeScale(...obj.scale).setPosition(...obj.translation);
-          camera.updateMatrixWorld();
-          projectLabels(anchorsRef.current, labelDivsRef.current, matrix, camera, container.clientWidth, container.clientHeight);
+      const labelLayer = labelLayerRef.current;
+      if (labelLayer) {
+        const terrain = mapRef.current?.terrain;
+        const anchors = anchorsRef.current;
+        let labelView: LabelView | undefined;
+        if (viewport.current.settings.mode !== "rendered" && anchors.length && terrain &&
+            viewport.current.terrains.get(terrain.request.objectId) === terrain) {
+          labelView = terrainViewport.labelView(terrain);
+          if (!labelView && !presented && runtime) labelView = editorLabelView(runtime, terrain, camera, container);
         }
+        labelLayer.style.display = labelView ? "" : "none";
+        if (labelView) projectLabels(anchors, labelDivsRef.current, labelView);
       }
       if (pointer && (displayed?.gpu !== !!presented?.submitted || !hoverFrameCurrent())) clearHover();
       const viewChanged = pointer && (layoutChanged || displayed?.frame.dimensions !== viewport.current.dimensions ||
@@ -2111,7 +2135,6 @@ export function Viewport3D({ preference, onBackend }: {
     overlay.name = "cartography-overlay";
     overlay.userData.owned = true;
     scene.add(overlay);
-    const labelLayer = labelLayerRef.current;
 
     const gl = renderer.getContext();
     const runtime: Runtime = {
@@ -2134,7 +2157,6 @@ export function Viewport3D({ preference, onBackend }: {
       environmentBackground: null,
       pmrem,
       overlay,
-      labelLayer,
       lineMaterials: [],
       shadowKey: "",
       glStep: 0,
@@ -2225,12 +2247,8 @@ export function Viewport3D({ preference, onBackend }: {
 
     const update = () => {
       const moved = orbit.enabled && !orbitAwaitingGesture.current && !gizmo.dragging && orbit.update();
-      // Cartography labels ride the projection: cheap per frame, and the
-      // occlusion pass (a ray per anchor against the terrain) only runs
-      // when the camera actually moved.
       runtime.overlay.visible = viewportModeRef.current !== "rendered" && viewport.current.terrains.size > 0;
-      const hasOverlay = runtime.overlay.children.length > 0 || anchorsRef.current.length > 0;
-      const surfaceId = runtime.overlay.visible && hasOverlay && mapRef.current?.terrain.request.objectId;
+      const surfaceId = runtime.overlay.visible && runtime.overlay.children.length > 0 && mapRef.current?.terrain.request.objectId;
       const terrainGroup = surfaceId ? runtime.objects.get(surfaceId) : undefined;
       if (terrainGroup) {
         // The overlay and terrain group are siblings. Follow live gizmo edits
@@ -2240,52 +2258,7 @@ export function Viewport3D({ preference, onBackend }: {
           terrainGroup.updateMatrixWorld(true);
           runtime.overlay.matrix.copy(terrainGroup.matrix);
           runtime.overlay.updateMatrixWorld(true);
-          anchorsVersionRef.current++;
           runtime.needsRender = true;
-        }
-      }
-      const labelLayerEl = runtime.labelLayer;
-      if (labelLayerEl) {
-        if (runtime.overlay.visible && anchorsRef.current.length > 0) {
-          const width = container.clientWidth;
-          const height = container.clientHeight;
-          const cameraMoved =
-            Math.abs(camera.position.x - occlusionCameraRef.current.x) > 1e-4 ||
-            Math.abs(camera.position.y - occlusionCameraRef.current.y) > 1e-4 ||
-            Math.abs(camera.position.z - occlusionCameraRef.current.z) > 1e-4 ||
-            Math.abs(camera.quaternion.x - occlusionQuatRef.current.x) > 1e-4 ||
-            Math.abs(camera.quaternion.y - occlusionQuatRef.current.y) > 1e-4 ||
-            Math.abs(camera.quaternion.z - occlusionQuatRef.current.z) > 1e-4 ||
-            Math.abs(camera.quaternion.w - occlusionQuatRef.current.w) > 1e-4 ||
-            anchorsVersionRef.current !== occlusionVersionRef.current;
-          if (cameraMoved) {
-            let terrainMesh: THREE.Mesh | undefined;
-            for (const child of terrainGroup?.children ?? []) {
-              if ((child as THREE.Mesh).isMesh) {
-                terrainMesh = child as THREE.Mesh;
-                break;
-              }
-            }
-            const ray = new THREE.Raycaster();
-            for (const anchor of anchorsRef.current) {
-              if (!terrainMesh) {
-                anchor.occluded = false;
-                continue;
-              }
-              const direction = anchor.local.clone().applyMatrix4(runtime.overlay.matrixWorld).sub(camera.position);
-              const distance = direction.length();
-              ray.set(camera.position, direction.normalize());
-              ray.far = distance - 0.05;
-              anchor.occluded = ray.intersectObject(terrainMesh, false).length > 0;
-            }
-            occlusionCameraRef.current.copy(camera.position);
-            occlusionQuatRef.current.copy(camera.quaternion);
-            occlusionVersionRef.current = anchorsVersionRef.current;
-          }
-          labelLayerEl.style.display = "";
-          projectLabels(anchorsRef.current, labelDivsRef.current, runtime.overlay.matrixWorld, camera, width, height);
-        } else {
-          labelLayerEl.style.display = "none";
         }
       }
       const mapGrid = mapGridRef.current;
@@ -2354,7 +2327,6 @@ export function Viewport3D({ preference, onBackend }: {
       }
       if (!accepted.size || (frame && !depthTerrain)) {
         runtime.overlay.visible = false;
-        if (runtime.labelLayer) runtime.labelLayer.style.display = "none";
       }
       if (frame?.submitted) {
         // Retain depth for editor helpers and gizmos over WebGPU-owned surfaces.
@@ -2899,8 +2871,7 @@ export function Viewport3D({ preference, onBackend }: {
             for (const [index, annotation] of geometry.labels.entries()) {
               anchors.push({ id: `${layer.id}:g${index}`, text: annotation.text,
                 className: `cartography-label--graticule cartography-label--${annotation.kind}`, ...ink,
-                fontSizePx: 12, local: new THREE.Vector3(...anchorWorld(preview, spanXz, zScale, annotation.u, annotation.v)),
-                occluded: false });
+                fontSizePx: 12, local: new THREE.Vector3(...anchorWorld(preview, spanXz, zScale, annotation.u, annotation.v)) });
             }
           }
         } catch (cause) {
@@ -2966,7 +2937,6 @@ export function Viewport3D({ preference, onBackend }: {
               local: new THREE.Vector3(
                 ...anchorWorld(preview, spanXz, zScale, point.u, point.v),
               ),
-              occluded: false,
             });
           }
         } catch (cause) {
@@ -2975,7 +2945,6 @@ export function Viewport3D({ preference, onBackend }: {
         }
       }
       anchorsRef.current = anchors;
-      anchorsVersionRef.current += 1;
       if (labelLayerRef.current) {
         labelDivsRef.current = rebuildCartographyLabels(labelLayerRef.current, anchors);
       }
@@ -3334,7 +3303,7 @@ export function Viewport3D({ preference, onBackend }: {
   return (
     <div className="viewport" ref={containerRef}>
       <canvas ref={canvasRef} className="viewport-canvas" />
-      <div ref={labelLayerRef} className="viewport-cartography" aria-hidden="true" />
+      <div ref={labelLayerRef} className="viewport-cartography" hidden={mode === "rendered"} aria-hidden="true" />
       <div className="world-x-handle" hidden>
         <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
           aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight"
