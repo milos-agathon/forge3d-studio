@@ -38,6 +38,12 @@ export interface GridLine {
  *  out: the edge already marks them and their labels would collide at the
  *  corner. */
 export const EDGE_MARGIN = 0.02;
+export const MODELLING_GRID_SIZE = 20;
+export const MODELLING_GRID_DIVISIONS = 40;
+export const MODELLING_GRID_CENTRE = 0x2a3238;
+export const MODELLING_GRID_LINE = 0x1b2024;
+export const GRID_OPACITY = 0.85;
+export const MEASURE_COLOUR = 0x4fb0c4;
 
 /**
  * The terrain's map frame from the project's viewer-basis origin
@@ -50,6 +56,14 @@ export function mapFrame(originXz: [number, number], spanXz: [number, number]): 
     return { west: 0, north: spanZ, spanX, spanZ, projected: false };
   }
   return { west: originXz[0], north: -originXz[1], spanX, spanZ, projected: true };
+}
+
+export function terrainMapFrame({ originXz, spanXz, spanMetresPerUnit }: {
+  originXz: [number, number]; spanXz: [number, number]; spanMetresPerUnit?: number | null;
+}) {
+  if (spanMetresPerUnit == null) return;
+  if (spanMetresPerUnit === 1) return mapFrame(originXz, spanXz);
+  return mapFrame([0, 0], [spanXz[0] * spanMetresPerUnit, spanXz[1] * spanMetresPerUnit]);
 }
 
 /**
@@ -88,6 +102,46 @@ export function gridLines(
   northings.reverse();
   return { eastings, northings };
 }
+
+export function mapGridLayout(frame: MapFrame) {
+  const interval = niceInterval(Math.max(frame.spanX, frame.spanZ));
+  return { frame, interval, ...gridLines(frame, interval) };
+}
+
+export type MapGridLayout = ReturnType<typeof mapGridLayout>;
+export type MapEdge = "north" | "south" | "west" | "east";
+type Point = [number, number, number];
+
+export function nearMapEdges(x: number, z: number): [MapEdge, MapEdge] {
+  return [z >= 0 ? "south" : "north", x >= 0 ? "east" : "west"];
+}
+
+export function mapGridRulers(layout: MapGridLayout, [columns, rows]: [number, number], [spanX, spanZ]: [number, number],
+  heightAt: (row: number, column: number) => number, rulerHeightScale = 1) {
+  function edgeRuler(axis: "E" | "N", side: -1 | 1) {
+    const easting = axis === "E";
+    const end = (easting ? columns : rows) - 1;
+    const border = side < 0 ? 0 : (easting ? rows : columns) - 1;
+    const height = (i: number) => easting ? heightAt(border, i) : heightAt(i, border);
+    const lines = easting ? layout.eastings : layout.northings;
+    return lines.map(({ value, t }) => {
+      const index = t * end;
+      const low = Math.floor(index);
+      const fraction = index - low;
+      const relief = height(low) * (1 - fraction) + height(Math.min(end, low + 1)) * fraction;
+      // The tick and its label both use Field's raw-CRS relief convention.
+      const y = relief * rulerHeightScale;
+      const point = (offset: number): Point => easting
+        ? [(t - 0.5) * spanX, y, side * (0.5 + offset) * spanZ]
+        : [side * (0.5 + offset) * spanX, y, (t - 0.5) * spanZ];
+      return { value, text: formatGridValue(value, layout.interval, axis, layout.frame.projected), axis,
+        base: point(0), tip: point(0.022), anchor: point(0.05) };
+    });
+  }
+  return { south: edgeRuler("E", 1), north: edgeRuler("E", -1), west: edgeRuler("N", -1), east: edgeRuler("N", 1) };
+}
+
+export type MapGridRulers = ReturnType<typeof mapGridRulers>;
 
 /** Digit groups with a narrow no-break space, the way map grids print them. */
 function grouped(value: number): string {

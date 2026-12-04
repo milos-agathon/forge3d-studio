@@ -69,6 +69,7 @@ export interface ViewportFrame {
 
 interface ViewportProjectSettings {
   mode: ViewportMode;
+  gridVisible: boolean;
   hasHdri: boolean;
   hillshade: boolean;
   sunShadows: boolean;
@@ -83,13 +84,18 @@ interface ViewportProjectSettings {
 
 function viewportProjectSettings(project: Project | null, objects: ViewportObject[] = []): ViewportProjectSettings {
   const hasHdri = project?.render.environment != null;
-  return { mode: project?.viewport.mode ?? "solid", hasHdri, hillshade: project?.viewport.hillshade ?? true,
+  return { mode: project?.viewport.mode ?? "solid", gridVisible: project?.viewport.gridVisible ?? false,
+    hasHdri, hillshade: project?.viewport.hillshade ?? true,
     sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
     imageryAsset: topImagery(project)?.asset ?? null,
     elevationRamp: !!topRamp(project),
     studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
     iblIntensity: project?.render.iblIntensity ?? 0,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
+}
+
+export function modellingGridVisible({ settings, objects }: ViewportFrame) {
+  return settings.gridVisible && !objects.some(({ kind }) => kind.type === "terrain");
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,

@@ -14,7 +14,7 @@ import {
   cameraInput, runtimeToStudio, studioToRuntime, terrainInput, terrainSamplePoint, terrainTransform,
 } from "./forge3dWebMapping.ts";
 import {
-  assetRevision, boundedTerrainResolution, cameraTarget, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
+  assetRevision, boundedTerrainResolution, cameraTarget, modellingGridVisible, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
   viewportDimensions, ViewportModel, viewportTerrainBackend,
 } from "./viewportState.ts";
 
@@ -50,6 +50,23 @@ function nearPoint(actual, expected) {
   assert.equal(actual.length, 3);
   actual.forEach((value, axis) => near(value, expected[axis]));
 }
+
+test("the modelling grid obeys the project setting and all authored terrains count", () => {
+  const project = structuredClone(bryce);
+  const terrain = project.scene.objects.find(object => object.kind.type === "terrain");
+  terrain.visible = false;
+  project.viewport.gridVisible = true;
+  const model = new ViewportModel(project);
+  assert.equal(model.current.settings.gridVisible, true);
+  assert.equal(modellingGridVisible(model.current), false);
+  project.scene.objects = [meshObject];
+  model.setProject(project, 1, false);
+  assert.equal(modellingGridVisible(model.current), true);
+  project.viewport.gridVisible = false;
+  model.setProject(project, 1, false);
+  assert.equal(model.current.settings.gridVisible, false);
+  assert.equal(modellingGridVisible(model.current), false);
+});
 
 test("cursor lifetime follows the admitted DEM and its placement across scene snapshots", () => {
   const project = structuredClone(bryce), model = new ViewportModel(project, 1);

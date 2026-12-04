@@ -1,23 +1,10 @@
 import * as THREE from "three";
-import { formatGridValue, gridLines, niceInterval, type GridLine, type MapFrame } from "./mapGrid";
+import { EDGE_MARGIN, GRID_OPACITY, mapGridLayout, mapGridRulers, MEASURE_COLOUR, nearMapEdges, type MapEdge, type MapFrame } from "./mapGrid";
+import { MapGridLabels } from "./mapGridLabels";
 
 /** Measurement cyan (Field Instrument `--measure`): sRGB hex in, linear
  *  working-space components out (three's colour management). */
-const MEASURE_SRGB = new THREE.Color(0x4fb0c4);
-/** Tick length and label stand-off, in the terrain's unit-square space. */
-const TICK = 0.022;
-const LABEL_OFFSET = 0.05;
-
-type Edge = "north" | "south" | "west" | "east";
-
-interface RulerLabel {
-  div: HTMLDivElement;
-  edge: Edge;
-  /** Terrain-local anchor (the mesh's unit square, before its scale). */
-  local: THREE.Vector3;
-  /** Measured once while shown (a hidden div measures 0). */
-  width: number;
-}
+const MEASURE_SRGB = new THREE.Color(MEASURE_COLOUR);
 
 export interface MapGridHandle {
   interval: number;
@@ -39,9 +26,10 @@ export function buildMapGrid(
   terrain: THREE.Mesh,
   frame: MapFrame,
   labelParent: HTMLElement,
+  rulerHeightScale: number,
 ): MapGridHandle {
-  const interval = niceInterval(Math.max(frame.spanX, frame.spanZ));
-  const { eastings, northings } = gridLines(frame, interval);
+  const layout = mapGridLayout(frame);
+  const { interval } = layout;
 
   // --- the drape: lines from the map coordinates of each fragment -------
   // The offsets are taken in float64 here so the shader only ever sees
@@ -53,8 +41,8 @@ export function buildMapGrid(
       uSpan: { value: new THREE.Vector2(frame.spanX / interval, frame.spanZ / interval) },
       uOffset: { value: new THREE.Vector2(offsetX / interval, offsetZ / interval) },
       uColor: { value: new THREE.Vector3(MEASURE_SRGB.r, MEASURE_SRGB.g, MEASURE_SRGB.b) },
-      uOpacity: { value: 0.85 },
-      uMargin: { value: 0.02 },
+      uOpacity: { value: GRID_OPACITY },
+      uMargin: { value: EDGE_MARGIN },
     },
     vertexShader: /* glsl */ `
       uniform vec2 uSpan;
@@ -107,32 +95,8 @@ export function buildMapGrid(
   // --- edge heights, from the terrain's own vertices --------------------
   const position = terrain.geometry.attributes.position as THREE.BufferAttribute;
   const resolution = Math.round(Math.sqrt(position.count));
-  const heightAt = (row: number, column: number) =>
-    position.getY(Math.min(resolution - 1, row) * resolution + Math.min(resolution - 1, column));
-  const sample = (fraction: number, along: (index: number) => number) => {
-    const exact = fraction * (resolution - 1);
-    const low = Math.floor(exact);
-    const blend = exact - low;
-    return along(low) * (1 - blend) + along(Math.min(resolution - 1, low + 1)) * blend;
-  };
-  const edgePoint = (edge: Edge, t: number): THREE.Vector3 => {
-    switch (edge) {
-      case "north":
-        return new THREE.Vector3(t - 0.5, sample(t, (c) => heightAt(0, c)), -0.5);
-      case "south":
-        return new THREE.Vector3(t - 0.5, sample(t, (c) => heightAt(resolution - 1, c)), 0.5);
-      case "west":
-        return new THREE.Vector3(-0.5, sample(t, (r) => heightAt(r, 0)), t - 0.5);
-      case "east":
-        return new THREE.Vector3(0.5, sample(t, (r) => heightAt(r, resolution - 1)), t - 0.5);
-    }
-  };
-  const outward: Record<Edge, THREE.Vector3> = {
-    north: new THREE.Vector3(0, 0, -1),
-    south: new THREE.Vector3(0, 0, 1),
-    west: new THREE.Vector3(-1, 0, 0),
-    east: new THREE.Vector3(1, 0, 0),
-  };
+  const rulers = mapGridRulers(layout, [resolution, resolution], [1, 1],
+    (row, column) => position.getY(row * resolution + column), rulerHeightScale);
 
   // --- ticks: one segment set per edge, shown for the near edges only ----
   const tickMaterial = new THREE.LineBasicMaterial({
@@ -141,25 +105,10 @@ export function buildMapGrid(
     opacity: 0.95,
     depthWrite: false,
   });
-  const ticks = new Map<Edge, THREE.LineSegments>();
-  const labels: RulerLabel[] = [];
-  const layer = document.createElement("div");
-  layer.className = "map-grid-labels";
-  layer.setAttribute("aria-hidden", "true");
-  labelParent.appendChild(layer);
-
-  const addEdge = (edge: Edge, lines: GridLine[], axis: "E" | "N") => {
-    const points: number[] = [];
-    for (const line of lines) {
-      const base = edgePoint(edge, line.t);
-      const tip = base.clone().addScaledVector(outward[edge], TICK);
-      points.push(base.x, base.y, base.z, tip.x, tip.y, tip.z);
-      const div = document.createElement("div");
-      div.className = `map-grid-label map-grid-label--${axis === "E" ? "easting" : "northing"}`;
-      div.textContent = formatGridValue(line.value, interval, axis, frame.projected);
-      layer.appendChild(div);
-      labels.push({ div, edge, local: base.clone().addScaledVector(outward[edge], LABEL_OFFSET), width: 0 });
-    }
+  const ticks = new Map<MapEdge, THREE.LineSegments>();
+  const labels = new MapGridLabels(labelParent, rulers);
+  for (const edge of Object.keys(rulers) as MapEdge[]) {
+    const points = rulers[edge].flatMap(({ base, tip }) => [...base, ...tip]);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(points, 3));
     const segments = new THREE.LineSegments(geometry, tickMaterial);
@@ -167,11 +116,7 @@ export function buildMapGrid(
     segments.renderOrder = 3;
     ticks.set(edge, segments);
     drape.add(segments);
-  };
-  addEdge("south", eastings, "E");
-  addEdge("north", eastings, "E");
-  addEdge("west", northings, "N");
-  addEdge("east", northings, "N");
+  }
 
   terrain.add(drape);
 
@@ -185,7 +130,7 @@ export function buildMapGrid(
       if (next === visible) return;
       visible = next;
       drape.visible = next;
-      layer.style.display = next ? "" : "none";
+      if (!next) labels.hide();
     },
     attachedTo(root) {
       let attached = false;
@@ -202,50 +147,27 @@ export function buildMapGrid(
       terrain.traverseAncestors((ancestor) => {
         if (!ancestor.visible) shown = false;
       });
-      layer.style.display = shown ? "" : "none";
-      if (!shown) return;
+      if (!shown) return labels.hide();
       // The near edge of each pair faces the camera.
       cameraLocal.copy(camera.position);
       terrain.worldToLocal(cameraLocal);
-      const near: Record<Edge, boolean> = {
-        south: cameraLocal.z >= 0,
-        north: cameraLocal.z < 0,
-        east: cameraLocal.x >= 0,
-        west: cameraLocal.x < 0,
-      };
-      for (const [edge, segments] of ticks) segments.visible = near[edge];
-      for (const label of labels) {
-        if (!near[label.edge]) {
-          label.div.style.display = "none";
-          continue;
-        }
-        world.copy(label.local);
+      const near = nearMapEdges(cameraLocal.x, cameraLocal.z);
+      for (const [edge, segments] of ticks) segments.visible = near.includes(edge);
+      labels.update(near, width, height, anchor => {
+        world.fromArray(anchor);
         terrain.localToWorld(world);
         view.copy(world).applyMatrix4(camera.matrixWorldInverse);
-        if (view.z >= -0.05) {
-          label.div.style.display = "none";
-          continue;
-        }
+        if (view.z >= -0.05) return;
         world.project(camera);
-        const x = (world.x * 0.5 + 0.5) * width;
-        const y = (-world.y * 0.5 + 0.5) * height;
-        // Whole labels only: one cut by the viewport edge reads as a wrong number.
-        if (label.width === 0 && label.div.style.display !== "none") label.width = label.div.offsetWidth;
-        const half = (label.width || 96) / 2 + 4;
-        if (x < half || y < 12 || x > width - half || y > height - 12) {
-          label.div.style.display = "none";
-          continue;
-        }
-        label.div.style.display = "";
-        label.div.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%)`;
-      }
+        return [(world.x * 0.5 + 0.5) * width, (-world.y * 0.5 + 0.5) * height];
+      });
     },
     dispose() {
       drape.removeFromParent();
       material.dispose();
       tickMaterial.dispose();
       for (const segments of ticks.values()) segments.geometry.dispose();
-      layer.remove();
+      labels.dispose();
     },
   };
 }
