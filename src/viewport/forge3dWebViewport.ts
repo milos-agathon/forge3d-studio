@@ -8,13 +8,15 @@ import { loadAssetScene } from "./assets";
 import { importedPrimitives, type ImportedPrimitive } from "./gltfPrimitives";
 import { MaterialHelpers } from "./materialHelpers";
 import { MapPresentation, uploadCompactMap, type MapLayers, type MapScratch } from "./mapPresentation";
+import { MODELLING_GRID_DIVISIONS, MODELLING_GRID_SIZE, nearMapEdges, terrainMapFrame } from "./mapGrid";
+import { terrainGridArtwork, ViewportGrid, type GridDraw, type TerrainGridArtwork } from "./viewportGrid";
 import * as THREE from "three";
 import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage } from "@forge3d/web";
 import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, imageryOverlays, queryTerrainDataset, runtimeToStudio, terrainInput, terrainTransform,
   type RendererPreference, type TerrainTransform } from "./forge3dWebMapping";
 import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainOccludes, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
 import { hillshadePixels } from "./hillshade";
-import { cameraTarget, validateTerrainPreview, viewportTerrainBackend,
+import { cameraTarget, modellingGridVisible, validateTerrainPreview, viewportTerrainBackend,
   type ViewportDimensions, type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
 export type TerrainMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhysicalMaterial>;
@@ -43,6 +45,7 @@ interface View {
   mapStrokes?: MapStrokeLayer[];
   mapFills?: MapFillLayer[];
   mapTerrain?: ViewportTerrain;
+  mapGridOn: boolean;
   preference: RendererPreference;
   background: THREE.Color;
   clay: THREE.Color;
@@ -68,6 +71,7 @@ interface UploadedTerrain {
   hillshade: boolean;
   dataset: TerrainDataset;
   heightRange: [number,number];
+  mapGrid?: TerrainGridArtwork;
 }
 
 interface SubmittedFrame {
@@ -87,6 +91,7 @@ interface SubmittedFrame {
   width: number;
   height: number;
   terrain?: { upload: UploadedTerrain; transform: TerrainTransform };
+  grid?: GridDraw;
 }
 
 const emptyTransform = { translation: [0, 0, 0] as [number, number, number], scale: 1 };
@@ -127,8 +132,9 @@ class ViewportReadback {
 
   overlay?: MaterialHelpers;
   map?: MapPresentation;
+  grid?: ViewportGrid;
   constructor(web: Forge3DRuntime, private encodePng: WebModule["encodePng"],
-    private invalidateUploads?: () => void, private presentDisplay?: () => void,
+    private invalidateUploads: () => void, private presentDisplay: () => boolean,
     private setVectors = (vectors: DisplayVectors["vectors"]) => web.setVectorLayers(vectors), private device?: GPUDevice) {
     this.#web = web;
     void this.device?.lost.then(() => { this.deviceLost = true; });
@@ -195,7 +201,7 @@ class ViewportReadback {
       // framebuffer-sized vector pass under the original scene's budget.
       () => { if (display.vectors) this.setVectors(display.vectors); },
     ]);
-    if (this.live && (this.map || this.overlay || display.vectors)) this.presentDisplay?.();
+    if (this.live && (this.map || this.overlay || this.grid || display.vectors)) this.presentDisplay();
   }
 
   mapHit(pixel: Pixel) {
@@ -205,7 +211,7 @@ class ViewportReadback {
         return { featureId: result.ids[0], depth: result.depth[0] };
       } finally {
         // The native read renders its own frame without Studio's display resolve.
-        if (this.map && this.live) this.presentDisplay?.();
+        if ((this.map || this.grid) && this.live) this.presentDisplay();
       }
     });
   }
@@ -213,8 +219,7 @@ class ViewportReadback {
   private restoreVectors(display: DisplayVectors) {
     if (!this.live) return;
     this.restore([() => this.setVectors(display.vectors)]);
-    if (this.presentDisplay) this.presentDisplay();
-    else this.#web.render();
+    this.presentDisplay();
   }
 
   vectorHit(pixel: Pixel, icons: ReturnType<typeof helperVectors>, display: ReturnType<typeof helperVectors>) {
@@ -239,8 +244,8 @@ class ViewportReadback {
           this.setVectors(icons.vectors);
           map = await this.readGpu(web.readVectorPickMap(region));
         } finally { this.restoreVectors(display); }
-      } else if (this.map && this.live) {
-        this.presentDisplay?.();
+      } else if ((this.map || this.grid) && this.live) {
+        this.presentDisplay();
       }
       const id = icons.owners.get(map.ids[0]);
       return id && { id, depth: map.depth[0] };
@@ -316,19 +321,20 @@ class ViewportReadback {
   }
 
   private async pixels() {
+    if (this.grid) return this.grid.readRgba(this.width, this.height, this.presentDisplay);
     const rgba = this.map ? await this.map.readRgba() : await this.#web.readRgba();
     return this.overlay ? this.overlay.compositeReadback(rgba) : rgba;
   }
   readRgba() { return this.track(() => this.pixels()); }
   readTerrainHeights() { return this.track(() => this.#web.readTerrainHeights()); }
-  screenshot() { return this.track(() => this.overlay || this.map
+  screenshot() { return this.track(() => this.overlay || this.map || this.grid
     ? this.pixels().then(pixels => this.encodePng(this.width, this.height, pixels)) : this.#web.screenshot()); }
 }
 
-function drawInputs({ frame, sampling }: View) {
+function drawInputs({ frame, sampling, mapGridOn }: View) {
   // Capture only inputs to the failed scene. A corrected camera, placement or
   // sampling request may draw again, even when the editor backend is unavailable.
-  return JSON.stringify([frame.objects, frame.camera, frame.dimensions, frame.settings, sampling]);
+  return JSON.stringify([frame.objects, frame.camera, frame.dimensions, frame.settings, sampling, mapGridOn]);
 }
 
 // Presence of an entry reserves this document's Studio viewport runtime.
@@ -357,6 +363,7 @@ export class ForgeTerrainViewport {
   private display?: ReturnType<typeof helperVectors>;
   private materialHelpers?: MaterialHelpers;
   private mapPresentation?: MapPresentation;
+  private viewportGrid?: ViewportGrid;
   private readonly compactMaps = new WeakSet<NonNullable<DisplayVectors["vectors"]>>();
   private mapScratch?: MapScratch;
   private vectorUploads = 0;
@@ -446,6 +453,8 @@ export class ForgeTerrainViewport {
     this.materialHelpers = undefined;
     this.mapPresentation?.dispose();
     this.mapPresentation = undefined;
+    this.viewportGrid?.dispose();
+    this.viewportGrid = undefined;
     this.mapScratch = undefined;
     this.readback = undefined;
     web?.dispose();
@@ -513,7 +522,10 @@ export class ForgeTerrainViewport {
           this.invalidate();
         }, () => {
           const frame = this.submitted;
-          if (frame && this.#web === web && !this.render(frame.camera, frame.terrain)) this.invalidate();
+          if (!frame || this.#web !== web) return false;
+          const ok = this.renderSubmitted(frame);
+          if (!ok) this.invalidate();
+          return ok;
         }, vectors => this.setVectors(web,vectors), this.canvas.getContext("webgpu")?.getConfiguration()?.device);
         const released = new Promise<void>(resolve => { this.signalRelease = resolve; });
         this.#web = web;
@@ -937,7 +949,7 @@ export class ForgeTerrainViewport {
     const previous = this.display!, revision = this.vectorUploads;
     try {
       const frame = this.setBoxes(selection, this.submitted.terrain);
-      if (frame && !this.render(this.submitted.camera, this.submitted.terrain, frame.display))
+      if (frame && !this.renderSubmitted(this.submitted, frame.display))
         throw new Error("Selection frame was declined");
       this.acceptSelection(selection, frame);
       if (this.problem?.startsWith(selectionWarningPrefix)) this.report(this.status);
@@ -947,7 +959,7 @@ export class ForgeTerrainViewport {
         // and repaint even if the failed render had already presented colour.
         try {
           this.setVectors(this.#web!,previous.vectors);
-          if (!this.render(this.submitted.camera,this.submitted.terrain)) throw error;
+          if (!this.renderSubmitted(this.submitted)) throw error;
         } catch {
           this.objectsKey = this.boxKey = undefined;
           this.hide();
@@ -964,9 +976,17 @@ export class ForgeTerrainViewport {
       this.mapStrokes?.some(layer => layer.lines.some(line => line.colour[3] < 1));
   }
 
-  private render(camera: Camera, ground?: SubmittedFrame["terrain"], display = this.display!) {
+  private renderSubmitted({ camera, terrain, grid, source, placement }: SubmittedFrame, display?: DisplayVectors) {
+    return this.render(camera, terrain, grid, source.settings.exposure, placement.translation, display);
+  }
+
+  private render(camera: Camera, ground: SubmittedFrame["terrain"], grid: GridDraw | undefined, exposure: number,
+    origin: readonly number[], display = this.display!) {
     const web = this.#web!;
     const scene = this.objects!;
+    if (grid) this.viewportGrid ??= new ViewportGrid(this.canvas);
+    const native = () => web.render();
+    const draw = grid ? () => this.viewportGrid!.render(grid, camera, web.width, web.height, exposure, origin, native) : native;
     if (display.vectors && this.mapPackets.has(display.vectors) &&
       this.needsMapResolve()) {
       if (this.mapPresentation && this.mapPresentation.usesScratch !== !!this.mapScratch) {
@@ -975,10 +995,10 @@ export class ForgeTerrainViewport {
       }
       this.mapPresentation ??= new MapPresentation(this.canvas,!!this.mapScratch);
       if (!this.mapPresentation.render(display.vectors,camera,web.width,web.height,
-        ()=>web.render(),()=>this.mapScratch)) return false;
+        draw,()=>this.mapScratch)) return false;
       this.readback!.map=this.mapPresentation;
     } else {
-      if (!web.render()) return false;
+      if (!draw()) return false;
       this.readback!.map=undefined;
       this.mapPresentation?.dispose();
       this.mapPresentation=undefined;
@@ -992,6 +1012,7 @@ export class ForgeTerrainViewport {
       this.materialHelpers?.dispose();
       this.materialHelpers = undefined;
     }
+    this.readback!.grid = grid ? this.viewportGrid : undefined;
     return true;
   }
 
@@ -1113,7 +1134,10 @@ export class ForgeTerrainViewport {
           web.setTerrain(input);
           this.admittedRead = undefined;
           const dataset = this.module!.TerrainDataset.fromArray(input);
-          this.uploaded = { terrain, mesh, map, ramp, hillshade, dataset, heightRange: input.material!.clamp!.heightRange! };
+          const heightRange = input.material!.clamp!.heightRange!;
+          const mapFrame = terrainMapFrame(terrain.preview);
+          this.uploaded = { terrain, mesh, map, ramp, hillshade, dataset, heightRange,
+            mapGrid: mapFrame && terrainGridArtwork(mapFrame, dataset, heightRange, terrain.preview.spanMetresPerUnit ?? 1) };
           this.verifyUpload = true;
         } else if (image && image !== this.uploadedImage) {
           web.setTerrainOverlays(imageryOverlays(image));
@@ -1147,6 +1171,10 @@ export class ForgeTerrainViewport {
         camera.near, camera.far, transform.translation, transform.scale);
       this.setCamera(web, input);
       const frameCamera = new this.module!.Camera(input);
+      const mapGrid = presentedTerrain?.upload.mapGrid;
+      const grid: GridDraw | undefined = view.mapGridOn && mapGrid
+        ? { kind: "map", grid: mapGrid, edges: nearMapEdges(frameCamera.position[0], frameCamera.position[2]) }
+        : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
       const { ready: imports, error: importError } = this.prepareImports(view, objects);
       const displayed = objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
@@ -1193,7 +1221,7 @@ export class ForgeTerrainViewport {
         selectionFrame = this.setBoxes(selection, presentedTerrain, !!view.editor);
         previewError ??= selectionWarningPrefix + viewportErrorReason(error);
       }
-      if (!this.render(frameCamera, presentedTerrain, selectionFrame?.display)) {
+      if (!this.render(frameCamera, presentedTerrain, grid, settings.exposure, transform.translation, selectionFrame?.display)) {
         this.boxKey = undefined;
         this.hide();
         this.report("Viewport forge3d-web · Waiting for WebGPU frame", previewError);
@@ -1224,7 +1252,7 @@ export class ForgeTerrainViewport {
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
-        ground, terrain: presentedTerrain };
+        ground, terrain: presentedTerrain, grid };
       this.canvas.hidden = false;
       const vectors = this.display?.vectors;
       const packet = vectors ? this.mapPackets.get(vectors) : undefined;
@@ -1236,7 +1264,7 @@ export class ForgeTerrainViewport {
         mapDisplayBytes: (this.mapPresentation?.allocationBytes ?? 0) + (packet?.mixedBytes ?? 0),
         drape: image && { width: image.width, height: image.height, level, settled: image === decoded?.image } };
       const editorMapStrokes = this.editorMapStrokes;
-      const strokeStatus = editorMapStrokes ? " � Editor map strokes (GPU memory limit)" : "";
+      const strokeStatus = editorMapStrokes ? " · Editor map strokes (GPU memory limit)" : "";
       this.report(status + strokeStatus, previewError ?? view.failedTerrains?.values().next().value);
       return { submitted: true, editorMapStrokes, mixedMap, terrain: presentedTerrain && mesh, objectIds: displayed.map(o => o.id) };
     } catch (error) {
@@ -1273,6 +1301,27 @@ export class ForgeTerrainViewport {
     if (!object || terrain.upload.terrain !== frame.terrains.get(object.id)) return;
     if (!samePlacement(terrain.transform, object)) return;
     return terrain;
+  }
+
+  mapGridView() {
+    const submitted = this.submitted;
+    const map = submitted?.terrain?.upload.mapGrid;
+    if (!submitted || !map || this.canvas.hidden) return;
+    const { grid, camera, width, height, source, placement } = submitted;
+    const dimensions = source.dimensions!;
+    const { cssWidth, cssHeight } = dimensions;
+    const { stretchX, stretchY } = framebufferProjection(dimensions, source.camera!.fovYDegrees);
+    const { position, forward } = camera;
+    const project = (anchor: [number, number, number]): [number, number] | undefined => {
+      const distance = (anchor[0] - position[0]) * forward[0] + (anchor[1] - position[1]) * forward[1] +
+        (anchor[2] - position[2]) * forward[2];
+      if (distance * placement.scale <= 0.05) return;
+      const point = camera.worldToScreen(anchor, submitted);
+      if (point) return [(0.5 + (point.x / width - 0.5) * stretchX) * cssWidth,
+        (0.5 + (point.y / height - 0.5) * stretchY) * cssHeight];
+    };
+    return { rulers: map.rulers, interval: map.layout.interval, edges: grid?.kind === "map" ? grid.edges : undefined,
+      cssWidth, cssHeight, project };
   }
 
   labelView(terrain: ViewportTerrain) {
@@ -1471,7 +1520,7 @@ export class ForgeTerrainViewport {
   get diagnosticAppearance() { return this.canvas.hidden ? undefined : this.presentedAppearance; }
   get diagnosticSubmission() {
     if (!this.submitted) return;
-    const { sequence, projectId, projectGeneration, width, height, visibleIds, terrain, camera, placement } = this.submitted;
+    const { sequence, projectId, projectGeneration, width, height, visibleIds, terrain, camera, placement, grid } = this.submitted;
     const { scene } = this.submitted;
     const slots = new Map(scene.materials.materials.map(m => [m.index,m.material]));
     const objects = [...scene.records.values()].map(o => {
@@ -1509,7 +1558,11 @@ export class ForgeTerrainViewport {
         segments: o.segments.length, bounds: o.bounds, material: material?.baseColor,
         roughness: material?.roughness, metallic: material?.metallic };
     });
-    return { sequence, projectId, projectGeneration, width, height, visibleIds, objects,
+    const gridReport = grid?.kind === "modelling" ? { kind: grid.kind, size: MODELLING_GRID_SIZE, divisions: MODELLING_GRID_DIVISIONS }
+      : grid && { kind: grid.kind, terrainId: terrain!.upload.terrain.request.objectId, edges: grid.edges,
+        interval: grid.grid.layout.interval, projected: grid.grid.layout.frame.projected,
+        eastings: grid.grid.layout.eastings, northings: grid.grid.layout.northings };
+    return { sequence, projectId, projectGeneration, width, height, visibleIds, objects, grid: gridReport,
       surfaceCount: this.submitted.scene.drawn.length, scatterBatches: this.submitted.scene.batches.length,
       materialSlots: slots.size, selectionBoxes: [...this.boxes.keys()], camera: camera.toInput(), placement,
       terrain: terrain?.upload.terrain.request ?? null,

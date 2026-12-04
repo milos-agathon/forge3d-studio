@@ -49,7 +49,9 @@ const desktop = (role, run, beforeStudio) => runDesktop({ root, field, out, valu
 }, run);
 
 async function loadProject(cdp, fixture, blocked) {
-  const opened = await cdp.evaluate(`__TAURI_INTERNALS__.invoke("open_project", {path:${JSON.stringify(fixture.path)}})
+  // The footprint oracle compares the DEM alone. Edge ticks extend beyond it.
+  const opened = await cdp.evaluate(`localStorage.setItem("studio.viewport.mapGrid", "0");
+    __TAURI_INTERNALS__.invoke("open_project", {path:${JSON.stringify(fixture.path)}})
     .catch(error => { throw Error(String(error)) })`);
   assert.equal(opened.project.id, fixture.id);
   await cdp.evaluate("window.vp04PreviousDocument = true");

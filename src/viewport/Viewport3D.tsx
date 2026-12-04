@@ -18,7 +18,7 @@ import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 import { FREE_VIEW_FOCUS_DISTANCE, FreeCamera, type CameraDrag } from "./freeCamera";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, studioUnitsPerGroundUnit, terrainGroundSpan, terrainVertexRelief, type RendererPreference } from "./forge3dWebMapping";
-import { viewportCameraObject, assetRevision, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, terrainSampleRevision, validateTerrainPreview, viewportDimensions, ViewportModel,
+import { viewportCameraObject, assetRevision, boundedTerrainResolution, firstVisibleTerrain, modellingGridVisible, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, terrainSampleRevision, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
 import { editorDepthWinner, editorPrimitiveVisible, editorRasterDepths } from "./editorDepthWinner";
 import { canvasPixel, pickEditor, type StudioHit } from "./viewportPicking";
@@ -36,7 +36,9 @@ import { useSession } from "../state/session-context";
 import { AxisGizmo, type Axis } from "./AxisGizmo";
 import { ViewportTransform } from "./viewportTransform";
 import { NorthArrow } from "./NorthArrow";
-import { formatDistance, mapFrame } from "./mapGrid";
+import { formatDistance, GRID_OPACITY, MODELLING_GRID_CENTRE, MODELLING_GRID_DIVISIONS, MODELLING_GRID_LINE,
+  MODELLING_GRID_SIZE, terrainMapFrame, type MapGridRulers } from "./mapGrid";
+import { MapGridLabels } from "./mapGridLabels";
 import { buildMapGrid, type MapGridHandle } from "./mapGridLayer";
 import type { Asset, Material, Project, TerrainPreview } from "../bridge/types";
 import {
@@ -1187,7 +1189,7 @@ export function Viewport3D({ preference, onBackend }: {
     }
   }, [viewport, sceneProject, projectGeneration, cameraView, assetGenerations, visibility]);
 
-  useLayoutEffect(() => { hostSyncRef.current?.(); }, [preference, terrainResolution, remoteRung]);
+  useLayoutEffect(() => { hostSyncRef.current?.(); }, [preference, terrainResolution, remoteRung, mapGridOn]);
   useLayoutEffect(() => { transformHandlesRef.current?.refresh(true); }, [transformTarget, projectGeneration, state?.snapshotSequence, preference]);
 
   const readTerrain = useCallback(
@@ -1373,6 +1375,7 @@ export function Viewport3D({ preference, onBackend }: {
       const environment = fillEnvironmentRef.current;
       return { frame, failedTerrains, fillEnvironment: environment?.generation === frame.projectGeneration ? environment.sample : undefined,
         mapStrokes: mappedTerrain?.layers, mapFills: mappedTerrain?.fills, mapTerrain: mappedTerrain?.terrain,
+        mapGridOn: mapGridOnRef.current,
         projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
@@ -1482,6 +1485,8 @@ export function Viewport3D({ preference, onBackend }: {
     let lastPick: { pixel: [number, number]; hit: StudioHit | null; projectGeneration: number } | undefined;
     let revision = 0;
     let lastTerrain: TerrainPresentation | undefined;
+    let rulerSource: MapGridRulers | undefined;
+    let gridLabels: MapGridLabels | undefined;
     let lastPreviewError: string | undefined;
     let rejectedSelection: readonly string[] | undefined;
     const freeCamera = new FreeCamera(camera, target);
@@ -1806,6 +1811,15 @@ export function Viewport3D({ preference, onBackend }: {
       }
       lastTerrain = presented;
       lastPreviewError = previewError;
+      const mapGrid = presented?.submitted ? terrainViewport.mapGridView() : undefined;
+      if (mapGrid?.rulers !== rulerSource) {
+        gridLabels?.dispose();
+        rulerSource = mapGrid?.rulers;
+        gridLabels = rulerSource && new MapGridLabels(container, rulerSource);
+      }
+      if (mapGrid?.edges) gridLabels?.update(mapGrid.edges, mapGrid.cssWidth, mapGrid.cssHeight, mapGrid.project);
+      else gridLabels?.hide();
+      setMapGridInterval(presented ? mapGrid?.interval ?? null : mapGridRef.current?.interval ?? null);
       const labelLayer = labelLayerRef.current;
       if (labelLayer) {
         const terrain = mapRef.current?.terrain;
@@ -2022,6 +2036,7 @@ export function Viewport3D({ preference, onBackend }: {
       cameraRef.current = null;
       viewStore.resolve = null;
       viewStore.cameraTransform = null;
+      gridLabels?.dispose();
       terrainViewport.dispose();
       terrainSurface.remove();
       if (import.meta.env.DEV) Reflect.deleteProperty(window, "forge3dViewportDiagnostics");
@@ -2121,10 +2136,10 @@ export function Viewport3D({ preference, onBackend }: {
       sky.dispose();
     }
 
-    const grid = new THREE.GridHelper(20, 40, 0x2a3238, 0x1b2024);
+    const grid = new THREE.GridHelper(MODELLING_GRID_SIZE, MODELLING_GRID_DIVISIONS, MODELLING_GRID_CENTRE, MODELLING_GRID_LINE);
     const gridMaterial = grid.material as THREE.Material;
     gridMaterial.transparent = true;
-    gridMaterial.opacity = 0.85;
+    gridMaterial.opacity = GRID_OPACITY;
     scene.add(grid);
 
     const axes = new THREE.AxesHelper(1.1);
@@ -2262,15 +2277,9 @@ export function Viewport3D({ preference, onBackend }: {
         }
       }
       const mapGrid = mapGridRef.current;
-      if (mapGrid) {
-        if (!mapGrid.attachedTo(runtime.scene)) {
-          mapGrid.dispose();
-          mapGridRef.current = null;
-          setMapGridInterval(null);
-        } else {
-          mapGrid.setVisible(mapGridOnRef.current && viewportModeRef.current !== "rendered");
-          mapGrid.update(camera, container.clientWidth, container.clientHeight);
-        }
+      if (mapGrid && !mapGrid.attachedTo(runtime.scene)) {
+        mapGrid.dispose();
+        mapGridRef.current = null;
       }
       for (const helper of runtime.helpers) helper.update();
       return moved;
@@ -2327,6 +2336,13 @@ export function Viewport3D({ preference, onBackend }: {
       }
       if (!accepted.size || (frame && !depthTerrain)) {
         runtime.overlay.visible = false;
+      }
+      grid.visible = !frame && modellingGridVisible(viewport.current);
+      const mapGrid = mapGridRef.current;
+      mapGrid?.setVisible(!frame && mapGridOnRef.current && viewportModeRef.current !== "rendered");
+      if (mapGrid && !frame) {
+        drawCamera.updateMatrixWorld();
+        mapGrid.update(drawCamera, container.clientWidth, container.clientHeight);
       }
       if (frame?.submitted) {
         // Retain depth for editor helpers and gizmos over WebGPU-owned surfaces.
@@ -2608,29 +2624,14 @@ export function Viewport3D({ preference, onBackend }: {
             setProblem(null);
             mapGridRef.current?.dispose();
             mapGridRef.current = null;
-            setMapGridInterval(null);
-            const metresPerUnit = preview.spanMetresPerUnit ?? null;
             const gridHost = containerRef.current;
-            // A metre grid needs a known ground scale. Metre CRSs keep their
-            // real eastings and northings; other units (US feet, …) get true
-            // metres from the south-west corner instead of relabelled feet;
-            // unknown scale (no CRS, unnamed CRS) gets no ruler at all.
-            const frame =
-              metresPerUnit === null
-                ? null
-                : metresPerUnit === 1
-                  ? mapFrame(preview.originXz, preview.spanXz)
-                  : mapFrame(
-                      [0, 0],
-                      [preview.spanXz[0] * metresPerUnit, preview.spanXz[1] * metresPerUnit],
-                    );
+            const frame = terrainMapFrame(preview);
             if (gridHost && frame) {
-              const handle = buildMapGrid(mesh, frame, gridHost);
+              const handle = buildMapGrid(mesh, frame, gridHost, preview.spanMetresPerUnit ?? 1);
               handle.setVisible(
                 mapGridOnRef.current && viewportModeRef.current !== "rendered",
               );
               mapGridRef.current = handle;
-              setMapGridInterval(handle.interval);
             }
             applyTerrainShading(mesh, viewportModeRef.current === "solid", stateRef.current?.project.viewport.hillshade ?? true);
             runtime.needsRender = true;
@@ -2705,13 +2706,6 @@ export function Viewport3D({ preference, onBackend }: {
     // engine's 1.35.
     runtime.renderer.toneMappingExposure = rig.exposure;
     applyShadowRig(runtime, rig);
-
-    // The modelling grid is a reference for an empty, unitless scene. A
-    // terrain is its own ground and carries real units, so the grid stays
-    // off whenever one is loaded (the toggle still governs empty scenes).
-    runtime.grid.visible =
-      project.viewport.gridVisible &&
-      !project.scene.objects.some((object) => object.kind.type === "terrain");
 
     runtime.syncedObjects = objects;
     runtime.needsRender = true;
@@ -3036,7 +3030,8 @@ export function Viewport3D({ preference, onBackend }: {
   type RenderScale = "1" | "2" | "4" | "project" | "dem";
   const [renderScale, setRenderScale] = useState<RenderScale>("1");
 
-  const sourceTerrain = mode === "rendered" ? visibleTerrain : admittedTerrain ?? visibleTerrain;
+  const projectTerrain = scene?.objects.find(object => object.kind.type === "terrain");
+  const sourceTerrain = mode === "rendered" ? visibleTerrain : admittedTerrain ?? visibleTerrain ?? projectTerrain;
   const terrainKind = sourceTerrain?.kind.type === "terrain" ? sourceTerrain.kind : null;
   const demDims = terrainKind?.dimensions ?? null;
   const terrainSource = terrainKind
@@ -3456,8 +3451,6 @@ export function Viewport3D({ preference, onBackend }: {
                 } catch {
                   // Storage disabled: the toggle still works for this session.
                 }
-                const runtime = runtimeRef.current;
-                if (runtime) runtime.needsRender = true;
               }}
             >
               <span className="map-grid-toggle__label">GRID</span>
