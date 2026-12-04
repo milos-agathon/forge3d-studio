@@ -151,6 +151,9 @@ export const tauriBridge: StudioBridge = {
   addPolygonLayer: (path, sessionId, colour) =>
     invoke<SessionState>("add_polygon_layer", { path, sessionId, colour: colour ?? null }),
 
+  addBuildingsLayer: (path, sessionId) =>
+    invoke<SessionState>("add_buildings_layer", { path, sessionId }),
+
   forge3dProbe: (force) => invoke<EngineStatus>("forge3d_probe", { force: force ?? false }),
 
   renderFrame: (width, height, quality, view) =>

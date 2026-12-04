@@ -119,7 +119,11 @@ export interface SessionApi {
     selectCartographyLayer(id: string | null): void;
     addVectorLayer(): Promise<void>;
     addImageryLayer(): Promise<void>;
-    addPolygonLayer(path?: string, colour?: [number, number, number, number]): Promise<void>;
+    addPolygonLayer(): Promise<void>;
+    /** Pick a GeoJSON/CityJSON building footprints file: the engine renders it
+     *  inside the still; the Solid viewport cannot draw it. */
+    addBuildingsLayer(): Promise<void>;
+    addBuildingsLayerByName(name: string): Promise<void>;
     addCartographyLayer(layer: CartographyLayer, index?: number): Promise<void>;
     addRampLayer(colormap: string): Promise<void>;
     addPlateLayer(title: string): Promise<void>;

@@ -112,6 +112,13 @@ export function CartographyProperties() {
             />
           </>
         )}
+        {layer.type === "buildings" && (
+          <p className="hint">
+            Rendered by the engine inside the MapScene still: the footprints
+            keep their real-world heights on the DEM. The Solid viewport cannot
+            draw them, so this layer is Rendered only.
+          </p>
+        )}
         {layer.type === "vector" && (
           <>
             <TextField

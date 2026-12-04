@@ -652,13 +652,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [fail, flash, prepareSourceChange, requestProjectSnapshot],
   );
 
-  const addImageryLayerByName = useCallback(
-    async (name: string) => {
+  /** Resolve one engine-registry dataset and add it as a layer. The three
+   *  registry-backed layers differ only in the bridge call and the message;
+   *  resolving the file is the engine's job, so the shell never fetches. */
+  const addDatasetLayer = useCallback(
+    async (
+      name: string,
+      add: (path: string, id: number) => Promise<SessionState>,
+      done: (name: string) => string,
+    ) => {
       try {
         setBusy(true);
         const path = await bridge.datasetPath(name);
-        if (await requestProjectSnapshot(id => bridge.addImageryLayer(path, id, 0.82))) {
-          flash(`Imagery layer added from the engine's dataset "${name}"`);
+        if (await requestProjectSnapshot(id => add(path, id))) {
+          flash(done(name));
         }
       } catch (cause) {
         fail(cause);
@@ -667,72 +674,92 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
     },
     [fail, flash, requestProjectSnapshot],
+  );
+
+  const addImageryLayerByName = useCallback(
+    (name: string) =>
+      addDatasetLayer(
+        name,
+        (path, id) => bridge.addImageryLayer(path, id, 0.82),
+        (dataset) => `Imagery layer added from the engine's dataset "${dataset}"`,
+      ),
+    [addDatasetLayer],
+  );
+
+  /** Pick one file and add it as a layer. The three file-backed layers
+   *  (vector, polygon, buildings) differ only in the picker's filter and the
+   *  bridge call, so they share the busy/failure/snapshot handling. */
+  const addFileLayer = useCallback(
+    async (
+      filter: { name: string; extensions: string[] },
+      add: (path: string, id: number) => Promise<SessionState>,
+      done: string,
+    ) => {
+      try {
+        const picked = await openDialog({ multiple: false, filters: [filter] });
+        const path = typeof picked === "string" ? picked : null;
+        if (!path) return;
+        setBusy(true);
+        if (await requestProjectSnapshot(id => add(path, id))) {
+          flash(done);
+        }
+      } catch (cause) {
+        fail(cause);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [fail, flash, requestProjectSnapshot],
+  );
+
+  const addBuildingsLayer = useCallback(
+    () =>
+      addFileLayer(
+        { name: "Building footprints", extensions: ["geojson", "json", "cityjson"] },
+        (path, id) => bridge.addBuildingsLayer(path, id),
+        "Buildings layer added (engine-rendered; Rendered only)",
+      ),
+    [addFileLayer],
+  );
+
+  const addBuildingsLayerByName = useCallback(
+    (name: string) =>
+      addDatasetLayer(
+        name,
+        (path, id) => bridge.addBuildingsLayer(path, id),
+        (dataset) => `Buildings layer added from the engine's dataset "${dataset}"`,
+      ),
+    [addDatasetLayer],
   );
 
   const addVectorLayerByName = useCallback(
-    async (name: string) => {
-      try {
-        setBusy(true);
-        const path = await bridge.datasetPath(name);
-        if (await requestProjectSnapshot(id => bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1.0], 2))) {
-          flash(`Vector layer added from the engine's dataset "${name}"`);
-        }
-      } catch (cause) {
-        fail(cause);
-      } finally {
-        setBusy(false);
-      }
-    },
-    [fail, flash, requestProjectSnapshot],
+    (name: string) =>
+      addDatasetLayer(
+        name,
+        (path, id) => bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1.0], 2),
+        (dataset) => `Vector layer added from the engine's dataset "${dataset}"`,
+      ),
+    [addDatasetLayer],
   );
 
-  const addVectorLayer = useCallback(async () => {
-    try {
-      const picked = await openDialog({
-        multiple: false,
-        filters: [
-          { name: "Vector layer", extensions: ["gpkg", "geojson", "json"] },
-        ],
-      });
-      const path = typeof picked === "string" ? picked : null;
-      if (!path) return;
-      setBusy(true);
-      if (await requestProjectSnapshot(id => bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1.0], 2))) {
-        flash("Vector layer added");
-      }
-    } catch (cause) {
-      fail(cause);
-    } finally {
-      setBusy(false);
-    }
-  }, [fail, flash, requestProjectSnapshot]);
+  const addVectorLayer = useCallback(
+    () =>
+      addFileLayer(
+        { name: "Vector layer", extensions: ["gpkg", "geojson", "json"] },
+        (path, id) => bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1.0], 2),
+        "Vector layer added",
+      ),
+    [addFileLayer],
+  );
 
   const addPolygonLayer = useCallback(
-    async (
-      path?: string,
-      colour: [number, number, number, number] = [0.2, 0.55, 0.75, 0.7],
-    ) => {
-      try {
-        let target = path;
-        if (!target) {
-          const picked = await openDialog({
-            multiple: false,
-            filters: [{ name: "Polygon layer", extensions: ["gpkg", "geojson", "json"] }],
-          });
-          target = typeof picked === "string" ? picked : undefined;
-        }
-        if (!target) return;
-        setBusy(true);
-        if (await requestProjectSnapshot(id => bridge.addPolygonLayer(target, id, colour))) {
-          flash("Polygon layer added");
-        }
-      } catch (cause) {
-        fail(cause);
-      } finally {
-        setBusy(false);
-      }
-    },
-    [fail, flash, requestProjectSnapshot],
+    () =>
+      addFileLayer(
+        { name: "Polygon layer", extensions: ["gpkg", "geojson", "json"] },
+        (path, id) => bridge.addPolygonLayer(path, id),
+        "Polygon layer added",
+      ),
+    [addFileLayer],
   );
 
   const addImageryLayer = useCallback(async () => {
@@ -1297,6 +1324,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       addVectorLayerByName,
       addVectorLayer,
       addPolygonLayer,
+      addBuildingsLayer,
+      addBuildingsLayerByName,
       addImageryLayer,
       addCartographyLayer,
       addRampLayer,
@@ -1367,6 +1396,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       addVectorLayerByName,
       addVectorLayer,
       addPolygonLayer,
+      addBuildingsLayer,
+      addBuildingsLayerByName,
       addImageryLayer,
       addCartographyLayer,
       addRampLayer,

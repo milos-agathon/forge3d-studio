@@ -22,11 +22,13 @@ const registry: DatasetInfo[] = [
   entry("luxembourg-rail", "vector"),
   entry("mount-fuji-places", "vector"),
   entry("swiss-land-cover", "overlay"),
+  entry("mount-fuji-buildings", "geojson"),
+  entry("sample-buildings", "cityjson"),
   entry("mt-st-helens", "copc"),
   entry("mini_dem", "bundled"),
 ];
 
-const names = (kind: "dem" | "vector" | "overlay") =>
+const names = (kind: "dem" | "vector" | "overlay" | "buildings") =>
   datasetEntries(registry, kind).map((item) => item.name);
 
 if (names("dem").join(",") !== "fuji,swiss") {
@@ -37,6 +39,12 @@ if (names("vector").join(",") !== "luxembourg-rail,mount-fuji-places") {
 }
 if (names("overlay").join(",") !== "swiss-land-cover") {
   throw new Error(`FAIL overlay entries: got ${names("overlay").join(",")}`);
+}
+if (names("buildings").join(",") !== "mount-fuji-buildings,sample-buildings") {
+  throw new Error(`FAIL buildings entries: got ${names("buildings").join(",")}`);
+}
+if (DATASET_KINDS.buildings !== "Building footprints") {
+  throw new Error(`FAIL buildings label: got ${DATASET_KINDS.buildings}`);
 }
 // A point cloud is not a DEM: the point-cloud kind is the engine's own and
 // has no import site yet, so it must not leak into one.

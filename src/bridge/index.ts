@@ -129,6 +129,9 @@ export interface StudioBridge {
     sessionId: number,
     colour?: [number, number, number, number],
   ): Promise<SessionState>;
+  /** Add a buildings layer from a GeoJSON/CityJSON footprint file. The
+   *  engine renders it inside the recipe; the Solid viewport cannot. */
+  addBuildingsLayer(path: string, sessionId: number): Promise<SessionState>;
   /** Add an imagery layer to the map's stack. */
   addImageryLayer(path: string, sessionId: number, opacity?: number): Promise<SessionState>;
   /** Add a vector layer to the map's stack. The colour is RGBA 0..=1 and the

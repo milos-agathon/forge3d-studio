@@ -100,6 +100,7 @@ pub fn run() {
             commands::add_imagery_layer,
             commands::add_vector_layer,
             commands::add_polygon_layer,
+            commands::add_buildings_layer,
             commands::forge3d_probe,
             commands::render_frame,
             commands::render_still,

@@ -468,6 +468,10 @@ pub enum CartographyLayerHandoffKind {
         path: String,
         colour: [f32; 4],
     },
+    /// Building footprints, rendered by the engine's own `BuildingLayer`.
+    Buildings {
+        path: String,
+    },
     Labels {
         /// The vector layer whose features are named.
         source: crate::cartography::CartographyLayerId,
@@ -809,6 +813,14 @@ pub fn cartography_handoff(project: &Project) -> Vec<CartographyLayerHandoff> {
                 CartographyLayerHandoffKind::Polygon {
                     path: asset.path.clone(),
                     colour: *colour,
+                }
+            }
+            crate::cartography::CartographyLayerKind::Buildings { asset } => {
+                let Some(asset) = project.asset(*asset) else {
+                    continue;
+                };
+                CartographyLayerHandoffKind::Buildings {
+                    path: asset.path.clone(),
                 }
             }
             crate::cartography::CartographyLayerKind::Labels {
