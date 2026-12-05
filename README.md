@@ -283,23 +283,34 @@ contract against the shell, and — end to end — that imported glTF meshes lan
 in the Rendered still at the viewport camera's aim. Tests that need a
 terrain-safe GPU skip when no hardware adapter is present.
 
-CI runs the same command against the pinned engine above on a hosted runner,
-which skips the render tests. Mesh and render regressions therefore need the
-**Trusted GPU** lane (`.github/workflows/studio-tauri.yml`,
-`studio-python-gpu`): a Windows runner labelled
-`self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia` that runs the whole suite
-with `FORGE3D_TESSELLA_REQUIRED_GPU=1`, so a missing adapter fails instead of
-skipping. It never runs fork PR code; on the maintainer's machine the same run
-is:
+Hosted CI runs these suites against the pinned engine and skips tests that need
+the physical adapter. The **Trusted GPU** check verifies a separate, skip-free
+Windows NVIDIA Vulkan run from the repository owner against the exact merge
+revision used by CI. It checks the result for both same-repository and fork PRs.
 
-```bash
-GITHUB_ACTIONS=true FORGE3D_TESSELLA_REQUIRED_GPU=1 FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN=1 \
-  .venv/bin/python -m pytest tests/ -q
+In a disposable checkout, fetch `refs/pull/<number>/merge` and check out the
+SHA shown by the Trusted GPU job. Hydrate the LFS fixtures, review the revision,
+and install the pinned engine and test dependencies above in a fresh Python
+3.12 virtual environment. Run the suite in PowerShell:
+
+```powershell
+$env:GITHUB_ACTIONS = 'true'
+$env:FORGE3D_TESSELLA_REQUIRED_GPU = '1'
+$env:FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN = '1'
+$env:WGPU_BACKEND = 'vulkan'
+$env:WGPU_BACKENDS = 'vulkan'
+.venv\Scripts\python.exe -m pytest tests/ -q --junitxml=gpu-results.xml
 ```
 
-Until a runner is registered for the repository that lane has no machine to
-queue on, so the merge gate is a maintainer-approved run of the reviewed SHA
-with a fresh per-job environment, recorded on the pull request.
+After the full suite passes with zero skips, publish the result with GitHub CLI
+authenticated as the repository owner and rerun the Trusted GPU job:
+
+```powershell
+$mergeSha = git rev-parse HEAD
+gh api --method POST "repos/milos-agathon/forge3d-studio/statuses/$mergeSha" `
+  -f 'context=studio/gpu/physical' -f 'state=success' `
+  -f 'description=Full Python suite passed on Windows NVIDIA Vulkan with zero skips'
+```
 
 ## Viewport controls
 

@@ -96,49 +96,31 @@ jobs:
 
   studio-python-gpu:
     name: Trusted GPU — Python render suites (NVIDIA Vulkan)
-    # Hosted runners skip the terrain-safe tests. This lane runs the complete
-    # Python suite and fails when the adapter is missing, so render-path
-    # regressions cannot merge behind a green hosted job.
-    # Never execute fork PR code on a persistent runner. Same-repo PRs and
-    # main pushes are trusted; fork authors can still use the hosted checks.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
-    # A render lane that hangs must fail, not sit for the six-hour default.
-    timeout-minutes: 90
+    # A maintainer runs the hardware suite on the exact PR merge revision.
+    # Check its result for every PR, including forks, without checking out PR code.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: read
     steps:
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install the pinned engine and test deps
+      - name: Verify the maintainer's hardware result
         env:
-          GIT_LFS_SKIP_SMUDGE: "1"
-        shell: pwsh
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MERGE_SHA: ${{ github.sha }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
-          # Fresh per-job environment: a self-hosted runner must not reuse a venv.
-          $venv = Join-Path $env:RUNNER_TEMP "studio-gpu-venv"
-          if (Test-Path -LiteralPath $venv) { Remove-Item -Recurse -Force -LiteralPath $venv }
-          python -m venv $venv
-          & "$venv\Scripts\python.exe" -m pip install --upgrade pip
-          & "$venv\Scripts\python.exe" -m pip install `
-            'forge3d @ git+https://github.com/milos-agathon/forge3d.git@9804091086364a1824ea8bb0e7f9f2a172fddf45' `
-            pytest pillow rasterio pyproj
-
-      - name: pytest on the physical adapter
-        shell: pwsh
-        env:
-          FORGE3D_TESSELLA_REQUIRED_GPU: '1'
-          FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN: '1'
-          WGPU_BACKEND: vulkan
-          WGPU_BACKENDS: vulkan
-        run: |
-          $venv = Join-Path $env:RUNNER_TEMP "studio-gpu-venv"
-          & "$venv\Scripts\python.exe" -m pytest tests/ -v --tb=short
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          set -o pipefail
+          state=$(gh api --paginate "repos/$GH_REPO/commits/$MERGE_SHA/statuses?per_page=100" |
+            jq -rs --arg owner "$REPOSITORY_OWNER" '
+              [.[][] | select(.context == "studio/gpu/physical" and .creator.login == $owner)]
+              | first | .state // "missing"
+            ')
+          if [[ "$state" != success ]]; then
+            echo "::error::GPU result for $MERGE_SHA is $state. Follow the Trusted GPU instructions in README.md, then rerun this job."
+            exit 1
+          fi
+          echo "Verified the repository owner's passing GPU result for $MERGE_SHA."
 
   deb-audit:
     name: deb audit — engine probe and dependency honesty
