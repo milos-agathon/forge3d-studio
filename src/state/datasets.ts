@@ -8,14 +8,29 @@ import type { DatasetInfo } from "../bridge/types";
  * command — the engine fetches it (hash-verified) and caches it under
  * `~/.forge3d/datasets`; nothing is downloaded until the user picks one.
  */
-export type DatasetKind = "dem" | "vector" | "overlay";
+export type DatasetKind = "dem" | "vector" | "overlay" | "buildings";
+
+/**
+ * The registry kinds each import site can open.
+ *
+ * Buildings are two registry kinds — GeoJSON footprints and CityJSON
+ * documents — but one layer in Studio, so the picker and the layer kind speak
+ * `buildings` and the registry's own names stay here.
+ */
+const REGISTRY_KINDS: Record<DatasetKind, string[]> = {
+  dem: ["dem"],
+  vector: ["vector"],
+  overlay: ["overlay"],
+  buildings: ["geojson", "cityjson"],
+};
 
 /** The registry entries of one kind, in the registry's own order. */
 export function datasetEntries(
   datasets: DatasetInfo[] | null | undefined,
   kind: DatasetKind,
 ): DatasetInfo[] {
-  return (datasets ?? []).filter((entry) => entry.kind === kind);
+  const kinds = REGISTRY_KINDS[kind];
+  return (datasets ?? []).filter((entry) => kinds.includes(entry.kind ?? ""));
 }
 
 /**
@@ -28,4 +43,5 @@ export const DATASET_KINDS: Record<DatasetKind, string> = {
   dem: "Terrain DEM",
   vector: "Vector layer",
   overlay: "Raster overlay",
+  buildings: "Building footprints",
 };

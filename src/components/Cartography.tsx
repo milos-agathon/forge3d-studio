@@ -18,6 +18,7 @@ const KIND_LABEL: Record<CartographyLayer["type"], string> = {
   imagery: "imagery",
   vector: "vector",
   polygon: "polygon",
+  buildings: "buildings",
   labels: "labels",
   graticule: "grid",
   plate: "plate",
@@ -34,6 +35,8 @@ function swatch(layer: CartographyLayer): string {
       return `rgba(${Math.round((layer.colour?.[0] ?? 0.9) * 255)}, ${Math.round(
         (layer.colour?.[1] ?? 0.29) * 255,
       )}, ${Math.round((layer.colour?.[2] ?? 0.1) * 255)}, 1)`;
+    case "buildings":
+      return "#b8b2a8";
     case "polygon":
       return `rgba(${Math.round((layer.colour?.[0] ?? 0.2) * 255)}, ${Math.round(
         (layer.colour?.[1] ?? 0.55) * 255,
@@ -166,6 +169,14 @@ function AddLayer() {
           <button type="button" onClick={() => void actions.addPolygonLayer()}>
             Polygon layer…
           </button>
+          <button type="button" onClick={() => void actions.addBuildingsLayer()}>
+            Buildings…
+          </button>
+          <DatasetPicker
+            kind="buildings"
+            label="Buildings from the engine…"
+            onPick={(name) => actions.addBuildingsLayerByName(name)}
+          />
           {vectors.length > 0 && (
             <button
               type="button"

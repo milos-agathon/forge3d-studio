@@ -1186,6 +1186,58 @@ mod tests {
         );
     }
 
+    /// A project's buildings layer travels project -> handoff -> payload in
+    /// one pass, so a break in `cartography_handoff` fails here and not only
+    /// in the core suite. (The mesh suite's lesson: a test that supplies its
+    /// own payload can stay green while the real hand-off returns nothing.)
+    #[test]
+    fn a_projects_buildings_layer_reaches_the_payload() {
+        use studio_core::cartography::{CartographyLayer, CartographyLayerKind};
+        use studio_core::project::{Asset, AssetKind, Project, TerrainSeed};
+
+        let asset = Asset {
+            id: studio_core::ids::new_id(),
+            name: "campus.geojson".to_owned(),
+            path: "/data/campus.geojson".to_owned(),
+            kind: AssetKind::Vector,
+            byte_size: 2_048,
+        };
+        let seed = TerrainSeed {
+            title: Some("Fuji".to_owned()),
+            name: "fuji.tif".to_owned(),
+            path: "/data/dem.tif".to_owned(),
+            byte_size: 1,
+            dimensions: Some([1024, 1024]),
+            elevation_range: Some([0.0, 3_000.0]),
+            world_origin_xz: Some([0.0, 0.0]),
+            world_span_xz: Some([22_000.0, 22_000.0]),
+            span_metres_per_unit: None,
+            overlay: None,
+        };
+        let mut project = Project::starter("Fuji", Some(seed));
+        project.assets.push(asset.clone());
+        project
+            .cartography
+            .push(CartographyLayer::new(CartographyLayerKind::Buildings {
+                asset: asset.id,
+            }));
+
+        let mut payload = request();
+        payload.cartography = studio_core::workspace::cartography_handoff(&project);
+        let value = payload.to_payload("final", None);
+        let buildings = value["cartography"]
+            .as_array()
+            .expect("the cartography is a list")
+            .iter()
+            .find(|layer| layer["type"] == "buildings")
+            .expect("the project's buildings layer reached the payload");
+        assert_eq!(buildings["path"], "/data/campus.geojson");
+        assert_eq!(buildings["visible"], true);
+        // Buildings need no depth AOV of their own; they are the engine's
+        // own geometry, not a cut-out.
+        assert_eq!(value["quality"]["aov"]["depth"], false);
+    }
+
     #[test]
     fn payload_carries_the_sun_visibility() {
         let settings = studio_core::RenderSettings {

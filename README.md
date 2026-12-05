@@ -55,6 +55,7 @@ PNG sequence export.
 | Asset relinking and dependency counts | `Inspector.tsx`, `command.rs` | done |
 | Material-preview albedo drape (raster → PNG via engine python) | `raster_preview`, `Viewport3D.tsx` | done |
 | glTF node selection (`SetGltfNode`, runtime-derived node names, Inspector picker) | `assets.ts`, `command.rs`, `Inspector.tsx` | done |
+| **Phase 20.2** — building footprints through the engine's `BuildingLayer` | `cartography.rs`, `studio_render.py`, `Cartography.tsx` | done (Rendered only; point clouds and 3D Tiles open) |
 | **Phase 6** — timeline, keyframes, interpolation | `crates/studio-core/src/timeline.rs`, `src/components/Timeline.tsx` | done |
 | Playhead / scrub / playback (one clock in `playback.ts`) | `setPlayhead` → `Session::set_playhead` | done |
 | Per-channel keys (`SetChannelKeys`), 9 transform channels + camera FOV | `command.rs`, `timeline.rs` | done |
@@ -571,6 +572,10 @@ consumed is gone.
   still looks for `interactive_viewer` and reports what it finds as optional
   diagnostics in the status-bar tooltip. `FORGE3D_STUDIO_PYTHON` overrides the
   interpreter choice.
+- **Building footprints render in Rendered only.** A buildings layer (GeoJSON
+  or CityJSON) goes to the engine's own `BuildingLayer` inside the MapScene
+  recipe, which anchors real-world heights to the DEM; the Solid viewport
+  cannot draw them. CityJSON is the engine's `underdeveloped` path.
 - **Primitives still do not reach Forge3D.** The Phase 4 default scene is terrain
   precisely because that path is complete; exporting primitive meshes as glTF is
   the remaining piece of Rendered mode.
