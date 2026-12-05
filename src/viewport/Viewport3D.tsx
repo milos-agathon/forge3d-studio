@@ -1336,7 +1336,7 @@ export function Viewport3D({ preference, onBackend }: {
       } finally {
         if (depth !== undefined) editor.present(lastTerrain, lastPreviewError, displayedCamera);
       }
-    });
+    }, loadColormapStops);
     const transformHandles = new ViewportTransform(grip, terrainCanvas, () => {
       const selected = transformTargetRef.current;
       const snapshot = stateRef.current;
@@ -2317,7 +2317,9 @@ export function Viewport3D({ preference, onBackend }: {
       }
       // While WebGPU owns terrain presentation, the editor can only use the
       // successfully submitted terrain, and only for depth.
-      const depthTerrain = frame?.submitted ? frame.terrain : undefined;
+      const depthSource = frame?.submitted ? frame.terrain : undefined;
+      const depthTerrain = depthSource && runtime.objects.get(depthSource.request.objectId)?.children.find(
+        child => child.userData.forgeTerrain === depthSource);
       const accepted = viewport.current.terrains;
       for (const { id, kind, visible } of viewport.current.objects) {
         if (kind.type !== "terrain") continue;
@@ -2347,7 +2349,7 @@ export function Viewport3D({ preference, onBackend }: {
       }
       if (frame?.submitted) {
         // Retain depth for editor helpers and gizmos over WebGPU-owned surfaces.
-        const roots = [frame.terrain, ...frame.objectIds.map(id => runtime.objects.get(id)?.children[0])];
+        const roots = [depthTerrain, ...frame.objectIds.map(id => runtime.objects.get(id)?.children[0])];
         const saved: { surface: THREE.Mesh | THREE.Line | THREE.Points; order: number; material: THREE.Material | THREE.Material[] }[] = [];
         for (const root of roots) root?.traverseVisible(surface => {
           if (!(surface instanceof THREE.Mesh || surface instanceof THREE.Line || surface instanceof THREE.Points)) return;
