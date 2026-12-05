@@ -38,11 +38,6 @@ export function labelLayers(project: Project | null | undefined): CartographyLay
   return visibleLayers(project).filter((layer) => layer.type === "labels");
 }
 
-/** The visible graticule layers, in draw order. */
-export function graticuleLayers(project: Project | null | undefined): CartographyLayer[] {
-  return visibleLayers(project).filter((layer) => layer.type === "graticule");
-}
-
 /** The topmost visible plate layer, or null. */
 export function plateLayer(project: Project | null | undefined): CartographyLayer | null {
   const plates = visibleLayers(project).filter((layer) => layer.type === "plate");

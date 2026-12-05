@@ -80,11 +80,6 @@ function meshData(parts: PolygonPart[]): PolygonMeshData {
   return { positions: new Float32Array(positions), indices: new Uint32Array(indices) };
 }
 
-export function buildPolygonGeometry(exteriors: UV[][], holes: UV[][][], preview: HeightPreview,
-  span: [number,number], zScale: number, lift: number) {
-  return meshData(placePolygons(exteriors, holes, preview, span, zScale, lift));
-}
-
 export function buildPolygonMesh(parts: PolygonPart[], colour: [number, number, number, number]) {
   const { positions, indices } = meshData(parts);
   if (!positions.length) return null;
