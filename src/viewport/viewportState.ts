@@ -1,5 +1,6 @@
-import type { Asset, Project, SceneObject, TerrainPreview, ViewportMode } from "../bridge/types";
+import type { Asset, Project, SceneObject, TerrainCompatibilityReason, TerrainPreview, ViewportMode } from "../bridge/types";
 import { topImagery, topRamp } from "../state/cartography.ts";
+import { terrainCompatibilityMessages } from "../state/terrainCompatibility.ts";
 import { isRemoteDemPath } from "../state/terrainLadder.ts";
 export { sceneObjectVisibility } from "./forge3dWebMapping.ts";
 import { sceneObjectVisibility, viewportPose, chooseViewportBackend, studioToRuntime, supportsTransform, terrainGroundSpan, terrainHeightOrigin, type BackendState, type RendererPreference, type Triple } from "./forge3dWebMapping.ts";
@@ -59,6 +60,7 @@ export interface ViewportDimensions {
 export interface ViewportFrame {
   projectId: string | null;
   projectGeneration: number;
+  terrainCompatibility?: TerrainCompatibilityReason;
   objects: readonly ViewportObject[];
   assets: readonly Asset[];
   settings: ViewportProjectSettings;
@@ -107,6 +109,10 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
   const { mode, hasHdri, sunShadows, terrainSunShadows } = frame.settings;
+  if (frame.terrainCompatibility && mode !== "rendered") {
+    return { backend: "three" as const, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
+      object, terrain, objects: [] };
+  }
   const choice = chooseViewportBackend({ ...capabilities, preference, mode, hasHdri,
     terrainCount: terrains.length,
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
@@ -243,7 +249,7 @@ export class ViewportModel {
   get current(): ViewportFrame { return this.frame; }
 
   setProject(project: Project | null, projectGeneration: number, cameraView: boolean, assetGenerations?: ReadonlyMap<string, number>,
-    visibility = sceneObjectVisibility(project?.scene.objects)) {
+    visibility = sceneObjectVisibility(project?.scene.objects), terrainCompatibility?: TerrainCompatibilityReason) {
     const projectId = project?.id ?? null;
     const assets = project?.assets ?? [];
     const byId = new Map(assets.map(asset => [asset.id, asset]));
@@ -266,7 +272,8 @@ export class ViewportModel {
       }
     }
     const terrains = new Map([...this.frame.terrains].filter(([id]) => this.requests.has(id)));
-    this.frame = { ...this.frame, projectId, projectGeneration, objects, assets, settings: viewportProjectSettings(project, objects), terrains };
+    this.frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets,
+      settings: viewportProjectSettings(project, objects), terrains };
   }
 
   setCamera(camera: ViewportCamera) {

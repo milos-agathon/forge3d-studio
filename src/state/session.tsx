@@ -1224,8 +1224,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           const saved = await snapshots.orderHistory(sessionId, current => requestProjectSnapshot(async id => {
             let path: string | null = null;
             if (saveAs || !current.path) {
+              const name = current.project.name || "untitled";
+              const suffix = current.terrainCompatibility?.saveRequiresCopy ? " copy" : "";
               path = await saveDialog({
-                defaultPath: `${current.project.name || "untitled"}.studio3d`,
+                defaultPath: `${name}${suffix}.studio3d`,
                 filters: [PROJECT_FILTER],
               });
               if (!path || !snapshots.owns(id)) return null;

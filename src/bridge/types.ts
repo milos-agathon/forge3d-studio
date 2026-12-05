@@ -435,6 +435,8 @@ export interface WrittenFrame {
   evaluatedFrame: number;
 }
 
+export type TerrainCompatibilityReason = "multipleTerrains" | "terrainTransform";
+
 export interface SessionState {
   sessionId: number;
   project: Project;
@@ -444,6 +446,7 @@ export interface SessionState {
   selectionOrder: number;
   dirty: boolean;
   path: string | null;
+  terrainCompatibility?: { reason: TerrainCompatibilityReason; saveRequiresCopy: boolean };
   canUndo: boolean;
   canRedo: boolean;
   undoLabel: string | null;

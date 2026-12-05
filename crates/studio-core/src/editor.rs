@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::command::Command;
 use crate::error::StudioError;
 use crate::ids::{AssetId, ObjectId};
+use crate::math::Vec3;
 use crate::now_unix_ms;
 use crate::project::Project;
 
@@ -39,6 +40,50 @@ pub struct HistoryEntry {
     pub inverse: Command,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerrainCompatibilityReason {
+    MultipleTerrains,
+    TerrainTransform,
+}
+
+impl TerrainCompatibilityReason {
+    pub(crate) fn for_project(project: &Project) -> Option<Self> {
+        let scene = &project.scene;
+        let mut terrains = scene.objects.iter().filter(|object| {
+            object.is_terrain()
+                && std::iter::successors(Some(*object), |object| {
+                    object.parent.and_then(|id| scene.object(id))
+                })
+                .take(scene.objects.len())
+                .all(|object| object.visible)
+        });
+        let terrain = terrains.next()?;
+        if terrains.next().is_some() {
+            return Some(Self::MultipleTerrains);
+        }
+        let transform = terrain.transform;
+        let scale = transform.scale;
+        (transform.rotation_deg != Vec3::ZERO || scale.x != scale.y || scale.x != scale.z)
+            .then_some(Self::TerrainTransform)
+    }
+}
+
+/// Policy for the opened file, carried in session snapshots only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerrainCompatibility {
+    pub reason: TerrainCompatibilityReason,
+    pub save_requires_copy: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ProtectedTerrainSource {
+    reason: TerrainCompatibilityReason,
+    path: PathBuf,
+    canonical_path: Option<PathBuf>,
+}
+
 /// Everything the desktop shell needs to render the project.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +101,8 @@ pub struct SessionState {
     pub dirty: bool,
     /// Saved file path, when the project has one.
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_compatibility: Option<TerrainCompatibility>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub undo_label: Option<String>,
@@ -73,6 +120,7 @@ pub struct Editor {
     terrain_source_generation: u64,
     dirty: bool,
     path: Option<PathBuf>,
+    protected_terrain_source: Option<ProtectedTerrainSource>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     limit: usize,
@@ -94,6 +142,7 @@ impl Editor {
             terrain_source_generation: 0,
             dirty: true,
             path: None,
+            protected_terrain_source: None,
             undo: Vec::new(),
             redo: Vec::new(),
             limit: limit.max(1),
@@ -104,6 +153,9 @@ impl Editor {
     pub fn opened(project: Project, path: impl Into<PathBuf>) -> Self {
         let mut editor = Self::new(project);
         editor.path = Some(path.into());
+        if let Some(reason) = TerrainCompatibilityReason::for_project(&editor.project) {
+            editor.protect_terrain_source(reason);
+        }
         editor.dirty = false;
         editor
     }
@@ -135,6 +187,31 @@ impl Editor {
     pub fn set_path(&mut self, path: Option<PathBuf>) {
         self.path = path;
         self.snapshot_sequence += 1;
+    }
+
+    pub(crate) fn protect_terrain_source(&mut self, reason: TerrainCompatibilityReason) {
+        self.protected_terrain_source = self.path.as_ref().map(|path| ProtectedTerrainSource {
+            reason,
+            path: path.clone(),
+            canonical_path: path.canonicalize().ok(),
+        });
+    }
+
+    pub(crate) fn check_save_target(&self, target: &Path) -> Result<(), StudioError> {
+        if let Some(source) = &self.protected_terrain_source {
+            if target == source.path.as_path()
+                || source.canonical_path.as_ref().is_some_and(|canonical| {
+                    target
+                        .canonicalize()
+                        .is_ok_and(|target| target == *canonical)
+                })
+            {
+                return Err(StudioError::invalid(
+                    "Use Save As to preserve the original file. Choose a different path.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -188,6 +265,12 @@ impl Editor {
                 .path
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
+            terrain_compatibility: self.protected_terrain_source.as_ref().map(|source| {
+                TerrainCompatibility {
+                    reason: source.reason,
+                    save_requires_copy: self.path.as_ref() == Some(&source.path),
+                }
+            }),
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
             undo_label: self.undo_label().map(str::to_owned),

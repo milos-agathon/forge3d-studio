@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::autosave::{AutosaveStore, RecoveryEntry};
 use crate::command::Command;
-use crate::editor::{Applied, Editor, SessionState};
+use crate::editor::{Applied, Editor, SessionState, TerrainCompatibilityReason};
 use crate::error::StudioError;
 use crate::ids::{AssetId, ObjectId};
 use crate::persist::{load, save_atomic};
@@ -119,32 +119,22 @@ impl Session {
 
     /// Save to `path`, or to the session's path when omitted.
     pub fn save_project(&mut self, path: Option<PathBuf>) -> Result<SessionState, StudioError> {
-        let mut editor = self
+        let editor = self
             .editor
-            .take()
+            .as_mut()
             .ok_or_else(|| StudioError::invalid("no project is open"))?;
 
-        let target = match path.or_else(|| editor.path().map(Path::to_path_buf)) {
-            Some(target) => target,
-            None => {
-                self.editor = Some(editor);
-                return Err(StudioError::invalid(
-                    "this project has no path yet; choose a location first",
-                ));
-            }
-        };
-
-        if let Err(error) = save_atomic(&target, editor.project()) {
-            // The editor goes back exactly as it was: a failed save must not
-            // cost the user the session.
-            self.editor = Some(editor);
-            return Err(error);
-        }
+        let target = path
+            .or_else(|| editor.path().map(Path::to_path_buf))
+            .ok_or_else(|| {
+                StudioError::invalid("this project has no path yet; choose a location first")
+            })?;
+        editor.check_save_target(&target)?;
+        save_atomic(&target, editor.project())?;
 
         editor.set_path(Some(target));
         editor.mark_saved();
         let state = editor.state_for_session(self.session_id);
-        self.editor = Some(editor);
         self.last_snapshot_revision = None;
         Ok(state)
     }
@@ -216,6 +206,14 @@ impl Session {
         let mut editor = Editor::new(project);
         if let Some(source) = entry.source_path.as_deref() {
             editor.set_path(Some(PathBuf::from(source)));
+            // A recovery snapshot can hide an original DEM. The policy belongs
+            // to the file it would otherwise overwrite.
+            if let Some(reason) = load(Path::new(source))
+                .ok()
+                .and_then(|original| TerrainCompatibilityReason::for_project(&original))
+            {
+                editor.protect_terrain_source(reason);
+            }
         }
         self.begin(editor)
     }

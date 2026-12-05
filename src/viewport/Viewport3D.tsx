@@ -988,6 +988,7 @@ export function Viewport3D({ preference, onBackend }: {
     setCameraView,
   } = useSession();
   const project = state?.project;
+  const terrainCompatibility = state?.terrainCompatibility?.reason;
   const selection = useRef(project?.selection ?? []);
   selection.current = project?.selection ?? [];
   const scene = project?.scene;
@@ -1173,7 +1174,7 @@ export function Viewport3D({ preference, onBackend }: {
     }
     meshRevisions.current = meshes;
     const previousTerrains = viewport.current.terrains;
-    viewport.setProject(sceneProject ?? null, projectGeneration, cameraView, assetGenerations, visibility);
+    viewport.setProject(sceneProject ?? null, projectGeneration, cameraView, assetGenerations, visibility, terrainCompatibility);
     hostSyncRef.current?.();
     if (viewport.current.terrains.size !== previousTerrains.size) previewsChanged(version => version + 1);
     const sampleRevisions = new Set(viewport.current.objects.map(object => object.terrainRevision));
@@ -1187,7 +1188,7 @@ export function Viewport3D({ preference, onBackend }: {
         void pending.then(texture => texture.dispose()).catch(() => undefined);
       }
     }
-  }, [viewport, sceneProject, projectGeneration, cameraView, assetGenerations, visibility]);
+  }, [viewport, sceneProject, projectGeneration, cameraView, assetGenerations, visibility, terrainCompatibility]);
 
   useLayoutEffect(() => { hostSyncRef.current?.(); }, [preference, terrainResolution, remoteRung, mapGridOn]);
   useLayoutEffect(() => { transformHandlesRef.current?.refresh(true); }, [transformTarget, projectGeneration, state?.snapshotSequence, preference]);
