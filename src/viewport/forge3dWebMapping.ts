@@ -25,7 +25,6 @@ export interface BackendState {
   gpu: boolean;
   terrainCount: number;
   transformSupported: boolean;
-  hasHdri: boolean;
   terrainShadows: boolean;
   failure?: string;
 }
@@ -35,7 +34,6 @@ export function chooseViewportBackend(s: BackendState) {
   if (s.mode === "rendered") return { backend: "native" as const, reason: "Rendered mode" };
   if (s.preference === "three") return three("View menu override");
   if (!s.gpu) return three("WebGPU unavailable");
-  if (s.mode === "material" && s.hasHdri) return three("Material HDRI");
   if (s.terrainCount > 1) return three("Multiple visible terrains");
   if (s.terrainCount && !s.transformSupported) return three("Terrain transform");
   if (s.terrainCount && s.terrainShadows) return three("Terrain shadows");

@@ -105,12 +105,12 @@ assert.ok(!supportsTransform([0, 5, 0], [1, 1, 1]));
 assert.ok(!supportsTransform([0, 0, 0], [1, 1, 2]));
 assert.ok(!supportsTransform([0, 0, 0], [-1, -1, -1]));
 const base: BackendState = { preference: "auto", mode: "solid", gpu: true,
-  terrainCount: 1, transformSupported: true, hasHdri: false, terrainShadows: false };
+  terrainCount: 1, transformSupported: true, terrainShadows: false };
 const cases: [Partial<BackendState>, string, string][] = [
   [{}, "forge3d-web", "WebGPU available"], [{ preference: "forge3d-web" }, "forge3d-web", "WebGPU available"],
   [{ mode: "rendered" }, "native", "Rendered mode"], [{ preference: "three" }, "three", "View menu override"],
   [{ gpu: false, preference: "forge3d-web" }, "three", "WebGPU unavailable"],
-  [{ mode: "material", hasHdri: true }, "three", "Material HDRI"], [{ mode: "material" }, "forge3d-web", "WebGPU available"],
+  [{ mode: "material" }, "forge3d-web", "WebGPU available"],
   [{ mode: "material", terrainShadows: true }, "three", "Terrain shadows"],
   [{ terrainCount: 0 }, "forge3d-web", "WebGPU available"], [{ terrainCount: 2 }, "three", "Multiple visible terrains"],
   [{ transformSupported: false }, "three", "Terrain transform"],

@@ -72,31 +72,31 @@ export interface ViewportFrame {
 interface ViewportProjectSettings {
   mode: ViewportMode;
   gridVisible: boolean;
-  hasHdri: boolean;
   hillshade: boolean;
   sunShadows: boolean;
   terrainSunShadows: boolean;
   imagery: { asset: Asset; revision: string } | null;
   elevationRamp: { colormap: string; strength: number } | null;
-  studioSkyIntensity: number;
+  environmentRevision?: string;
   iblIntensity: number;
+  environmentBackgroundIntensity: number;
   sun: LightingSun | null;
   exposure: number;
 }
 
 function viewportProjectSettings(project: Project | null, objects: ViewportObject[] = [],
-  assetGenerations?: ReadonlyMap<string, number>): ViewportProjectSettings {
-  const hasHdri = project?.render.environment != null;
+  assetGenerations?: ReadonlyMap<string, number>, environmentRevision?: string): ViewportProjectSettings {
   const imagery = topImagery(project);
   const asset = imagery && project?.assets.find(candidate => candidate.id === imagery.asset);
   const ramp = topRamp(project);
   return { mode: project?.viewport.mode ?? "solid", gridVisible: project?.viewport.gridVisible ?? false,
-    hasHdri, hillshade: project?.viewport.hillshade ?? true,
+    hillshade: project?.viewport.hillshade ?? true,
     sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
     imagery: asset ? { asset, revision: assetRevision(asset, assetGenerations?.get(asset.id)) } : null,
     elevationRamp: ramp?.colormap ? { colormap: ramp.colormap, strength: ramp.strength ?? 1 } : null,
-    studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
+    environmentRevision,
     iblIntensity: project?.render.iblIntensity ?? 0,
+    environmentBackgroundIntensity: project?.render.environmentBackgroundIntensity ?? 1,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
 }
 
@@ -112,12 +112,12 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
   const terrains = visible.filter(object => !failedTerrains?.has(object.id));
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
-  const { mode, hasHdri, sunShadows, terrainSunShadows } = frame.settings;
+  const { mode, sunShadows, terrainSunShadows } = frame.settings;
   if (frame.terrainCompatibility && mode !== "rendered") {
     return { backend: "three" as const, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
       object, terrain, objects: [] };
   }
-  const choice = chooseViewportBackend({ ...capabilities, preference, mode, hasHdri,
+  const choice = chooseViewportBackend({ ...capabilities, preference, mode,
     terrainCount: terrains.length,
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
     terrainShadows: terrainSunShadows || (sunShadows && !sunShadowsDisabled) });
@@ -272,8 +272,10 @@ export class ViewportModel {
       }
     }
     const terrains = new Map([...this.frame.terrains].filter(([id]) => this.requests.has(id)));
+    const environment = project?.render.environment && byId.get(project.render.environment);
+    const environmentRevision = environment ? assetRevision(environment, assetGenerations?.get(environment.id)) : undefined;
     this.frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets,
-      settings: viewportProjectSettings(project, objects, assetGenerations), terrains };
+      settings: viewportProjectSettings(project, objects, assetGenerations, environmentRevision), terrains };
   }
 
   setCamera(camera: ViewportCamera) {

@@ -28,9 +28,9 @@ async function measure(requireImageryAndSky) {
   const { Camera, Forge3DRuntime } = await import(new URL("forge3d-web/index.js", document.baseURI));
   const diagnostics = window.forge3dViewportDiagnostics;
   const { terrainViewport, frame: initialFrame } = diagnostics();
-  const { mode, imageryAsset, studioSkyIntensity } = initialFrame.settings;
-  const expectImagery = mode === "material" && imageryAsset !== null;
-  const expectedSky = mode === "material" ? studioSkyIntensity : 0;
+  const { mode, imagery, iblIntensity } = initialFrame.settings;
+  const expectImagery = mode === "material" && imagery !== null;
+  const expectedSky = iblIntensity;
   if (requireImageryAndSky && (!expectImagery || !(expectedSky > 0))) {
     throw Error("Open the Material fixture with imagery and studio sky lighting enabled");
   }
