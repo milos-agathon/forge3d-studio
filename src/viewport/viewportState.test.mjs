@@ -232,10 +232,19 @@ test("backend eligibility follows the headless project's mode, environment and s
   assert.equal(choose().backend, "forge3d-web");
   model.acceptTerrain(model.beginTerrain(terrainObject.id, 2), brycePreview());
   assert.equal(choose({ gpu: false }).reason, "WebGPU unavailable");
-  for (const [delta, reason] of [[{ shadows: true }, "Terrain shadows"],
-    [{ sunVisibility: true }, "Terrain shadows"], [{ environment: "project-hdri" }, "Material HDRI"]]) {
+  for (const [delta, reason] of [[{ shadows: true }, "Terrain shadows"], [{ sunVisibility: true }, "Terrain shadows"]]) {
     model.setProject({ ...project, render: { ...project.render, ...delta } }, 1, false);
     assert.equal(choose().reason, reason);
+  }
+  const hdr = { id: "project-hdri", kind: "hdr", path: "environment.hdr", byteSize: 64 };
+  const environment = { ...project, assets: [...project.assets, hdr],
+    render: { ...project.render, environment: hdr.id, iblIntensity: 0.6, environmentBackgroundIntensity: 0.2 } };
+  for (const mode of ["solid", "material"]) {
+    model.setProject({ ...environment, viewport: { ...project.viewport, mode } }, 1, false, new Map([[hdr.id, 2]]));
+    const { iblIntensity, environmentBackgroundIntensity, environmentRevision } = model.current.settings;
+    assert.deepEqual([iblIntensity, environmentBackgroundIntensity, environmentRevision], [0.6, 0.2, assetRevision(hdr, 2)]);
+    assert.equal(choose().backend, "forge3d-web");
+    assert.equal(viewportTerrainBackend(model.current, "three", { gpu: true }).backend, "three");
   }
   model.setProject({ ...project, render: { ...project.render, shadows: true } }, 1, false);
   assert.equal(choose({ gpu: true, sunShadowsDisabled: true }).backend, "forge3d-web");

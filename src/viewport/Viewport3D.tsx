@@ -2,7 +2,8 @@ import { prepareStrokes, type MapStrokeLayer } from "./mapStrokes";
 import { EditorMapComposite } from "./editorMapComposite";
 import { EditorDepthImage } from "./editorDepthImage";
 import { prepareFill, type MapFillLayer } from "./mapPolygons";
-import { diffuseEnvironment } from "./polygonEnvironment";
+import { backdropPixels } from "./environmentBackdrop";
+import type { RgbeImage } from "@forge3d/web";
 import type { PolygonGeometry, VectorGeometry, GraticuleGeometry } from "../bridge/types";
 import { primitiveGeometry, buildCameraGizmo, buildLightGizmo } from "./viewportGeometry";
 import { isEditable } from "../state/shortcuts";
@@ -16,7 +17,7 @@ import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 
 import { FREE_VIEW_FOCUS_DISTANCE, FreeCamera, type CameraDrag } from "./freeCamera";
-import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation } from "./forge3dWebViewport";
+import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation, type ViewportEnvironment } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, studioUnitsPerGroundUnit, terrainGroundSpan, terrainVertexRelief, type RendererPreference } from "./forge3dWebMapping";
 import { viewportCameraObject, assetRevision, boundedTerrainResolution, firstVisibleTerrain, modellingGridVisible, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, terrainSampleRevision, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
@@ -95,16 +96,8 @@ const SKY_GAIN = 1.6;
 
 type Quaternion = [number, number, number, number];
 
-/** A project HDRI decoded into an equirect source plus its prefiltered PMREM. */
-interface LoadedEnvironment {
-  path: string;
-  /** Equirectangular half-float texture — the PMREM input. */
-  source: THREE.Texture;
-  /** Display-referred 8-bit copy used as the backdrop when the GPU cannot
-   *  filter half-float textures (some WebKit/ANGLE webviews). */
+interface EditorEnvironment {
   background: THREE.Texture;
-  /** PMREM output: what `scene.environment` wants. */
-  environment: THREE.Texture;
   target: THREE.WebGLRenderTarget;
 }
 
@@ -169,62 +162,35 @@ interface ShadingRecord {
   hillshade?: THREE.Texture | null;
 }
 
-function makeEditorEnvironment(path: string, texData: ReturnType<HDRLoader["parse"]>, pmrem: THREE.PMREMGenerator): LoadedEnvironment {
-  const { width, height } = texData;
-  if (!width || !height) throw new Error("the HDRI has no dimensions");
+function makeEditorEnvironment(pixels: RgbeImage, pmrem: THREE.PMREMGenerator): EditorEnvironment {
+  const { width, height } = pixels;
+  const { data } = backdropPixels(pixels);
   const source = new THREE.DataTexture(
-    texData.data as unknown as Uint16Array,
-    texData.width,
-    texData.height,
-    THREE.RGBAFormat,
-    texData.type ?? THREE.HalfFloatType,
+    Uint16Array.from(pixels.data, THREE.DataUtils.toHalfFloat),
+    width, height, THREE.RGBAFormat, THREE.HalfFloatType,
   );
   source.mapping = THREE.EquirectangularReflectionMapping;
   source.colorSpace = THREE.LinearSRGBColorSpace;
   source.minFilter = THREE.LinearFilter;
   source.magFilter = THREE.LinearFilter;
   source.generateMipmaps = false;
-  source.flipY = texData.flipY ?? true;
+  source.flipY = true;
   source.needsUpdate = true;
-  // PMREM is what `scene.environment` expects; the source doubles as the
-  // Material background (PMREM output cannot be drawn as a skybox).
-  // A display-referred copy for the backdrop: some webviews reject a
-  // half-float texture when it is filtered, and the background is a
-  // fallback path anyway (values above 1 clip to white).
-  const background = new THREE.DataTexture(
-    // HDRLoader defaults to HalfFloatType; that is what the clamp reads.
-    clampHalfFloatToByte(texData.data as Uint16Array, width, height),
-    texData.width,
-    texData.height,
-    THREE.RGBAFormat,
-    THREE.UnsignedByteType,
-  );
+  let target: THREE.WebGLRenderTarget;
+  try {
+    target = pmrem.fromEquirectangular(source);
+  } finally {
+    source.dispose();
+  }
+  const background = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
   background.mapping = THREE.EquirectangularReflectionMapping;
   background.colorSpace = THREE.LinearSRGBColorSpace;
   background.minFilter = THREE.LinearFilter;
   background.magFilter = THREE.LinearFilter;
   background.generateMipmaps = false;
-  background.flipY = source.flipY;
+  background.flipY = true;
   background.needsUpdate = true;
-  const target = pmrem.fromEquirectangular(source);
-  return { path, source, background, environment: target.texture, target };
-}
-
-/** Clamp half-float RGBA data to 8-bit linear values for a safe backdrop. */
-function clampHalfFloatToByte(
-  data: Uint16Array,
-  width: number,
-  height: number,
-): Uint8Array {
-  const out = new Uint8Array(width * height * 4);
-  for (let index = 0; index < width * height; index += 1) {
-    for (let channel = 0; channel < 4; channel += 1) {
-      const value = THREE.DataUtils.fromHalfFloat(data[index * 4 + channel]);
-      const clamped = Math.min(1, Math.max(0, value));
-      out[index * 4 + channel] = Math.round(clamped * 255);
-    }
-  }
-  return out;
+  return { background, target };
 }
 
 /**
@@ -1159,6 +1125,7 @@ export function Viewport3D({ preference, onBackend }: {
   }, []);
 
   const terrainCache = useRef(new Map<string, Map<number, Promise<TerrainPreview>>>());
+  const hdrRead = useRef<{ revision: string; pending: Promise<RgbeImage | undefined> } | undefined>(undefined);
   const meshRevisions = useRef(new Map<string, { path: string; revision: string }>());
   useLayoutEffect(() => {
     const replaced = viewport.current.projectGeneration !== projectGeneration || viewport.current.projectId !== (sceneProject?.id ?? null);
@@ -1175,6 +1142,10 @@ export function Viewport3D({ preference, onBackend }: {
     meshRevisions.current = meshes;
     const previousTerrains = viewport.current.terrains;
     viewport.setProject(sceneProject ?? null, projectGeneration, cameraView, assetGenerations, visibility, terrainCompatibility);
+    // The decoded HDR belongs to the active environment revision.
+    if (replaced || hdrRead.current?.revision !== viewport.current.settings.environmentRevision) {
+      hdrRead.current = undefined;
+    }
     hostSyncRef.current?.();
     if (viewport.current.terrains.size !== previousTerrains.size) previewsChanged(version => version + 1);
     const sampleRevisions = new Set(viewport.current.objects.map(object => object.terrainRevision));
@@ -1233,9 +1204,7 @@ export function Viewport3D({ preference, onBackend }: {
     [],
   );
 
-  /** The project HDRI currently decoded for this viewport (one at a time). */
-  const environmentRef = useRef<LoadedEnvironment | null>(null);
-  const fillEnvironmentRef = useRef<{ generation: number; sample: ReturnType<typeof diffuseEnvironment> } | null>(null);
+  const environmentRef = useRef<ViewportEnvironment | undefined>(undefined);
   const lastRenderRequest = useRef(0);
   const finishCameraMove = () => {
     if (!modeRef.current) return;
@@ -1373,16 +1342,17 @@ export function Viewport3D({ preference, onBackend }: {
       for (const [id, entry] of previews) {
         if (entry.error && viewport.isCurrent(entry.request) && entry.samplingCurrent()) failedTerrains.set(id, entry.error);
       }
-      const environment = fillEnvironmentRef.current;
-      return { frame, failedTerrains, fillEnvironment: environment?.generation === frame.projectGeneration ? environment.sample : undefined,
+      const loaded = environmentRef.current;
+      const environment = loaded && loaded.projectId === frame.projectId && loaded.projectGeneration === frame.projectGeneration &&
+        loaded.revision === frame.settings.environmentRevision ? loaded : undefined;
+      return { frame, failedTerrains, environment,
         mapStrokes: mappedTerrain?.layers, mapFills: mappedTerrain?.fills, mapTerrain: mappedTerrain?.terrain,
         mapGridOn: mapGridOnRef.current,
         projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
         editor: runtime ? { objects: runtime.objects,
-          sunShadowsDisabled: runtime.glStep >= GPU_STEP_WITHOUT_SUN_SHADOWS,
-          skyEnabled: !!runtime.scene.environment } : undefined,
+          sunShadowsDisabled: runtime.glStep >= GPU_STEP_WITHOUT_SUN_SHADOWS } : undefined,
         editorError: editorErrorRef.current };
     };
 
@@ -2434,9 +2404,6 @@ export function Viewport3D({ preference, onBackend }: {
       grid.geometry.dispose();
       (grid.material as THREE.Material).dispose();
       runtime.studioEnvironment?.dispose();
-      environmentRef.current?.source.dispose();
-      environmentRef.current?.background.dispose();
-      environmentRef.current?.target.dispose();
       runtime.pmrem?.dispose();
       disposeOverlayObjects(overlay);
       scene.remove(overlay);
@@ -2959,16 +2926,18 @@ export function Viewport3D({ preference, onBackend }: {
     };
   }, [cartographySignature, overlayAssets, overlayTerrainId, previewVersion, strokeCache, polygonCache, viewport, editorAvailable]);
 
-  // Decode the project HDR once for both the editor PMREM and WebGPU fills.
-  const environmentAsset = project?.assets.find(asset => asset.id === project.render.environment);
+  const environmentProjectId = sceneProject?.id;
+  const environmentAsset = sceneProject?.assets.find(asset => asset.id === sceneProject.render.environment);
   const environmentPath = environmentAsset?.path;
   const environmentRevision = environmentAsset && assetRevision(environmentAsset, assetGenerations.get(environmentAsset.id));
-  const needsEnvironment = editorAvailable || !!polygonLayers(project).length;
   useEffect(() => {
     const runtime = runtimeRef.current;
     let cancelled = false;
+    let editorEnvironment: EditorEnvironment | undefined;
     const apply = () => {
       if (runtime) {
+        runtime.environment = editorEnvironment?.target.texture ?? runtime.studioEnvironment;
+        runtime.environmentBackground = editorEnvironment?.background ?? null;
         const settings = stateRef.current?.project.render;
         applyEnvironment(runtime, viewportModeRef.current === "solid" ? "solid" : "material",
           settings?.iblIntensity ?? 1, settings?.environmentBackgroundIntensity ?? 1);
@@ -2976,52 +2945,49 @@ export function Viewport3D({ preference, onBackend }: {
       }
       hostSyncRef.current?.();
     };
-    const replaceEditorEnvironment = (loaded: LoadedEnvironment | null) => {
-      const previous = environmentRef.current;
-      environmentRef.current = loaded;
-      if (runtime) {
-        runtime.environment = loaded?.environment ?? runtime.studioEnvironment;
-        runtime.environmentBackground = loaded?.background ?? null;
-      }
-      previous?.source.dispose();
-      previous?.background.dispose();
-      previous?.target.dispose();
-    };
-    if (!environmentPath || !needsEnvironment) {
-      fillEnvironmentRef.current = null;
-      replaceEditorEnvironment(null);
-      apply();
-      return;
-    }
-    void bridge.readHdr(environmentPath).then(payload => {
-      if (cancelled) return;
-      const decoded = new HDRLoader().parse(base64ToArrayBuffer(payload.base64));
-      if (!decoded.data || !decoded.width || !decoded.height) throw new Error("the HDRI has no image data");
-      const sample = diffuseEnvironment(decoded.data as Uint16Array, decoded.width, decoded.height);
-      if (runtime?.pmrem) {
-        replaceEditorEnvironment(makeEditorEnvironment(environmentPath, decoded, runtime.pmrem));
-        runtime.glProbed = false;
-      }
-      fillEnvironmentRef.current = { generation: projectGeneration, sample };
-      apply();
-      setProblem(current => current?.startsWith("Could not load HDRI") ? null : current);
-    }).catch(cause => {
-      if (!cancelled) setProblem(`Could not load HDRI ${environmentPath}: ${cause instanceof Error ? cause.message : cause}`);
-    });
-    return () => { cancelled = true; };
-  }, [environmentPath, environmentRevision, needsEnvironment, projectGeneration]);
+    apply();
+    setProblem(current => current?.startsWith("Could not load HDRI") ? null : current);
+    if (!environmentPath || !environmentRevision || !environmentProjectId) return;
 
-  // The decoded HDRI belongs to the viewport, not the cache, so free it here.
-  useEffect(
-    () => () => {
-      const custom = environmentRef.current;
-      environmentRef.current = null;
-      custom?.source.dispose();
-      custom?.background.dispose();
-      custom?.target.dispose();
-    },
-    [],
-  );
+    const activeRead = hdrRead.current;
+    let pending = activeRead?.revision === environmentRevision ? activeRead.pending : undefined;
+    if (!pending) {
+      const request = bridge.readHdr(environmentPath).then(payload => {
+        if (hdrRead.current?.pending !== request || !hostSyncRef.current) return;
+        const { data, width, height } = new HDRLoader().parse(base64ToArrayBuffer(payload.base64));
+        if (!data || !width || !height) throw new Error("the HDRI has no image data");
+        return { width, height, data: Float32Array.from(data as Uint16Array, THREE.DataUtils.fromHalfFloat) };
+      });
+      hdrRead.current = { revision: environmentRevision, pending: request };
+      pending = request;
+      void request.catch(() => { if (hdrRead.current?.pending === request) hdrRead.current = undefined; });
+    }
+    const current = () => {
+      const frame = viewport.current;
+      return !cancelled && frame.projectId === environmentProjectId && frame.projectGeneration === projectGeneration &&
+        frame.settings.environmentRevision === environmentRevision;
+    };
+    void pending.then(pixels => {
+      if (!pixels || !current()) return;
+      environmentRef.current = { projectId: environmentProjectId, projectGeneration, revision: environmentRevision, pixels };
+      try {
+        if (runtime?.pmrem) {
+          editorEnvironment = makeEditorEnvironment(pixels, runtime.pmrem);
+          runtime.glProbed = false;
+        }
+      } finally {
+        apply();
+      }
+    }).catch(cause => {
+      if (current()) setProblem(`Could not load HDRI ${environmentPath}: ${cause instanceof Error ? cause.message : cause}`);
+    });
+    return () => {
+      cancelled = true;
+      environmentRef.current = undefined;
+      editorEnvironment?.background.dispose();
+      editorEnvironment?.target.dispose();
+    };
+  }, [environmentPath, environmentRevision, environmentProjectId, projectGeneration, viewport]);
 
   // Update the host in the same commit as the evaluated scene. On the first
   // mount the host and optional editor are constructed by passive effects.

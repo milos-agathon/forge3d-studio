@@ -1,6 +1,7 @@
 import type { MixedMapFrame } from "./editorMapComposite";
 import { addMapStrokes, type MapStrokeLayer } from "./mapStrokes";
 import { diffuseEnvironment } from "./polygonEnvironment";
+import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
 import { buildObjects, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
@@ -32,6 +33,9 @@ interface DrapeSource {
 interface RampRequest { colormap: string; stops?: RampStop[]; error?: string }
 interface PresentedAppearance {
   skyIntensity: number;
+  iblEnvironmentRevision?: string;
+  backgroundIntensity: number;
+  backgroundEnvironmentRevision?: string;
   mapDisplayBytes?: number;
   drape?: { width: number; height: number; level: number; settled: boolean };
 }
@@ -45,9 +49,18 @@ interface SelectionFrame {
   editorMapStrokes: boolean;
 }
 interface ImportedDraws { draws?: ImportedPrimitive[]; error?: string }
+interface EnvironmentIbl { snapshot?: IblSnapshot; error?: string }
+
+export interface ViewportEnvironment {
+  projectId: string;
+  projectGeneration: number;
+  revision: string;
+  pixels: RgbeImage;
+  irradiance?: FillLight["irradiance"];
+}
 
 interface View {
-  fillEnvironment?: FillLight["irradiance"];
+  environment?: ViewportEnvironment;
   failedTerrains?: ReadonlyMap<string, string>;
   mapStrokes?: MapStrokeLayer[];
   mapFills?: MapFillLayer[];
@@ -64,7 +77,6 @@ interface View {
   editor?: {
     objects: Map<string, THREE.Group>;
     sunShadowsDisabled: boolean;
-    skyEnabled: boolean;
   };
   editorError?: string;
   readMesh: (path: string) => Promise<ArrayBuffer>;
@@ -394,11 +406,10 @@ export class ForgeTerrainViewport {
   private lastSelection?: readonly string[];
   private boxes = new Map<string, THREE.Box3>();
   private module?: WebModule;
-  private sky?: { snapshot?: IblSnapshot; error?: string };
-  private appliedSkyIntensity = 0;
-  private appliedSkyScope = false;
+  private sky?: EnvironmentIbl;
+  private hdri?: { source: ViewportEnvironment; ibl?: EnvironmentIbl; backdrop?: EnvironmentBackdrop };
+  private appliedIblKey?: string;
   private toneMapExposure?: number;
-  private background?: THREE.Color;
   private drape?: DrapeSource;
   private ramp?: RampRequest;
   private verifyUpload = false;
@@ -434,6 +445,7 @@ export class ForgeTerrainViewport {
 
   private hide() {
     this.canvas.hidden = true;
+    this.hdri?.backdrop?.hide();
     this.submitted = undefined;
   }
 
@@ -462,6 +474,8 @@ export class ForgeTerrainViewport {
     this.mapPresentation = undefined;
     this.viewportGrid?.dispose();
     this.viewportGrid = undefined;
+    this.hdri?.backdrop?.dispose();
+    if (this.hdri) this.hdri.backdrop = undefined;
     this.mapScratch = undefined;
     this.readback = undefined;
     web?.dispose();
@@ -479,8 +493,7 @@ export class ForgeTerrainViewport {
     this.presentedAppearance = undefined;
     this.verifyUpload = false;
     this.admittedRead = undefined;
-    this.appliedSkyIntensity = 0;
-    this.appliedSkyScope = false;
+    this.appliedIblKey = undefined;
     this.toneMapExposure = undefined;
     this.lightKey = "";
     this.shadowFar = undefined;
@@ -490,6 +503,7 @@ export class ForgeTerrainViewport {
     this.mounted = false;
     waitingHosts.get(this.canvas.ownerDocument)?.delete(this.invalidate);
     this.release();
+    this.hdri = this.sky = undefined;
   }
 
   private start(width: number, height: number) {
@@ -571,13 +585,18 @@ export class ForgeTerrainViewport {
     return true;
   }
 
-  private prepareSky() {
-    const entry: { snapshot?: IblSnapshot; error?: string } = {};
-    this.sky = entry;
-    void this.module!.ImageBasedLighting.fromLinear(this.skyPixels)
-      .then(ibl => { entry.snapshot = ibl.snapshot(); })
-      .catch(error => { entry.error = `Studio sky unavailable · ${viewportErrorReason(error)}`; })
-      .finally(() => { if (this.mounted) this.invalidate(); });
+  private prepareIbl(pixels: RgbeImage, label: string, isCurrent: (entry: EnvironmentIbl) => boolean) {
+    const entry: EnvironmentIbl = {};
+    void this.module!.ImageBasedLighting.fromLinear(pixels).then(ibl => {
+      if (!this.mounted || !isCurrent(entry)) return;
+      entry.snapshot = ibl.snapshot();
+      this.invalidate();
+    }).catch(error => {
+      if (!this.mounted || !isCurrent(entry)) return;
+      entry.error = `${label} unavailable · ${viewportErrorReason(error)}`;
+      this.invalidate();
+    });
+    return entry;
   }
 
   private drapeLevel(camera: THREE.PerspectiveCamera, width: number, height: number,
@@ -649,6 +668,10 @@ export class ForgeTerrainViewport {
 
   sync(view: View) {
     const { frame, preference } = view;
+    if (this.hdri?.source !== view.environment) {
+      this.hdri?.backdrop?.dispose();
+      this.hdri = view.environment && { source: view.environment };
+    }
     const projectChanged = this.scope?.id !== frame.projectId || this.scope.generation !== frame.projectGeneration;
     if (projectChanged || this.desiredMap !== view.mapStrokes || this.desiredFills !== view.mapFills ||
       this.desiredTerrain !== view.mapTerrain) {
@@ -1081,11 +1104,17 @@ export class ForgeTerrainViewport {
     }
 
     const material = settings.mode === "material";
-    const claySky = !material && objects.some(o => o.kind.type === "mesh" && o.kind.source.type === "gltf");
-    const needsSky = claySky || (material && (terrain || objects.some(o => o.kind.type === "mesh")));
-    const skyIntensity = needsSky && (editor?.skyEnabled ?? true) ? settings.studioSkyIntensity : 0;
+    const hdri = this.hdri;
+    const skyIntensity = terrain || objects.some(o => o.kind.type === "mesh") ? settings.iblIntensity : 0;
+    const backgroundIntensity = material && hdri && settings.environmentBackgroundIntensity > 0.001
+      ? settings.environmentBackgroundIntensity : 0;
     try {
-      if (skyIntensity && this.sky?.error) throw new Error(this.sky.error);
+      if (skyIntensity) {
+        if (hdri) hdri.ibl ??= this.prepareIbl(hdri.source.pixels, "Project HDRI lighting", entry => this.hdri?.ibl === entry);
+        else this.sky ??= this.prepareIbl(this.skyPixels, "Studio sky", entry => this.sky === entry);
+      }
+      const ibl = hdri ? hdri.ibl : this.sky;
+      if (skyIntensity && ibl?.error) throw new Error(ibl.error);
       const { width, height } = dimensions;
       const { stretchX, stretchY, fovYDegrees } = framebufferProjection(dimensions, camera.fovYDegrees);
       // The pinned runtime creates its initial depth texture, but first
@@ -1103,10 +1132,6 @@ export class ForgeTerrainViewport {
         }
         web.resize({ width, height, devicePixelRatio: 1 });
         this.depthAccounted = true;
-      }
-      if (view.background !== this.background) {
-        this.canvas.style.backgroundColor = view.background.getStyle();
-        this.background = view.background;
       }
       const previous = this.submitted?.terrain;
       const placement = terrain && (previous?.upload.terrain === terrain && samePlacement(previous.transform, object)
@@ -1127,9 +1152,8 @@ export class ForgeTerrainViewport {
       const appearanceError = decoded?.error ?? rampRequest?.error;
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
         : rampRequest && !ramp ? "Preparing elevation ramp" : undefined;
-      if (skyIntensity && !this.sky) this.prepareSky();
       const waiting = object && !terrain ? "Loading terrain"
-        : skyIntensity && !this.sky?.snapshot ? "Preparing studio sky" : undefined;
+        : skyIntensity && !ibl?.snapshot ? (hdri ? "Preparing HDRI lighting" : "Preparing studio sky") : undefined;
       const ready = terrain?.admission
         ? `WebGPU available · ${terrain.preview.resolution} × ${terrain.preview.resolution} terrain (${terrain.admission.requestedResolution} × ${terrain.admission.requestedResolution} requested)`
         : "WebGPU available";
@@ -1140,13 +1164,13 @@ export class ForgeTerrainViewport {
         return { submitted: false };
       }
 
-      const appliedSky = !waiting && !previewError ? skyIntensity : 0;
-      const scopeSky = !!appliedSky && claySky;
-      if (appliedSky !== this.appliedSkyIntensity || scopeSky !== this.appliedSkyScope) {
-        web.setIbl(appliedSky && this.sky?.snapshot
-          ? { ...this.sky.snapshot, intensity: appliedSky, onlyOptedInMaterials: scopeSky } : null);
-        this.appliedSkyIntensity = appliedSky;
-        this.appliedSkyScope = scopeSky;
+      const snapshot = ibl?.snapshot;
+      const appliedSky = !waiting && !previewError && snapshot ? skyIntensity : 0;
+      const source = hdri?.source;
+      const iblKey = appliedSky ? JSON.stringify([source?.projectId, source?.projectGeneration, source?.revision, appliedSky]) : undefined;
+      if (iblKey !== this.appliedIblKey) {
+        web.setIbl(appliedSky && snapshot ? { ...snapshot, intensity: appliedSky } : null);
+        this.appliedIblKey = iblKey;
       }
       // Apply the project's Material exposure after combining reflected and
       // emitted light. Emission textures then retain the authored linear range.
@@ -1220,12 +1244,15 @@ export class ForgeTerrainViewport {
       const fills = mapped && view.mapFills ? orderFills(view.mapFills, frameCamera) : [];
       if (fills.length) {
         const viewDirection = new THREE.Vector3(...frameCamera.forward).negate();
-        const sky = editor?.skyEnabled === false ? 0 : settings.iblIntensity;
-        if (sky && !view.fillEnvironment && !this.diffuseSky) {
+        const sky = settings.iblIntensity;
+        if (sky && source && !source.irradiance) {
+          const { data, width, height } = source.pixels;
+          source.irradiance = diffuseEnvironment(data, width, height);
+        } else if (sky && !source && !this.diffuseSky) {
           const { data, width, height } = this.skyPixels;
           this.diffuseSky = diffuseEnvironment(data, width, height, false);
         }
-        const irradiance = view.fillEnvironment ?? this.diffuseSky;
+        const irradiance = source?.irradiance ?? this.diffuseSky;
         const lightKey = [key, sky, ...viewDirection.toArray(), ...frameCamera.position].join(",");
         if (lightKey !== this.fillLightKey || this.fillLight?.irradiance !== irradiance) {
           this.fillLightKey = lightKey;
@@ -1277,6 +1304,13 @@ export class ForgeTerrainViewport {
         this.verifyUpload = false;
       }
       const ground = presentedTerrain && { id: object.id, grid: presentedTerrain.upload.dataset };
+      if (hdri && backgroundIntensity) {
+        hdri.backdrop ??= new EnvironmentBackdrop(this.canvas, hdri.source.pixels);
+        hdri.backdrop.draw(view.projectionCamera, width, height, backgroundIntensity, settings.exposure);
+      } else {
+        hdri?.backdrop?.hide();
+      }
+      this.canvas.style.backgroundColor = backgroundIntensity ? "" : view.background.getStyle();
       this.canvas.style.transform = stretchX === 1 && stretchY === 1 ? "" : `scale(${stretchX}, ${stretchY})`;
       if (presentedTerrain) {
         const lens = view.projectionCamera;
@@ -1296,7 +1330,8 @@ export class ForgeTerrainViewport {
         layers: packet.mixedLayers, projection: frameCamera.viewProjectionMatrix(width / height), stretchX, stretchY,
       } : undefined;
       if (presentedTerrain && drape && draped) drape.presented = draped;
-      this.presentedAppearance = { skyIntensity: this.appliedSkyIntensity,
+      this.presentedAppearance = { skyIntensity: appliedSky, iblEnvironmentRevision: appliedSky ? source?.revision : undefined,
+        backgroundIntensity, backgroundEnvironmentRevision: backgroundIntensity ? source?.revision : undefined,
         mapDisplayBytes: (this.mapPresentation?.allocationBytes ?? 0) + (packet?.mixedBytes ?? 0),
         drape: presentedTerrain && draped && { width: draped.image.width, height: draped.image.height,
           level: draped.level, settled: draped.level === level } };
