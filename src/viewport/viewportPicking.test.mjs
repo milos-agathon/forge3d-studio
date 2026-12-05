@@ -6,7 +6,7 @@ import * as forge from "@forge3d/web";
 import { Color } from "three";
 import { buildObjects, updateFaces } from "./viewportObjects.ts";
 import { framebufferProjection, terrainInput } from "./forge3dWebMapping.ts";
-import { strokeNearPixel, canvasPixel, measurePixelDepth, surfacePositionAtDepth, pickEditor, pickSurfaces, terrainRayMetres } from "./viewportPicking.ts";
+import { strokeNearPixel, canvasPixel, measurePixelDepth, surfacePositionAtDepth, pickEditor, pickSurfaces, terrainOccludes, terrainRayMetres } from "./viewportPicking.ts";
 import { terrainHitElevation } from "./editorTrianglePicking.ts";
 import { ViewportModel } from "./viewportState.ts";
 import { readFileSync } from "node:fs";
@@ -16,6 +16,15 @@ const center = [50, 50];
 const placement = { translation: [0, 0, 0], scale: 1 };
 const cube = { id: "cube", geometry: new BoxGeometry(2, 2, 2) };
 const facing = new Camera({ position: [0, 0, 5], target: [0, 0, 0], near: .1, far: 30 });
+
+test("label occlusion stops before the anchor even when the ray crosses a triangle in its final cell", () => {
+  const preview = { resolution: 2, heights: [0, 0, 0, 0], minElevation: 0, maxElevation: 0, spanXz: [12, 12] };
+  const grid = TerrainDataset.fromArray(terrainInput(preview, 1, [1, 1, 1]));
+  const eye = new Vector3(.25, 2, .25);
+  assert.equal(terrainOccludes(grid, eye, new Vector3(.25, .02, .25), .05), false);
+  assert.equal(terrainOccludes(grid, eye, new Vector3(.25, -.04, .25), .05), false);
+  assert.equal(terrainOccludes(grid, eye, new Vector3(.25, -.06, .25), .05), true);
+});
 
 test("a multisample depth resolves to the centre of the visible face", () => {
   const camera = new Camera({ position: [0, 8, 4], target: [0, 0, 0], near: .05, far: 2000 });

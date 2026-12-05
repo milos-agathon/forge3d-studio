@@ -18,7 +18,7 @@ import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 import { FREE_VIEW_FOCUS_DISTANCE, FreeCamera, type CameraDrag } from "./freeCamera";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, studioUnitsPerGroundUnit, terrainGroundSpan, terrainVertexRelief, type RendererPreference } from "./forge3dWebMapping";
-import { viewportCameraObject, assetRevision, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, terrainSampleRevision, validateTerrainPreview, viewportDimensions, ViewportModel,
+import { viewportCameraObject, assetRevision, boundedTerrainResolution, firstVisibleTerrain, modellingGridVisible, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, terrainSampleRevision, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
 import { editorDepthWinner, editorPrimitiveVisible, editorRasterDepths } from "./editorDepthWinner";
 import { canvasPixel, pickEditor, type StudioHit } from "./viewportPicking";
@@ -36,7 +36,9 @@ import { useSession } from "../state/session-context";
 import { AxisGizmo, type Axis } from "./AxisGizmo";
 import { ViewportTransform } from "./viewportTransform";
 import { NorthArrow } from "./NorthArrow";
-import { formatDistance, mapFrame } from "./mapGrid";
+import { formatDistance, GRID_OPACITY, MODELLING_GRID_CENTRE, MODELLING_GRID_DIVISIONS, MODELLING_GRID_LINE,
+  MODELLING_GRID_SIZE, terrainMapFrame, type MapGridRulers } from "./mapGrid";
+import { MapGridLabels } from "./mapGridLabels";
 import { buildMapGrid, type MapGridHandle } from "./mapGridLayer";
 import type { Asset, Material, Project, TerrainPreview } from "../bridge/types";
 import {
@@ -115,8 +117,6 @@ interface Runtime {
   camera: THREE.PerspectiveCamera;
   /** Cartography lines (vector, graticule) draped on the terrain; cleared and rebuilt per stack change. */
   overlay: THREE.Group;
-  /** HTML labels for the graticule annotations and the named features. */
-  labelLayer: HTMLDivElement | null;
   /** Line materials, whose resolution follows the canvas size in pixels. */
   lineMaterials: LineMaterial[];
   /** The shadow rig values the renderer is currently configured with. */
@@ -700,8 +700,6 @@ interface CartographyAnchor {
   fontSizePx: number;
   /** Position on the terrain before the terrain object's transform. */
   local: THREE.Vector3;
-  /** Hidden this frame because the ground stands in front of the anchor. */
-  occluded: boolean;
 }
 
 /** Compose a layer RGBA into a readable label colour and its halo. */
@@ -752,22 +750,53 @@ function addEditorStrokes(runtime: Runtime, container: HTMLElement, layer: MapSt
   }
 }
 
-function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, matrix: THREE.Matrix4,
-  camera: THREE.PerspectiveCamera, width: number, height: number) {
+interface LabelView {
+  cssWidth: number;
+  cssHeight: number;
+  localToWorld: THREE.Matrix4;
+  viewMatrix: THREE.Matrix4;
+  projectionMatrix: THREE.Matrix4;
+  studioUnitsPerUnit: number;
+  occludes(anchor: THREE.Vector3, endOffset: number): boolean;
+}
+
+function editorLabelView(runtime: Runtime, terrain: ViewportTerrain, camera: THREE.PerspectiveCamera,
+  { clientWidth, clientHeight }: HTMLElement): LabelView | undefined {
+  const group = runtime.objects.get(terrain.request.objectId);
+  const mesh = group?.children.find(child => child.userData.forgeTerrain === terrain);
+  if (!group?.visible || !mesh) return;
+  const ray = new THREE.Raycaster(), direction = new THREE.Vector3();
+  return {
+    cssWidth: clientWidth, cssHeight: clientHeight, localToWorld: group.matrixWorld,
+    viewMatrix: camera.matrixWorldInverse, projectionMatrix: camera.projectionMatrix,
+    studioUnitsPerUnit: 1,
+    occludes(anchor, endOffset) {
+      direction.subVectors(anchor, camera.position);
+      ray.far = direction.length() - endOffset;
+      if (ray.far <= 0) return false;
+      ray.set(camera.position, direction.normalize());
+      return ray.intersectObject(mesh, false).length > 0;
+    },
+  };
+}
+
+function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, view: LabelView) {
+  const { cssWidth: width, cssHeight: height } = view;
+  const world = new THREE.Vector3();
   const screen = new THREE.Vector3();
   for (const anchor of anchors) {
     const div = divs.get(anchor.id);
     if (!div) continue;
-    // Behind the camera: a view-space test, not the projected z.
-    screen.copy(anchor.local).applyMatrix4(matrix).applyMatrix4(camera.matrixWorldInverse);
-    if (screen.z >= -0.05 || anchor.occluded) {
+    world.copy(anchor.local).applyMatrix4(view.localToWorld);
+    screen.copy(world).applyMatrix4(view.viewMatrix);
+    if (screen.z * view.studioUnitsPerUnit >= -0.05) {
       div.style.display = "none";
       continue;
     }
-    screen.applyMatrix4(camera.projectionMatrix);
+    screen.applyMatrix4(view.projectionMatrix);
     const x = (screen.x * 0.5 + 0.5) * width;
     const y = (-screen.y * 0.5 + 0.5) * height;
-    if (x < -80 || y < -40 || x > width + 80 || y > height + 40) {
+    if (x < -80 || y < -40 || x > width + 80 || y > height + 40 || view.occludes(world, 0.05)) {
       div.style.display = "none";
       continue;
     }
@@ -959,6 +988,7 @@ export function Viewport3D({ preference, onBackend }: {
     setCameraView,
   } = useSession();
   const project = state?.project;
+  const terrainCompatibility = state?.terrainCompatibility?.reason;
   const selection = useRef(project?.selection ?? []);
   selection.current = project?.selection ?? [];
   const scene = project?.scene;
@@ -1045,12 +1075,6 @@ export function Viewport3D({ preference, onBackend }: {
   const mapGridOnRef = useRef(mapGridOn);
   mapGridOnRef.current = mapGridOn;
   const [mapGridInterval, setMapGridInterval] = useState<number | null>(null);
-  /** The camera transform the label occlusion pass last saw. */
-  const occlusionCameraRef = useRef(new THREE.Vector3(Infinity, 0, 0));
-  const occlusionQuatRef = useRef(new THREE.Quaternion(Infinity, 0, 0));
-  const occlusionVersionRef = useRef(-1);
-  const anchorsVersionRef = useRef(0);
-
   const textureCache = useRef(new Map<string, Promise<THREE.Texture>>());
   const loadTexture = useCallback((path: string): Promise<THREE.Texture> => {
     const cache = textureCache.current;
@@ -1150,7 +1174,7 @@ export function Viewport3D({ preference, onBackend }: {
     }
     meshRevisions.current = meshes;
     const previousTerrains = viewport.current.terrains;
-    viewport.setProject(sceneProject ?? null, projectGeneration, cameraView, assetGenerations, visibility);
+    viewport.setProject(sceneProject ?? null, projectGeneration, cameraView, assetGenerations, visibility, terrainCompatibility);
     hostSyncRef.current?.();
     if (viewport.current.terrains.size !== previousTerrains.size) previewsChanged(version => version + 1);
     const sampleRevisions = new Set(viewport.current.objects.map(object => object.terrainRevision));
@@ -1164,9 +1188,9 @@ export function Viewport3D({ preference, onBackend }: {
         void pending.then(texture => texture.dispose()).catch(() => undefined);
       }
     }
-  }, [viewport, sceneProject, projectGeneration, cameraView, assetGenerations, visibility]);
+  }, [viewport, sceneProject, projectGeneration, cameraView, assetGenerations, visibility, terrainCompatibility]);
 
-  useLayoutEffect(() => { hostSyncRef.current?.(); }, [preference, terrainResolution, remoteRung]);
+  useLayoutEffect(() => { hostSyncRef.current?.(); }, [preference, terrainResolution, remoteRung, mapGridOn]);
   useLayoutEffect(() => { transformHandlesRef.current?.refresh(true); }, [transformTarget, projectGeneration, state?.snapshotSequence, preference]);
 
   const readTerrain = useCallback(
@@ -1352,6 +1376,7 @@ export function Viewport3D({ preference, onBackend }: {
       const environment = fillEnvironmentRef.current;
       return { frame, failedTerrains, fillEnvironment: environment?.generation === frame.projectGeneration ? environment.sample : undefined,
         mapStrokes: mappedTerrain?.layers, mapFills: mappedTerrain?.fills, mapTerrain: mappedTerrain?.terrain,
+        mapGridOn: mapGridOnRef.current,
         projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
@@ -1461,6 +1486,8 @@ export function Viewport3D({ preference, onBackend }: {
     let lastPick: { pixel: [number, number]; hit: StudioHit | null; projectGeneration: number } | undefined;
     let revision = 0;
     let lastTerrain: TerrainPresentation | undefined;
+    let rulerSource: MapGridRulers | undefined;
+    let gridLabels: MapGridLabels | undefined;
     let lastPreviewError: string | undefined;
     let rejectedSelection: readonly string[] | undefined;
     const freeCamera = new FreeCamera(camera, target);
@@ -1785,15 +1812,27 @@ export function Viewport3D({ preference, onBackend }: {
       }
       lastTerrain = presented;
       lastPreviewError = previewError;
-      if (!editor && labelLayerRef.current) {
-        const obj = presented?.submitted && viewport.current.objects.find(object => object.id === mapRef.current?.terrain.request.objectId);
-        const visible = obj && mapRef.current?.terrain === viewport.current.terrains.get(obj.id) && anchorsRef.current.length;
-        labelLayerRef.current.style.display = visible ? "" : "none";
-        if (obj && visible) {
-          const matrix = new THREE.Matrix4().makeScale(...obj.scale).setPosition(...obj.translation);
-          camera.updateMatrixWorld();
-          projectLabels(anchorsRef.current, labelDivsRef.current, matrix, camera, container.clientWidth, container.clientHeight);
+      const mapGrid = presented?.submitted ? terrainViewport.mapGridView() : undefined;
+      if (mapGrid?.rulers !== rulerSource) {
+        gridLabels?.dispose();
+        rulerSource = mapGrid?.rulers;
+        gridLabels = rulerSource && new MapGridLabels(container, rulerSource);
+      }
+      if (mapGrid?.edges) gridLabels?.update(mapGrid.edges, mapGrid.cssWidth, mapGrid.cssHeight, mapGrid.project);
+      else gridLabels?.hide();
+      setMapGridInterval(presented ? mapGrid?.interval ?? null : mapGridRef.current?.interval ?? null);
+      const labelLayer = labelLayerRef.current;
+      if (labelLayer) {
+        const terrain = mapRef.current?.terrain;
+        const anchors = anchorsRef.current;
+        let labelView: LabelView | undefined;
+        if (viewport.current.settings.mode !== "rendered" && anchors.length && terrain &&
+            viewport.current.terrains.get(terrain.request.objectId) === terrain) {
+          labelView = terrainViewport.labelView(terrain);
+          if (!labelView && !presented && runtime) labelView = editorLabelView(runtime, terrain, camera, container);
         }
+        labelLayer.style.display = labelView ? "" : "none";
+        if (labelView) projectLabels(anchors, labelDivsRef.current, labelView);
       }
       if (pointer && (displayed?.gpu !== !!presented?.submitted || !hoverFrameCurrent())) clearHover();
       const viewChanged = pointer && (layoutChanged || displayed?.frame.dimensions !== viewport.current.dimensions ||
@@ -1998,6 +2037,7 @@ export function Viewport3D({ preference, onBackend }: {
       cameraRef.current = null;
       viewStore.resolve = null;
       viewStore.cameraTransform = null;
+      gridLabels?.dispose();
       terrainViewport.dispose();
       terrainSurface.remove();
       if (import.meta.env.DEV) Reflect.deleteProperty(window, "forge3dViewportDiagnostics");
@@ -2097,10 +2137,10 @@ export function Viewport3D({ preference, onBackend }: {
       sky.dispose();
     }
 
-    const grid = new THREE.GridHelper(20, 40, 0x2a3238, 0x1b2024);
+    const grid = new THREE.GridHelper(MODELLING_GRID_SIZE, MODELLING_GRID_DIVISIONS, MODELLING_GRID_CENTRE, MODELLING_GRID_LINE);
     const gridMaterial = grid.material as THREE.Material;
     gridMaterial.transparent = true;
-    gridMaterial.opacity = 0.85;
+    gridMaterial.opacity = GRID_OPACITY;
     scene.add(grid);
 
     const axes = new THREE.AxesHelper(1.1);
@@ -2111,7 +2151,6 @@ export function Viewport3D({ preference, onBackend }: {
     overlay.name = "cartography-overlay";
     overlay.userData.owned = true;
     scene.add(overlay);
-    const labelLayer = labelLayerRef.current;
 
     const gl = renderer.getContext();
     const runtime: Runtime = {
@@ -2134,7 +2173,6 @@ export function Viewport3D({ preference, onBackend }: {
       environmentBackground: null,
       pmrem,
       overlay,
-      labelLayer,
       lineMaterials: [],
       shadowKey: "",
       glStep: 0,
@@ -2225,12 +2263,8 @@ export function Viewport3D({ preference, onBackend }: {
 
     const update = () => {
       const moved = orbit.enabled && !orbitAwaitingGesture.current && !gizmo.dragging && orbit.update();
-      // Cartography labels ride the projection: cheap per frame, and the
-      // occlusion pass (a ray per anchor against the terrain) only runs
-      // when the camera actually moved.
       runtime.overlay.visible = viewportModeRef.current !== "rendered" && viewport.current.terrains.size > 0;
-      const hasOverlay = runtime.overlay.children.length > 0 || anchorsRef.current.length > 0;
-      const surfaceId = runtime.overlay.visible && hasOverlay && mapRef.current?.terrain.request.objectId;
+      const surfaceId = runtime.overlay.visible && runtime.overlay.children.length > 0 && mapRef.current?.terrain.request.objectId;
       const terrainGroup = surfaceId ? runtime.objects.get(surfaceId) : undefined;
       if (terrainGroup) {
         // The overlay and terrain group are siblings. Follow live gizmo edits
@@ -2240,64 +2274,13 @@ export function Viewport3D({ preference, onBackend }: {
           terrainGroup.updateMatrixWorld(true);
           runtime.overlay.matrix.copy(terrainGroup.matrix);
           runtime.overlay.updateMatrixWorld(true);
-          anchorsVersionRef.current++;
           runtime.needsRender = true;
         }
       }
-      const labelLayerEl = runtime.labelLayer;
-      if (labelLayerEl) {
-        if (runtime.overlay.visible && anchorsRef.current.length > 0) {
-          const width = container.clientWidth;
-          const height = container.clientHeight;
-          const cameraMoved =
-            Math.abs(camera.position.x - occlusionCameraRef.current.x) > 1e-4 ||
-            Math.abs(camera.position.y - occlusionCameraRef.current.y) > 1e-4 ||
-            Math.abs(camera.position.z - occlusionCameraRef.current.z) > 1e-4 ||
-            Math.abs(camera.quaternion.x - occlusionQuatRef.current.x) > 1e-4 ||
-            Math.abs(camera.quaternion.y - occlusionQuatRef.current.y) > 1e-4 ||
-            Math.abs(camera.quaternion.z - occlusionQuatRef.current.z) > 1e-4 ||
-            Math.abs(camera.quaternion.w - occlusionQuatRef.current.w) > 1e-4 ||
-            anchorsVersionRef.current !== occlusionVersionRef.current;
-          if (cameraMoved) {
-            let terrainMesh: THREE.Mesh | undefined;
-            for (const child of terrainGroup?.children ?? []) {
-              if ((child as THREE.Mesh).isMesh) {
-                terrainMesh = child as THREE.Mesh;
-                break;
-              }
-            }
-            const ray = new THREE.Raycaster();
-            for (const anchor of anchorsRef.current) {
-              if (!terrainMesh) {
-                anchor.occluded = false;
-                continue;
-              }
-              const direction = anchor.local.clone().applyMatrix4(runtime.overlay.matrixWorld).sub(camera.position);
-              const distance = direction.length();
-              ray.set(camera.position, direction.normalize());
-              ray.far = distance - 0.05;
-              anchor.occluded = ray.intersectObject(terrainMesh, false).length > 0;
-            }
-            occlusionCameraRef.current.copy(camera.position);
-            occlusionQuatRef.current.copy(camera.quaternion);
-            occlusionVersionRef.current = anchorsVersionRef.current;
-          }
-          labelLayerEl.style.display = "";
-          projectLabels(anchorsRef.current, labelDivsRef.current, runtime.overlay.matrixWorld, camera, width, height);
-        } else {
-          labelLayerEl.style.display = "none";
-        }
-      }
       const mapGrid = mapGridRef.current;
-      if (mapGrid) {
-        if (!mapGrid.attachedTo(runtime.scene)) {
-          mapGrid.dispose();
-          mapGridRef.current = null;
-          setMapGridInterval(null);
-        } else {
-          mapGrid.setVisible(mapGridOnRef.current && viewportModeRef.current !== "rendered");
-          mapGrid.update(camera, container.clientWidth, container.clientHeight);
-        }
+      if (mapGrid && !mapGrid.attachedTo(runtime.scene)) {
+        mapGrid.dispose();
+        mapGridRef.current = null;
       }
       for (const helper of runtime.helpers) helper.update();
       return moved;
@@ -2354,7 +2337,13 @@ export function Viewport3D({ preference, onBackend }: {
       }
       if (!accepted.size || (frame && !depthTerrain)) {
         runtime.overlay.visible = false;
-        if (runtime.labelLayer) runtime.labelLayer.style.display = "none";
+      }
+      grid.visible = !frame && modellingGridVisible(viewport.current);
+      const mapGrid = mapGridRef.current;
+      mapGrid?.setVisible(!frame && mapGridOnRef.current && viewportModeRef.current !== "rendered");
+      if (mapGrid && !frame) {
+        drawCamera.updateMatrixWorld();
+        mapGrid.update(drawCamera, container.clientWidth, container.clientHeight);
       }
       if (frame?.submitted) {
         // Retain depth for editor helpers and gizmos over WebGPU-owned surfaces.
@@ -2636,29 +2625,14 @@ export function Viewport3D({ preference, onBackend }: {
             setProblem(null);
             mapGridRef.current?.dispose();
             mapGridRef.current = null;
-            setMapGridInterval(null);
-            const metresPerUnit = preview.spanMetresPerUnit ?? null;
             const gridHost = containerRef.current;
-            // A metre grid needs a known ground scale. Metre CRSs keep their
-            // real eastings and northings; other units (US feet, …) get true
-            // metres from the south-west corner instead of relabelled feet;
-            // unknown scale (no CRS, unnamed CRS) gets no ruler at all.
-            const frame =
-              metresPerUnit === null
-                ? null
-                : metresPerUnit === 1
-                  ? mapFrame(preview.originXz, preview.spanXz)
-                  : mapFrame(
-                      [0, 0],
-                      [preview.spanXz[0] * metresPerUnit, preview.spanXz[1] * metresPerUnit],
-                    );
+            const frame = terrainMapFrame(preview);
             if (gridHost && frame) {
-              const handle = buildMapGrid(mesh, frame, gridHost);
+              const handle = buildMapGrid(mesh, frame, gridHost, preview.spanMetresPerUnit ?? 1);
               handle.setVisible(
                 mapGridOnRef.current && viewportModeRef.current !== "rendered",
               );
               mapGridRef.current = handle;
-              setMapGridInterval(handle.interval);
             }
             applyTerrainShading(mesh, viewportModeRef.current === "solid", stateRef.current?.project.viewport.hillshade ?? true);
             runtime.needsRender = true;
@@ -2733,13 +2707,6 @@ export function Viewport3D({ preference, onBackend }: {
     // engine's 1.35.
     runtime.renderer.toneMappingExposure = rig.exposure;
     applyShadowRig(runtime, rig);
-
-    // The modelling grid is a reference for an empty, unitless scene. A
-    // terrain is its own ground and carries real units, so the grid stays
-    // off whenever one is loaded (the toggle still governs empty scenes).
-    runtime.grid.visible =
-      project.viewport.gridVisible &&
-      !project.scene.objects.some((object) => object.kind.type === "terrain");
 
     runtime.syncedObjects = objects;
     runtime.needsRender = true;
@@ -2899,8 +2866,7 @@ export function Viewport3D({ preference, onBackend }: {
             for (const [index, annotation] of geometry.labels.entries()) {
               anchors.push({ id: `${layer.id}:g${index}`, text: annotation.text,
                 className: `cartography-label--graticule cartography-label--${annotation.kind}`, ...ink,
-                fontSizePx: 12, local: new THREE.Vector3(...anchorWorld(preview, spanXz, zScale, annotation.u, annotation.v)),
-                occluded: false });
+                fontSizePx: 12, local: new THREE.Vector3(...anchorWorld(preview, spanXz, zScale, annotation.u, annotation.v)) });
             }
           }
         } catch (cause) {
@@ -2966,7 +2932,6 @@ export function Viewport3D({ preference, onBackend }: {
               local: new THREE.Vector3(
                 ...anchorWorld(preview, spanXz, zScale, point.u, point.v),
               ),
-              occluded: false,
             });
           }
         } catch (cause) {
@@ -2975,7 +2940,6 @@ export function Viewport3D({ preference, onBackend }: {
         }
       }
       anchorsRef.current = anchors;
-      anchorsVersionRef.current += 1;
       if (labelLayerRef.current) {
         labelDivsRef.current = rebuildCartographyLabels(labelLayerRef.current, anchors);
       }
@@ -3067,7 +3031,8 @@ export function Viewport3D({ preference, onBackend }: {
   type RenderScale = "1" | "2" | "4" | "project" | "dem";
   const [renderScale, setRenderScale] = useState<RenderScale>("1");
 
-  const sourceTerrain = mode === "rendered" ? visibleTerrain : admittedTerrain ?? visibleTerrain;
+  const projectTerrain = scene?.objects.find(object => object.kind.type === "terrain");
+  const sourceTerrain = mode === "rendered" ? visibleTerrain : admittedTerrain ?? visibleTerrain ?? projectTerrain;
   const terrainKind = sourceTerrain?.kind.type === "terrain" ? sourceTerrain.kind : null;
   const demDims = terrainKind?.dimensions ?? null;
   const terrainSource = terrainKind
@@ -3334,7 +3299,7 @@ export function Viewport3D({ preference, onBackend }: {
   return (
     <div className="viewport" ref={containerRef}>
       <canvas ref={canvasRef} className="viewport-canvas" />
-      <div ref={labelLayerRef} className="viewport-cartography" aria-hidden="true" />
+      <div ref={labelLayerRef} className="viewport-cartography" hidden={mode === "rendered"} aria-hidden="true" />
       <div className="world-x-handle" hidden>
         <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
           aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight"
@@ -3487,8 +3452,6 @@ export function Viewport3D({ preference, onBackend }: {
                 } catch {
                   // Storage disabled: the toggle still works for this session.
                 }
-                const runtime = runtimeRef.current;
-                if (runtime) runtime.needsRender = true;
               }}
             >
               <span className="map-grid-toggle__label">GRID</span>

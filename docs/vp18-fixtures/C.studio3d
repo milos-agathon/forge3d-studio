@@ -1,0 +1,285 @@
+{
+  "format": "studio3d",
+  "schemaVersion": 4,
+  "id": "8618a000-0000-4000-8000-000000000003",
+  "name": "VP-18 C \u00b7 Translated scale-2 DEM",
+  "createdUnixMs": 1796389200000,
+  "updatedUnixMs": 1796389200000,
+  "scene": {
+    "id": "8618a000-0000-4000-8000-000000000023",
+    "name": "Saved terrain",
+    "objects": [
+      {
+        "id": "8618a000-0000-4000-8000-000000000014",
+        "name": "Control DEM",
+        "parent": null,
+        "transform": {
+          "translation": {
+            "x": 2.5,
+            "y": 1.25,
+            "z": -1.5
+          },
+          "rotationDeg": {
+            "x": 0,
+            "y": 0,
+            "z": 0
+          },
+          "scale": {
+            "x": 2,
+            "y": 2,
+            "z": 2
+          }
+        },
+        "visible": true,
+        "locked": false,
+        "kind": {
+          "type": "terrain",
+          "asset": "8618a000-0000-4000-8000-000000000033",
+          "zScale": 1,
+          "albedo": null,
+          "dimensions": [
+            96,
+            96
+          ],
+          "worldOriginXz": [
+            400000,
+            -4100000
+          ],
+          "worldSpanXz": [
+            48,
+            32
+          ],
+          "spanMetresPerUnit": 1,
+          "elevationRange": [
+            300,
+            320
+          ]
+        }
+      },
+      {
+        "id": "8618a000-0000-4000-8000-000000000063",
+        "name": "Above terrain",
+        "parent": null,
+        "transform": {
+          "translation": {
+            "x": 0,
+            "y": 3,
+            "z": -3
+          },
+          "rotationDeg": {
+            "x": 0,
+            "y": 0,
+            "z": 0
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        },
+        "visible": true,
+        "locked": false,
+        "kind": {
+          "type": "mesh",
+          "source": {
+            "type": "primitive",
+            "primitive": {
+              "type": "cube",
+              "size": 2
+            }
+          },
+          "material": {
+            "baseColor": [
+              1,
+              0,
+              1
+            ],
+            "roughness": 0.8,
+            "metallic": 0,
+            "texture": null
+          }
+        }
+      },
+      {
+        "id": "8618a000-0000-4000-8000-000000000073",
+        "name": "Below terrain",
+        "parent": null,
+        "transform": {
+          "translation": {
+            "x": 8,
+            "y": -1.5,
+            "z": 1
+          },
+          "rotationDeg": {
+            "x": 0,
+            "y": 0,
+            "z": 0
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        },
+        "visible": true,
+        "locked": false,
+        "kind": {
+          "type": "mesh",
+          "source": {
+            "type": "primitive",
+            "primitive": {
+              "type": "cube",
+              "size": 2
+            }
+          },
+          "material": {
+            "baseColor": [
+              1,
+              0,
+              1
+            ],
+            "roughness": 0.8,
+            "metallic": 0,
+            "texture": null
+          }
+        }
+      },
+      {
+        "id": "8618a000-0000-4000-8000-000000000043",
+        "name": "Camera",
+        "parent": null,
+        "transform": {
+          "translation": {
+            "x": 13,
+            "y": 36,
+            "z": 32
+          },
+          "rotationDeg": {
+            "x": -42,
+            "y": 25,
+            "z": 0
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "visible": false,
+        "locked": false,
+        "kind": {
+          "type": "camera",
+          "fovDeg": 45,
+          "near": 0.1,
+          "far": 1000
+        }
+      },
+      {
+        "id": "8618a000-0000-4000-8000-000000000053",
+        "name": "Sun",
+        "parent": null,
+        "transform": {
+          "translation": {
+            "x": 12,
+            "y": 10,
+            "z": 6
+          },
+          "rotationDeg": {
+            "x": -50,
+            "y": 30,
+            "z": 0
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "visible": false,
+        "locked": false,
+        "kind": {
+          "type": "light",
+          "kind": "directional",
+          "color": [
+            1,
+            0.97,
+            0.92
+          ],
+          "intensity": 3
+        }
+      }
+    ],
+    "activeCamera": "8618a000-0000-4000-8000-000000000043"
+  },
+  "assets": [
+    {
+      "id": "8618a000-0000-4000-8000-000000000033",
+      "name": "control.tif",
+      "path": "control.tif",
+      "kind": "dem",
+      "byteSize": 773
+    },
+    {
+      "id": "8618a000-0000-4000-8000-000000000034",
+      "name": "survey.geojson",
+      "path": "survey.geojson",
+      "kind": "vector",
+      "byteSize": 533
+    }
+  ],
+  "selection": [],
+  "workspace": "studio",
+  "viewport": {
+    "mode": "solid",
+    "gridVisible": false,
+    "hillshade": false
+  },
+  "render": {
+    "width": 794,
+    "height": 727,
+    "exposure": 1.35,
+    "shadows": false,
+    "ambientOcclusion": false,
+    "sunVisibility": false,
+    "sky": false,
+    "iblIntensity": 1,
+    "environment": null
+  },
+  "timeline": {
+    "frameRate": 24,
+    "length": 96,
+    "currentFrame": 0,
+    "tracks": []
+  },
+  "cartography": [
+    {
+      "id": "8618a000-0000-4000-8000-000000000083",
+      "name": "Survey line",
+      "visible": false,
+      "type": "vector",
+      "asset": "8618a000-0000-4000-8000-000000000034",
+      "colour": [
+        0.1,
+        0.65,
+        0.8,
+        1
+      ],
+      "widthPx": 2
+    },
+    {
+      "id": "8618a000-0000-4000-8000-000000000093",
+      "name": "Survey labels",
+      "visible": false,
+      "type": "labels",
+      "source": "8618a000-0000-4000-8000-000000000083",
+      "field": "name",
+      "colour": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "sizePx": 13
+    }
+  ]
+}

@@ -1,5 +1,6 @@
-import type { Asset, Project, SceneObject, TerrainPreview, ViewportMode } from "../bridge/types";
+import type { Asset, Project, SceneObject, TerrainCompatibilityReason, TerrainPreview, ViewportMode } from "../bridge/types";
 import { topImagery, topRamp } from "../state/cartography.ts";
+import { terrainCompatibilityMessages } from "../state/terrainCompatibility.ts";
 import { isRemoteDemPath } from "../state/terrainLadder.ts";
 export { sceneObjectVisibility } from "./forge3dWebMapping.ts";
 import { sceneObjectVisibility, viewportPose, chooseViewportBackend, studioToRuntime, supportsTransform, terrainGroundSpan, terrainHeightOrigin, type BackendState, type RendererPreference, type Triple } from "./forge3dWebMapping.ts";
@@ -59,6 +60,7 @@ export interface ViewportDimensions {
 export interface ViewportFrame {
   projectId: string | null;
   projectGeneration: number;
+  terrainCompatibility?: TerrainCompatibilityReason;
   objects: readonly ViewportObject[];
   assets: readonly Asset[];
   settings: ViewportProjectSettings;
@@ -69,13 +71,13 @@ export interface ViewportFrame {
 
 interface ViewportProjectSettings {
   mode: ViewportMode;
+  gridVisible: boolean;
   hasHdri: boolean;
   hillshade: boolean;
   sunShadows: boolean;
   terrainSunShadows: boolean;
   imageryAsset: string | null;
   elevationRamp: boolean;
-  editorCartography: boolean;
   studioSkyIntensity: number;
   iblIntensity: number;
   sun: LightingSun | null;
@@ -84,15 +86,18 @@ interface ViewportProjectSettings {
 
 function viewportProjectSettings(project: Project | null, objects: ViewportObject[] = []): ViewportProjectSettings {
   const hasHdri = project?.render.environment != null;
-  return { mode: project?.viewport.mode ?? "solid", hasHdri, hillshade: project?.viewport.hillshade ?? true,
+  return { mode: project?.viewport.mode ?? "solid", gridVisible: project?.viewport.gridVisible ?? false,
+    hasHdri, hillshade: project?.viewport.hillshade ?? true,
     sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
     imageryAsset: topImagery(project)?.asset ?? null,
     elevationRamp: !!topRamp(project),
-    editorCartography: project?.cartography?.some(layer => layer.visible &&
-      layer.type === "labels") ?? false,
     studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
     iblIntensity: project?.render.iblIntensity ?? 0,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
+}
+
+export function modellingGridVisible({ settings, objects }: ViewportFrame) {
+  return settings.gridVisible && !objects.some(({ kind }) => kind.type === "terrain");
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,
@@ -104,13 +109,16 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
   const { mode, hasHdri, sunShadows, terrainSunShadows } = frame.settings;
+  if (frame.terrainCompatibility && mode !== "rendered") {
+    return { backend: "three" as const, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
+      object, terrain, objects: [] };
+  }
   const choice = chooseViewportBackend({ ...capabilities, preference, mode, hasHdri,
     terrainCount: terrains.length,
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
     terrainShadows: terrainSunShadows || (sunShadows && !sunShadowsDisabled) });
   const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
-  const terrainNeedsEditor = object && (frame.settings.editorCartography ||
-    (mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp)));
+  const terrainNeedsEditor = object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp);
   const gpuMeshes = choice.backend === "forge3d-web" && !terrainNeedsEditor && !(editorAvailable && sunShadows && !sunShadowsDisabled)
     ? meshes.filter(({ kind }) => kind.type === "mesh" &&
         (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture))) : [];
@@ -118,8 +126,7 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
     ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
   if (choice.backend === "forge3d-web" && editorAvailable === false) {
     const editorReason = meshes.length > gpuMeshes.length ? "Mesh objects"
-      : object && frame.settings.editorCartography ? "Cartographic layers"
-      : object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp) ? "Terrain material layers"
+      : terrainNeedsEditor ? "Terrain material layers"
       : null;
     if (editorReason) return { backend: "three" as const, reason: editorReason + " require three.js", object, terrain, objects: [] as ViewportObject[] };
   }
@@ -242,7 +249,7 @@ export class ViewportModel {
   get current(): ViewportFrame { return this.frame; }
 
   setProject(project: Project | null, projectGeneration: number, cameraView: boolean, assetGenerations?: ReadonlyMap<string, number>,
-    visibility = sceneObjectVisibility(project?.scene.objects)) {
+    visibility = sceneObjectVisibility(project?.scene.objects), terrainCompatibility?: TerrainCompatibilityReason) {
     const projectId = project?.id ?? null;
     const assets = project?.assets ?? [];
     const byId = new Map(assets.map(asset => [asset.id, asset]));
@@ -265,7 +272,8 @@ export class ViewportModel {
       }
     }
     const terrains = new Map([...this.frame.terrains].filter(([id]) => this.requests.has(id)));
-    this.frame = { ...this.frame, projectId, projectGeneration, objects, assets, settings: viewportProjectSettings(project, objects), terrains };
+    this.frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets,
+      settings: viewportProjectSettings(project, objects), terrains };
   }
 
   setCamera(camera: ViewportCamera) {

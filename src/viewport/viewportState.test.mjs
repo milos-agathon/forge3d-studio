@@ -14,7 +14,7 @@ import {
   cameraInput, runtimeToStudio, studioToRuntime, terrainInput, terrainSamplePoint, terrainTransform,
 } from "./forge3dWebMapping.ts";
 import {
-  assetRevision, boundedTerrainResolution, cameraTarget, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
+  assetRevision, boundedTerrainResolution, cameraTarget, modellingGridVisible, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
   viewportDimensions, ViewportModel, viewportTerrainBackend,
 } from "./viewportState.ts";
 
@@ -50,6 +50,23 @@ function nearPoint(actual, expected) {
   assert.equal(actual.length, 3);
   actual.forEach((value, axis) => near(value, expected[axis]));
 }
+
+test("the modelling grid obeys the project setting and all authored terrains count", () => {
+  const project = structuredClone(bryce);
+  const terrain = project.scene.objects.find(object => object.kind.type === "terrain");
+  terrain.visible = false;
+  project.viewport.gridVisible = true;
+  const model = new ViewportModel(project);
+  assert.equal(model.current.settings.gridVisible, true);
+  assert.equal(modellingGridVisible(model.current), false);
+  project.scene.objects = [meshObject];
+  model.setProject(project, 1, false);
+  assert.equal(modellingGridVisible(model.current), true);
+  project.viewport.gridVisible = false;
+  model.setProject(project, 1, false);
+  assert.equal(model.current.settings.gridVisible, false);
+  assert.equal(modellingGridVisible(model.current), false);
+});
 
 test("cursor lifetime follows the admitted DEM and its placement across scene snapshots", () => {
   const project = structuredClone(bryce), model = new ViewportModel(project, 1);
@@ -225,6 +242,27 @@ test("a failed sibling DEM does not disqualify the admitted terrain from WebGPU"
   assert.equal(choose(new Map(), false).reason, "Multiple visible terrains");
 });
 
+test("saved terrain compatibility takes effect before submission and preserves native Rendered", () => {
+  const project = structuredClone(bryce);
+  project.render.environment = null;
+  project.render.shadows = project.render.sunVisibility = false;
+  const model = new ViewportModel();
+  const device = { gpu: true, editorAvailable: false, failedTerrains: new Map([[terrainObject.id, "pending relink"]]) };
+  for (const [policy, reason] of [["multipleTerrains", "Multiple visible terrains"], ["terrainTransform", "Terrain transform"]]) {
+    for (const mode of ["solid", "material", "rendered"]) {
+      project.viewport.mode = mode;
+      model.setProject(project, 1, false, undefined, undefined, policy);
+      const result = viewportTerrainBackend(model.current, "forge3d-web", device);
+      assert.equal(result.backend, mode === "rendered" ? "native" : "three");
+      assert.equal(result.reason, mode === "rendered" ? "Rendered mode" : reason);
+      assert.deepEqual(result.objects, []);
+    }
+  }
+  project.viewport.mode = "material";
+  model.setProject(project, 2, false);
+  assert.equal(viewportTerrainBackend(model.current, "auto", { gpu: true }).backend, "forge3d-web");
+});
+
 test("untextured primitives share the terrain backend and keep their UUIDs without a DEM", () => {
   const model = new ViewportModel();
   const choose = (objects, editorAvailable, layers = []) => {
@@ -245,6 +283,13 @@ test("untextured primitives share the terrain backend and keep their UUIDs witho
   assert.equal(choose([meshObject, duplicate], false).backend, "forge3d-web");
   assert.deepEqual(choose([meshObject, duplicate], true).objects.map(o => o.id), [meshObject.id, duplicate.id]);
   assert.equal(choose([{ ...meshObject, visible: false }], false).objects.length, 0);
+  const labels = [{ type: "labels", visible: true }];
+  assert.equal(choose([meshObject, terrainObject], false, labels).backend, "forge3d-web");
+  assert.equal(choose([meshObject, terrainObject], true, labels).objects[0].id, meshObject.id);
+  const polygon = [{ type: "polygon", visible: true }];
+  const cartography = choose([meshObject, terrainObject], false, [...polygon, ...labels]);
+  assert.equal(cartography.backend, "forge3d-web");
+  assert.equal(cartography.objects[0].id, meshObject.id);
   const imagery = [{ type: "imagery", visible: true, asset: "photo" }];
   assert.equal(choose([meshObject, terrainObject], true, imagery).objects.length, 0);
   assert.equal(choose([meshObject, terrainObject], false, imagery).backend, "three");

@@ -6,7 +6,7 @@ import shader from "./mapPresentation.wgsl?raw";
 // The pin has no public accessor for its intermediate attachments. Observe
 // calls on this canvas's device only during a synchronous render. Restore the
 // original device methods before yielding control to the browser.
-function during<T extends object, K extends keyof T, R>(target: T, name: K,
+export function during<T extends object, K extends keyof T, R>(target: T, name: K,
   implementation: T[K], action: () => R): R {
   const original = Object.getOwnPropertyDescriptor(target, name);
   Object.defineProperty(target, name, { configurable: true, value: implementation });
