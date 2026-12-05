@@ -68,6 +68,32 @@ test("the modelling grid obeys the project setting and all authored terrains cou
   assert.equal(modellingGridVisible(model.current), false);
 });
 
+test("the visible terrain appearance and its asset revision are available without the editor", () => {
+  const project = structuredClone(bryce);
+  const imagery = project.assets.find(asset => asset.id === terrainObject.kind.overlay.asset);
+  project.scene.objects.push(meshObject);
+  project.viewport.mode = "material";
+  Object.assign(project.render, { environment: null, shadows: false, sunVisibility: false });
+  project.cartography = [
+    { type: "imagery", asset: imagery.id, visible: true },
+    { type: "elevationRamp", colormap: "terrain", visible: true },
+    { type: "imagery", asset: "hidden", visible: false },
+    { type: "elevationRamp", colormap: "viridis", strength: 0.25, visible: true },
+  ];
+  const model = new ViewportModel(project, 1);
+  const { settings } = model.current;
+  assert.deepEqual(settings.imagery, { asset: imagery, revision: assetRevision(imagery) });
+  assert.deepEqual(settings.elevationRamp, { colormap: "viridis", strength: 0.25 });
+  const choice = viewportTerrainBackend(model.current, "auto", { gpu: true, editorAvailable: false });
+  assert.equal(choice.backend, "forge3d-web");
+  assert.ok(choice.objects.some(object => object.id === meshObject.id));
+  model.setProject(project, 1, false, new Map([[imagery.id, 2]]));
+  assert.equal(model.current.settings.imagery.revision, assetRevision(imagery, 2));
+  project.cartography[0].visible = false;
+  model.setProject(project, 1, false);
+  assert.equal(model.current.settings.imagery, null);
+});
+
 test("cursor lifetime follows the admitted DEM and its placement across scene snapshots", () => {
   const project = structuredClone(bryce), model = new ViewportModel(project, 1);
   const dem = project.scene.objects[0];
@@ -290,9 +316,12 @@ test("untextured primitives share the terrain backend and keep their UUIDs witho
   const cartography = choose([meshObject, terrainObject], false, [...polygon, ...labels]);
   assert.equal(cartography.backend, "forge3d-web");
   assert.equal(cartography.objects[0].id, meshObject.id);
-  const imagery = [{ type: "imagery", visible: true, asset: "photo" }];
-  assert.equal(choose([meshObject, terrainObject], true, imagery).objects.length, 0);
-  assert.equal(choose([meshObject, terrainObject], false, imagery).backend, "three");
+  const imagery = [{ type: "imagery", visible: true, asset: terrainObject.kind.overlay.asset }];
+  for (const editor of [false, true]) {
+    const result = choose([meshObject, terrainObject], editor, imagery);
+    assert.equal(result.backend, "forge3d-web");
+    assert.equal(result.objects[0].id, meshObject.id);
+  }
 });
 
 function submittedCube(pose, placement, parent) {

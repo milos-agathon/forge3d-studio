@@ -4,7 +4,9 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
 import { buildObjects, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
-import { loadAssetScene } from "./assets";
+import { base64ToArrayBuffer, loadAssetScene } from "./assets";
+import { bridge } from "../bridge/env";
+import type { RampStop } from "./colormap";
 import { importedPrimitives, type ImportedPrimitive } from "./gltfPrimitives";
 import { MaterialHelpers } from "./materialHelpers";
 import { MapPresentation, uploadCompactMap, type MapLayers, type MapScratch } from "./mapPresentation";
@@ -12,17 +14,22 @@ import { MODELLING_GRID_DIVISIONS, MODELLING_GRID_SIZE, nearMapEdges, terrainMap
 import { terrainGridArtwork, ViewportGrid, type GridDraw, type TerrainGridArtwork } from "./viewportGrid";
 import * as THREE from "three";
 import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage } from "@forge3d/web";
-import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, imageryOverlays, queryTerrainDataset, runtimeToStudio, terrainInput, terrainTransform,
+import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, queryTerrainDataset, runtimeToStudio, terrainInput, terrainOverlays, terrainTransform,
   type RendererPreference, type TerrainTransform } from "./forge3dWebMapping";
 import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainOccludes, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
 import { hillshadePixels } from "./hillshade";
 import { cameraTarget, modellingGridVisible, validateTerrainPreview, viewportTerrainBackend,
-  type ViewportDimensions, type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
+  type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
-export type TerrainMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhysicalMaterial>;
-export type TerrainPresentation = { submitted: false } | { submitted: true; terrain?: TerrainMesh; objectIds: string[]; editorMapStrokes: boolean;
+export type TerrainPresentation = { submitted: false } | { submitted: true; terrain?: ViewportTerrain; objectIds: string[]; editorMapStrokes: boolean;
   mixedMap?: MixedMapFrame };
 interface DrapeLevel { image?: TerrainMaterialImage; error?: string }
+interface DrapeSource {
+  revision: string;
+  levels: Map<number, DrapeLevel>;
+  presented?: { image: TerrainMaterialImage; level: number };
+}
+interface RampRequest { colormap: string; stops?: RampStop[]; error?: string }
 interface PresentedAppearance {
   skyIntensity: number;
   mapDisplayBytes?: number;
@@ -65,10 +72,9 @@ interface View {
 
 interface UploadedTerrain {
   terrain: ViewportTerrain;
-  mesh?: TerrainMesh;
-  map?: THREE.Texture | null;
-  ramp?: boolean;
-  hillshade: boolean;
+  image?: TerrainMaterialImage;
+  ramp?: { stops: RampStop[]; strength: number };
+  hillshade?: Uint8Array;
   dataset: TerrainDataset;
   heightRange: [number,number];
   mapGrid?: TerrainGridArtwork;
@@ -393,8 +399,8 @@ export class ForgeTerrainViewport {
   private appliedSkyScope = false;
   private toneMapExposure?: number;
   private background?: THREE.Color;
-  private drapes = new WeakMap<THREE.Texture, Map<number, DrapeLevel>>();
-  private uploadedImage?: TerrainMaterialImage;
+  private drape?: DrapeSource;
+  private ramp?: RampRequest;
   private verifyUpload = false;
   private admittedRead?: { heights?: Float32Array; error?: Error };
   private center = new THREE.Vector3();
@@ -415,7 +421,8 @@ export class ForgeTerrainViewport {
   constructor(private canvas: HTMLCanvasElement, private skyPixels: RgbeImage, private invalidate: () => void,
     private onStatus: (value: string, problem?: string) => void,
     private onAdmittedGrid: (source: ViewportTerrain, resolution: number, heights: Float32Array, owner: ViewportReadback) => void,
-    private editorCoversMap: (pixel: Pixel, frame: ViewportFrame, depth?: number) => boolean) {}
+    private editorCoversMap: (pixel: Pixel, frame: ViewportFrame, depth?: number) => boolean,
+    private loadColormapStops: (colormap: string) => Promise<RampStop[]>) {}
 
   private report(value: string, problem?: string) {
     if (this.status !== value || this.problem !== problem) {
@@ -467,7 +474,8 @@ export class ForgeTerrainViewport {
     this.objects = this.icons = this.display = undefined;
     this.objectsKey = this.boxKey = undefined;
     this.boxes.clear();
-    this.uploadedImage = undefined;
+    this.drape = undefined;
+    this.ramp = undefined;
     this.presentedAppearance = undefined;
     this.verifyUpload = false;
     this.admittedRead = undefined;
@@ -572,49 +580,71 @@ export class ForgeTerrainViewport {
       .finally(() => { if (this.mounted) this.invalidate(); });
   }
 
-  private drapeLevel(camera: THREE.PerspectiveCamera, { width, height }: ViewportDimensions,
-    mesh: TerrainMesh, image: HTMLImageElement) {
+  private drapeLevel(camera: THREE.PerspectiveCamera, width: number, height: number,
+    terrain: ViewportTerrain, placement: TerrainTransform, image: TerrainMaterialImage) {
     // The overlay shader samples level zero. Estimate minification at the terrain
     // centre and use a filtered source level, retaining full detail on zoom.
-    if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
-    mesh.updateWorldMatrix(true, false);
     camera.updateWorldMatrix(true, false);
-    const center = this.center.copy(mesh.geometry.boundingSphere!.center);
+    const relief = (terrain.preview.maxElevation - terrain.preview.minElevation) * terrain.zScale;
+    const center = this.center.fromArray(placement.translation);
+    center.y += relief * placement.scale * 0.5;
     const right = this.across.copy(center);
     const down = this.down.copy(center);
-    right.x += 1 / image.naturalWidth;
-    down.z += 1 / image.naturalHeight;
-    for (const p of [center, right, down]) p.applyMatrix4(mesh.matrixWorld).project(camera);
+    right.x += 2 * placement.halfSpanXz[0] / image.width;
+    down.z += 2 * placement.halfSpanXz[1] / image.height;
+    for (const p of [center, right, down]) p.project(camera);
     return imageryMipLevel((right.x - center.x) * width / 2, (right.y - center.y) * height / 2,
       (down.x - center.x) * width / 2, (down.y - center.y) * height / 2,
-      Math.max(image.naturalWidth, image.naturalHeight));
+      Math.max(image.width, image.height));
   }
 
-  private prepareDrape(texture: THREE.Texture<HTMLImageElement>, level: number) {
-    const entry: DrapeLevel = {};
-    let levels = this.drapes.get(texture);
-    if (!levels) {
-      levels = new Map();
-      this.drapes.set(texture, levels);
-    }
-    levels.set(level, entry);
-    const decode = this.module!.decodeOverlayImage;
-    const load = async () => {
-      const source = texture.image;
-      if (!level) return decode(source);
-      const bitmap = await createImageBitmap(source, {
-        resizeWidth: Math.max(1, Math.floor(source.naturalWidth / 2 ** level)),
-        resizeHeight: Math.max(1, Math.floor(source.naturalHeight / 2 ** level)), resizeQuality: "high",
-      });
-      try { return await decode(bitmap); } finally { bitmap.close(); }
-    };
-    void load().then(image => {
-      // Studio's opaque three.js material uses the PNG's RGB even at nodata
-      // texels. A transparent overlay there would reveal the base material.
+  private prepareDrape(path: string, revision: string) {
+    if (this.drape?.revision === revision) return this.drape;
+    const source: DrapeSource = { revision, levels: new Map() };
+    this.drape = source;
+    const { decodePng, decodeOverlayImage } = this.module!;
+    this.loadDrapeLevel(source, 0, async () => {
+      const { base64 } = await bridge.rasterPreview(path, 2048);
+      if (this.drape !== source) return;
+      // Decode straight RGBA to retain the PNG's row order and RGB under nodata alpha.
+      const image = await decodeOverlayImage(decodePng(new Uint8Array(base64ToArrayBuffer(base64))));
       for (let i = 3; i < image.data.length; i += 4) image.data[i] = 255;
-      entry.image = image;
+      return image;
+    });
+    return source;
+  }
+
+  private loadDrapeLevel(source: DrapeSource, level: number, load: () => Promise<TerrainMaterialImage | undefined>) {
+    const entry: DrapeLevel = {};
+    source.levels.set(level, entry);
+    void load().then(image => {
+      if (this.drape === source) entry.image = image;
     }).catch(error => { entry.error = `Imagery unavailable · ${viewportErrorReason(error)}`; })
-      .finally(() => { if (this.mounted) this.invalidate(); });
+      .finally(() => { if (this.mounted && this.drape === source) this.invalidate(); });
+    return entry;
+  }
+
+  private filterDrape(source: DrapeSource, full: TerrainMaterialImage, level: number) {
+    const { decodeOverlayImage } = this.module!;
+    return this.loadDrapeLevel(source, level, async () => {
+      const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(full.data), full.width, full.height), {
+        resizeWidth: Math.max(1, Math.floor(full.width / 2 ** level)),
+        resizeHeight: Math.max(1, Math.floor(full.height / 2 ** level)),
+        resizeQuality: "high", colorSpaceConversion: "none", premultiplyAlpha: "none",
+      });
+      try { return this.drape === source ? await decodeOverlayImage(bitmap) : undefined; }
+      finally { bitmap.close(); }
+    });
+  }
+
+  private prepareRamp(colormap: string) {
+    if (this.ramp?.colormap === colormap) return this.ramp;
+    const entry: RampRequest = { colormap };
+    this.ramp = entry;
+    void this.loadColormapStops(colormap).then(stops => { entry.stops = stops; },
+      error => { entry.error = `Elevation ramp unavailable · ${viewportErrorReason(error)}`; })
+      .finally(() => { if (this.mounted && this.ramp === entry) this.invalidate(); });
+    return entry;
   }
 
   sync(view: View) {
@@ -633,6 +663,8 @@ export class ForgeTerrainViewport {
       this.scope = { id: frame.projectId, generation: frame.projectGeneration, preference };
       this.hide();
     }
+    if (projectChanged || frame.settings.imagery?.revision !== this.drape?.revision) this.drape = undefined;
+    if (projectChanged || frame.settings.elevationRamp?.colormap !== this.ramp?.colormap) this.ramp = undefined;
     if (projectChanged) this.imports.clear();
     else if (this.imports.size) {
       const revisions = new Set(frame.objects.map(object => object.meshRevision));
@@ -1048,19 +1080,14 @@ export class ForgeTerrainViewport {
       return { submitted: false };
     }
 
-    const mesh = terrain && editor?.objects.get(object.id)?.children.find(
-      child => child.userData.forgeTerrain === terrain) as TerrainMesh | undefined;
     const material = settings.mode === "material";
-    const drape: THREE.Texture<HTMLImageElement> | undefined = material ? mesh?.userData.drape : undefined;
-    const level = drape && editor && mesh ? this.drapeLevel(view.projectionCamera, dimensions, mesh, drape.image) : 0;
-    const decoded = drape ? this.drapes.get(drape)?.get(level) : undefined;
     const claySky = !material && objects.some(o => o.kind.type === "mesh" && o.kind.source.type === "gltf");
     const needsSky = claySky || (material && (terrain || objects.some(o => o.kind.type === "mesh")));
     const skyIntensity = needsSky && (editor?.skyEnabled ?? true) ? settings.studioSkyIntensity : 0;
     try {
-      const appearanceError = decoded?.error ?? (skyIntensity ? this.sky?.error : undefined);
-      if (appearanceError) throw new Error(appearanceError);
+      if (skyIntensity && this.sky?.error) throw new Error(this.sky.error);
       const { width, height } = dimensions;
+      const { stretchX, stretchY, fovYDegrees } = framebufferProjection(dimensions, camera.fovYDegrees);
       // The pinned runtime creates its initial depth texture, but first
       // charges it to the memory ledger on resize. Account for it before
       // admitting fills or compositing strokes over the editor at the initial size.
@@ -1081,16 +1108,32 @@ export class ForgeTerrainViewport {
         this.canvas.style.backgroundColor = view.background.getStyle();
         this.background = view.background;
       }
-      if (drape && !decoded) this.prepareDrape(drape, level);
+      const previous = this.submitted?.terrain;
+      const placement = terrain && (previous?.upload.terrain === terrain && samePlacement(previous.transform, object)
+        ? previous.transform : terrainTransform(terrain.preview, object.translation, object.scale[0]));
+      const imagery = material && terrain ? settings.imagery : null;
+      const drape = imagery ? this.prepareDrape(imagery.asset.path, imagery.revision) : undefined;
+      const full = drape?.levels.get(0)?.image;
+      const level = terrain && placement && full ? this.drapeLevel(view.projectionCamera, width / stretchX, height / stretchY,
+        terrain, placement, full) : 0;
+      const decoded = drape?.levels.get(level) ?? (drape && full ? this.filterDrape(drape, full, level) : undefined);
+      const draped = decoded?.image ? { image: decoded.image, level } : drape?.presented;
+      const image = draped?.image;
+      const rampSettings = material && terrain && !image ? settings.elevationRamp : null;
+      const rampRequest = rampSettings ? this.prepareRamp(rampSettings.colormap) : undefined;
+      const ramp = rampSettings && rampRequest?.stops
+        ? { stops: rampRequest.stops, strength: rampSettings.strength } : undefined;
+      const shade = settings.hillshade && !image;
+      const appearanceError = decoded?.error ?? rampRequest?.error;
+      const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
+        : rampRequest && !ramp ? "Preparing elevation ramp" : undefined;
       if (skyIntensity && !this.sky) this.prepareSky();
-      const image = decoded?.image ??
-        (drape && this.uploaded?.mesh === mesh && this.uploaded?.map === drape ? this.uploadedImage : undefined);
-      const waiting = object && !terrain ? "Loading terrain" : terrain && editor && !mesh ? "Preparing terrain"
-        : drape && !image ? "Preparing imagery" : skyIntensity && !this.sky?.snapshot ? "Preparing studio sky" : undefined;
+      const waiting = object && !terrain ? "Loading terrain"
+        : skyIntensity && !this.sky?.snapshot ? "Preparing studio sky" : undefined;
       const ready = terrain?.admission
         ? `WebGPU available · ${terrain.preview.resolution} × ${terrain.preview.resolution} terrain (${terrain.admission.requestedResolution} × ${terrain.admission.requestedResolution} requested)`
         : "WebGPU available";
-      const status = `Viewport forge3d-web · ${previewError ?? waiting ?? ready}`;
+      const status = `Viewport forge3d-web · ${previewError ?? waiting ?? preparingAppearance ?? ready}`;
       if ((waiting || previewError) && this.uploaded) {
         this.hide();
         this.report(status, previewError);
@@ -1118,37 +1161,31 @@ export class ForgeTerrainViewport {
       let transform = objects.length && !terrain ? { scale: 1,
         translation: target.map(v => Math.round(v / 1024) * 1024) as typeof camera.eye } : emptyTransform;
       let presentedTerrain: SubmittedFrame["terrain"];
-      if (terrain && !waiting && !previewError) {
-        const map = mesh?.material.map;
-        const ramp = mesh?.material.vertexColors;
-        const hillshade = settings.hillshade;
-        if (terrain !== this.uploaded?.terrain || mesh !== this.uploaded.mesh || map !== this.uploaded.map ||
-            ramp !== this.uploaded.ramp || hillshade !== this.uploaded.hillshade) {
+      if (terrain && placement && !waiting && !previewError) {
+        const uploaded = this.uploaded;
+        const appearance = { drape: image, ramp };
+        if (terrain !== uploaded?.terrain) {
           validateTerrainPreview(terrain.preview, this.maxDimension, terrain.request.resolution);
-          const color = mesh?.material.color ?? view.clay;
-          const shade = mesh
-            ? !drape && map && map === mesh.userData.hillshade ? mesh.userData.hillshade.image.data : undefined
-            : hillshade ? hillshadePixels(terrain.preview) : undefined;
-          const input = terrainInput(terrain.preview, terrain.zScale, [color.r, color.g, color.b], shade,
-            { drape: image, vertexColors: ramp ? mesh?.geometry.getAttribute("color").array : undefined }, terrain.heightOrigin);
+          const hillshade = shade ? hillshadePixels(terrain.preview) : undefined;
+          const { r, g, b } = view.clay;
+          const input = terrainInput(terrain.preview, terrain.zScale, [r, g, b], hillshade, appearance, terrain.heightOrigin);
           web.setTerrain(input);
           this.admittedRead = undefined;
           const dataset = this.module!.TerrainDataset.fromArray(input);
           const heightRange = input.material!.clamp!.heightRange!;
           const mapFrame = terrainMapFrame(terrain.preview);
-          this.uploaded = { terrain, mesh, map, ramp, hillshade, dataset, heightRange,
+          this.uploaded = { terrain, image, ramp, hillshade, dataset, heightRange,
             mapGrid: mapFrame && terrainGridArtwork(mapFrame, dataset, heightRange, terrain.preview.spanMetresPerUnit ?? 1) };
           this.verifyUpload = true;
-        } else if (image && image !== this.uploadedImage) {
-          web.setTerrainOverlays(imageryOverlays(image));
+        } else if (image !== uploaded.image || ramp?.stops !== uploaded.ramp?.stops ||
+            ramp?.strength !== uploaded.ramp?.strength || shade !== !!uploaded.hillshade) {
+          const hillshade = shade ? uploaded.hillshade ?? hillshadePixels(terrain.preview) : undefined;
+          web.setTerrainOverlays(terrainOverlays(terrain.preview, hillshade, appearance) ?? { enabled: false });
+          Object.assign(uploaded, { image, ramp, hillshade });
           this.admittedRead = undefined;
           this.verifyUpload = true;
         }
-        this.uploadedImage = image;
         if (this.verifyUpload && !this.gridReady(web, terrain)) return { submitted: false };
-        const previous = this.submitted?.terrain;
-        const placement = previous && previous.upload === this.uploaded && samePlacement(previous.transform, object)
-          ? previous.transform : terrainTransform(terrain.preview, object.translation, object.scale[0]);
         transform = placement;
         presentedTerrain = { upload: this.uploaded!, transform: placement };
       }
@@ -1166,7 +1203,6 @@ export class ForgeTerrainViewport {
         web.setLighting(lights.snapshot());
         this.lightKey = key;
       }
-      const { stretchX, stretchY, fovYDegrees } = framebufferProjection(dimensions, camera.fovYDegrees);
       const input = cameraInput(camera.eye, target, camera.up, fovYDegrees,
         camera.near, camera.far, transform.translation, transform.scale);
       this.setCamera(web, input);
@@ -1235,7 +1271,6 @@ export class ForgeTerrainViewport {
         if (image) {
           const overlay = web.getTerrainOverlayReport();
           if (!overlay?.enabled || overlay.width !== image.width || overlay.height !== image.height) {
-            if (decoded) decoded.error = "Imagery resolution unavailable";
             throw new Error("Imagery resolution unavailable");
           }
         }
@@ -1260,13 +1295,15 @@ export class ForgeTerrainViewport {
         device: this.canvas.getContext("webgpu")!.getConfiguration()!.device,
         layers: packet.mixedLayers, projection: frameCamera.viewProjectionMatrix(width / height), stretchX, stretchY,
       } : undefined;
+      if (presentedTerrain && drape && draped) drape.presented = draped;
       this.presentedAppearance = { skyIntensity: this.appliedSkyIntensity,
         mapDisplayBytes: (this.mapPresentation?.allocationBytes ?? 0) + (packet?.mixedBytes ?? 0),
-        drape: image && { width: image.width, height: image.height, level, settled: image === decoded?.image } };
+        drape: presentedTerrain && draped && { width: draped.image.width, height: draped.image.height,
+          level: draped.level, settled: draped.level === level } };
       const editorMapStrokes = this.editorMapStrokes;
       const strokeStatus = editorMapStrokes ? " · Editor map strokes (GPU memory limit)" : "";
-      this.report(status + strokeStatus, previewError ?? view.failedTerrains?.values().next().value);
-      return { submitted: true, editorMapStrokes, mixedMap, terrain: presentedTerrain && mesh, objectIds: displayed.map(o => o.id) };
+      this.report(status + strokeStatus, previewError ?? appearanceError ?? view.failedTerrains?.values().next().value);
+      return { submitted: true, editorMapStrokes, mixedMap, terrain: presentedTerrain?.upload.terrain, objectIds: displayed.map(o => o.id) };
     } catch (error) {
       this.rejectDisplay(view, error);
     }

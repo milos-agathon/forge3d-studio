@@ -76,21 +76,25 @@ interface ViewportProjectSettings {
   hillshade: boolean;
   sunShadows: boolean;
   terrainSunShadows: boolean;
-  imageryAsset: string | null;
-  elevationRamp: boolean;
+  imagery: { asset: Asset; revision: string } | null;
+  elevationRamp: { colormap: string; strength: number } | null;
   studioSkyIntensity: number;
   iblIntensity: number;
   sun: LightingSun | null;
   exposure: number;
 }
 
-function viewportProjectSettings(project: Project | null, objects: ViewportObject[] = []): ViewportProjectSettings {
+function viewportProjectSettings(project: Project | null, objects: ViewportObject[] = [],
+  assetGenerations?: ReadonlyMap<string, number>): ViewportProjectSettings {
   const hasHdri = project?.render.environment != null;
+  const imagery = topImagery(project);
+  const asset = imagery && project?.assets.find(candidate => candidate.id === imagery.asset);
+  const ramp = topRamp(project);
   return { mode: project?.viewport.mode ?? "solid", gridVisible: project?.viewport.gridVisible ?? false,
     hasHdri, hillshade: project?.viewport.hillshade ?? true,
     sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
-    imageryAsset: topImagery(project)?.asset ?? null,
-    elevationRamp: !!topRamp(project),
+    imagery: asset ? { asset, revision: assetRevision(asset, assetGenerations?.get(asset.id)) } : null,
+    elevationRamp: ramp?.colormap ? { colormap: ramp.colormap, strength: ramp.strength ?? 1 } : null,
     studioSkyIntensity: hasHdri ? 0 : project?.render.iblIntensity ?? 0,
     iblIntensity: project?.render.iblIntensity ?? 0,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
@@ -118,17 +122,13 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
     terrainShadows: terrainSunShadows || (sunShadows && !sunShadowsDisabled) });
   const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
-  const terrainNeedsEditor = object && mode === "material" && (frame.settings.imageryAsset || frame.settings.elevationRamp);
-  const gpuMeshes = choice.backend === "forge3d-web" && !terrainNeedsEditor && !(editorAvailable && sunShadows && !sunShadowsDisabled)
+  const gpuMeshes = choice.backend === "forge3d-web" && !(editorAvailable && sunShadows && !sunShadowsDisabled)
     ? meshes.filter(({ kind }) => kind.type === "mesh" &&
         (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture))) : [];
   const helpers = choice.backend === "forge3d-web" && !editorAvailable
     ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
-  if (choice.backend === "forge3d-web" && editorAvailable === false) {
-    const editorReason = meshes.length > gpuMeshes.length ? "Mesh objects"
-      : terrainNeedsEditor ? "Terrain material layers"
-      : null;
-    if (editorReason) return { backend: "three" as const, reason: editorReason + " require three.js", object, terrain, objects: [] as ViewportObject[] };
+  if (choice.backend === "forge3d-web" && editorAvailable === false && meshes.length > gpuMeshes.length) {
+    return { backend: "three" as const, reason: "Mesh objects require three.js", object, terrain, objects: [] as ViewportObject[] };
   }
   return { ...choice, object, terrain, objects: [...gpuMeshes, ...helpers] };
 }
@@ -273,7 +273,7 @@ export class ViewportModel {
     }
     const terrains = new Map([...this.frame.terrains].filter(([id]) => this.requests.has(id)));
     this.frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets,
-      settings: viewportProjectSettings(project, objects), terrains };
+      settings: viewportProjectSettings(project, objects, assetGenerations), terrains };
   }
 
   setCamera(camera: ViewportCamera) {

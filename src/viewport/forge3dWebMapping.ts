@@ -2,6 +2,7 @@ import type { CameraInput, TerrainDataset, TerrainHeightmapInput, TerrainMateria
 import { type BufferGeometry, Euler, MathUtils, Matrix3, Matrix4, Vector3 } from "three";
 import type { ViewportDimensions, ViewportObject, ViewportTerrain } from "./viewportState.ts";
 import type { SceneObject, TerrainPreview, ViewportMode } from "../bridge/types";
+import { rampColor, type RampStop } from "./colormap.ts";
 import { TERRAIN_VIEW_SIZE } from "./viewMath.ts";
 
 export type RendererPreference = "auto" | "forge3d-web" | "three";
@@ -319,12 +320,7 @@ const hillshadeSrgb = Uint8Array.from({ length: 256 }, (_, v) => Math.round(255 
 
 interface TerrainAppearance {
   drape?: TerrainMaterialImage;
-  vertexColors?: ArrayLike<number>;
-}
-
-export function imageryOverlays(image: TerrainMaterialImage): TerrainOverlaysInput {
-  return { outputSize: [image.width, image.height],
-    layers: [{ name: "Imagery", image, extent: [0, 0, 1, 1], blendMode: "normal" }] };
+  ramp?: { stops: RampStop[]; strength: number };
 }
 
 // Columns of the projected texture-to-screen Jacobian, in pixels per source texel.
@@ -336,16 +332,20 @@ export function imageryMipLevel(dxX: number, dxY: number, dyX: number, dyY: numb
   return Math.max(0, Math.min(Math.floor(Math.log2(density)), Math.floor(Math.log2(maxDimension))));
 }
 
-function terrainLayers(resolution: number, hillshade: Uint8Array | undefined,
-  vertexColors?: ArrayLike<number>): TerrainOverlayLayerInput[] {
+export function terrainOverlays(preview: TerrainPreview, hillshade?: Uint8Array,
+  { drape, ramp }: TerrainAppearance = {}): TerrainOverlaysInput | undefined {
+  if (drape) return { outputSize: [drape.width, drape.height],
+    layers: [{ name: "Imagery", image: drape, extent: [0, 0, 1, 1], blendMode: "normal" }] };
+  const { resolution, heights, minElevation, maxElevation } = preview;
   const layers: TerrainOverlayLayerInput[] = [];
-  if (vertexColors) {
-    // The runtime ramp accepts eight stops. Studio vertex colours already include
-    // all 32 engine stops and the project's blend with clay, in linear RGB.
+  if (ramp) {
+    // Sample the engine's full 32-stop linear ramp at the raw DEM elevations.
+    const span = Math.max(1e-6, maxElevation - minElevation);
     const data = new Uint8Array(resolution * resolution * 4);
-    for (let i = 0; i < resolution * resolution; i++) {
-      for (let c = 0; c < 3; c++) data[i * 4 + c] = Math.round(255 * linearToSrgb(vertexColors[i * 3 + c]));
-      data[i * 4 + 3] = 255;
+    for (const [i, elevation] of heights.entries()) {
+      const [r, g, b] = rampColor(ramp.stops, (elevation - minElevation) / span, ramp.strength);
+      data.set([Math.round(255 * linearToSrgb(r)), Math.round(255 * linearToSrgb(g)),
+        Math.round(255 * linearToSrgb(b)), 255], i * 4);
     }
     // Put the centres of the outer texels on the outer terrain vertices.
     const edge = 0.5 / (resolution - 1);
@@ -355,7 +355,7 @@ function terrainLayers(resolution: number, hillshade: Uint8Array | undefined,
   if (hillshade) layers.push({ name: "Hillshade", image: { width: resolution, height: resolution,
     data: hillshade.map((v, i) => i % 4 === 3 ? v : hillshadeSrgb[v]) },
     extent: [0, 0, 1, 1], blendMode: "multiply", zOrder: layers.length });
-  return layers;
+  return layers.length ? { layers } : undefined;
 }
 
 export function terrainInput(preview: TerrainPreview, zScale: number, clay: Triple,
@@ -372,7 +372,6 @@ export function terrainInput(preview: TerrainPreview, zScale: number, clay: Trip
   }
   // tm_height_geom divides by max(range, 1e-6), even with no height curve.
   if (heightRange[1] - heightRange[0] < 1e-6) heightRange[1] = heightRange[0] + 2e-6;
-  const layers = appearance.drape ? undefined : terrainLayers(resolution, hillshade, appearance.vertexColors);
   return {
     width: resolution, height: resolution,
     heights, domain, ...terrainGrid(preview, zScale),
@@ -382,7 +381,7 @@ export function terrainInput(preview: TerrainPreview, zScale: number, clay: Trip
       albedoMode: "material", materialSet: [{ baseColor: [linearToSrgb(clay[0]), linearToSrgb(clay[1]), linearToSrgb(clay[2])], roughness: 0.95, metallic: 0 }],
       hueVariation: 0, pom: { enabled: false }, detail: { enabled: false },
     },
-    overlays: appearance.drape ? imageryOverlays(appearance.drape) : layers?.length ? { layers } : undefined,
+    overlays: terrainOverlays(preview, hillshade, appearance),
   };
 }
 
