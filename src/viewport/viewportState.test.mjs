@@ -242,6 +242,27 @@ test("a failed sibling DEM does not disqualify the admitted terrain from WebGPU"
   assert.equal(choose(new Map(), false).reason, "Multiple visible terrains");
 });
 
+test("saved terrain compatibility takes effect before submission and preserves native Rendered", () => {
+  const project = structuredClone(bryce);
+  project.render.environment = null;
+  project.render.shadows = project.render.sunVisibility = false;
+  const model = new ViewportModel();
+  const device = { gpu: true, editorAvailable: false, failedTerrains: new Map([[terrainObject.id, "pending relink"]]) };
+  for (const [policy, reason] of [["multipleTerrains", "Multiple visible terrains"], ["terrainTransform", "Terrain transform"]]) {
+    for (const mode of ["solid", "material", "rendered"]) {
+      project.viewport.mode = mode;
+      model.setProject(project, 1, false, undefined, undefined, policy);
+      const result = viewportTerrainBackend(model.current, "forge3d-web", device);
+      assert.equal(result.backend, mode === "rendered" ? "native" : "three");
+      assert.equal(result.reason, mode === "rendered" ? "Rendered mode" : reason);
+      assert.deepEqual(result.objects, []);
+    }
+  }
+  project.viewport.mode = "material";
+  model.setProject(project, 2, false);
+  assert.equal(viewportTerrainBackend(model.current, "auto", { gpu: true }).backend, "forge3d-web");
+});
+
 test("untextured primitives share the terrain backend and keep their UUIDs without a DEM", () => {
   const model = new ViewportModel();
   const choose = (objects, editorAvailable, layers = []) => {

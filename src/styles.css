@@ -1652,7 +1652,8 @@ kbd {
 
 /* -------------------------------------------------------------- recovery */
 
-.recovery {
+.recovery,
+.terrain-compatibility {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -3266,7 +3267,8 @@ input[type="range"]:disabled {
 }
 
 /* ---- recovery banner: a hairline instrument notice, amber edge tick */
-.recovery {
+.recovery,
+.terrain-compatibility {
   border-radius: var(--radius-md);
   border: 1px solid var(--hairline-hi);
   background: var(--bg-panel);

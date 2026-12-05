@@ -47,6 +47,7 @@ export function TopBar({
 
   const project = state?.project;
   const fileName = state?.path?.split(/[\\/]/).pop();
+  const saveRequiresCopy = state?.terrainCompatibility?.saveRequiresCopy ?? false;
 
   return (
     <header className="topbar">
@@ -96,7 +97,8 @@ export function TopBar({
             <button
               type="button"
               role="menuitem"
-              disabled={!state}
+              disabled={!state || saveRequiresCopy}
+              title={saveRequiresCopy ? "Use Save As to preserve the original file" : undefined}
               onClick={() => {
                 setMenuOpen(false);
                 void actions.saveProject(false);
@@ -230,10 +232,10 @@ export function TopBar({
           type="button"
           className="button button--primary"
           disabled={!state || busy}
-          title="Save (Ctrl+S)"
-          onClick={() => void actions.saveProject(false)}
+          title={saveRequiresCopy ? "Save as… (Ctrl+Shift+S)" : "Save (Ctrl+S)"}
+          onClick={() => void actions.saveProject(saveRequiresCopy)}
         >
-          <SaveIcon size={14} /> Save
+          <SaveIcon size={14} /> {saveRequiresCopy ? "Save as…" : "Save"}
         </button>
       </div>
 

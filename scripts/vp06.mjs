@@ -528,26 +528,26 @@ function binaryGltf(document, binary) {
 }
 
 async function editorControl(cdp) {
-  // An empty label layer keeps the meshes in the editor while WebGPU owns
-  // the relief depth. Its source adds no visible marks to the pick fixture.
-  const asset = { id:"06fbcdf6-ec38-4ff1-b46f-7a8bd4b2ba18", kind:"vector", name:"Depth control",
-    path:join(dirname(path), "depth-control.geojson") };
-  const geojson = JSON.stringify({type:"FeatureCollection", crs:{type:"name",properties:{name:"EPSG:26912"}}, features:[]});
-  await writeFile(asset.path, geojson);
-  const source = { type:"vector", id:"1db12067-bdc6-4897-8047-f75986e6f080",
-    name:"Depth control source", visible:false, asset:asset.id, widthPx:1, colour:[0,0,0,1] };
-  const labels = { type:"labels", id:"45f6f7a8-b741-4fab-9e44-1bbdfac62d18",
-    name:"Depth control", visible:true, source:source.id, field:"name", sizePx:12, colour:[0,0,0,1] };
+  // Textured primitives use the editor in Material while WebGPU owns the relief depth.
+  const textureId = "e9cc16ca-ab84-461f-9b49-e8da5c61fb5f";
+  const whitePath = join(dirname(path), "white.png");
+  const white = await encodePng(1, 1, new Uint8Array([255,255,255,255]));
+  await writeFile(whitePath, Buffer.from(await white.arrayBuffer()));
+  const whiteTexture = { id:textureId, kind:"orthophoto", name:"White", path:whitePath, byteSize:white.size };
   const file = join(dirname(path), "hybrid.studio3d");
   const scene = structuredClone(fixture);
-  const sphere = structuredClone(scene.scene.objects.find(o => o.id === C));
+  scene.viewport.mode = "material";
+  scene.assets.push(whiteTexture);
+  const editorCube = scene.scene.objects.find(o => o.id === C);
+  const sphere = structuredClone(editorCube);
+  editorCube.kind.material.texture = textureId;
   sphere.id = "b8c85bb5-dfc1-431a-85b5-d88b34246b78";
   sphere.name = "Offscreen sphere";
   sphere.kind.source.primitive = {type:"sphere",radius:1};
   sphere.transform.translation.x = 100;
-  scene.scene.objects.push(sphere);
-  scene.assets.push({...asset, byteSize:Buffer.byteLength(geojson)});
-  (scene.cartography ??= []).push(source,labels);
+  const editorSphere = structuredClone(sphere);
+  editorSphere.kind.material.texture = textureId;
+  scene.scene.objects.push(editorSphere);
   await writeFile(file, json(scene));
   await openBryce(cdp, file);
   await until(cdp, `${S}?.visibleIds.join() === "${T}" && ${S}.width === 794 && ${S}.height === 727 && !!${D}.runtime`);
@@ -719,11 +719,7 @@ async function editorControl(cdp) {
   flat.scene.objects.push(sphere);
   // Keep the same editor material in the combined and isolated colour reads,
   // including when hiding the terrain makes its cartography inactive.
-  const textureId = "e9cc16ca-ab84-461f-9b49-e8da5c61fb5f";
-  const whitePath = join(dirname(path), "white.png");
-  const white = await encodePng(1, 1, new Uint8Array([255,255,255,255]));
-  await writeFile(whitePath, Buffer.from(await white.arrayBuffer()));
-  flat.assets.push({ id:textureId, kind:"orthophoto", name:"White", path:whitePath, byteSize:white.size });
+  flat.assets.push(whiteTexture);
   flat.scene.objects.find(o=>o.id===C).kind.material.texture = textureId;
   for (const o of flat.scene.objects) if (o.kind.type === "camera" || o.kind.type === "light") o.visible = false;
   const flatFile = join(dirname(path), "editor-flat.studio3d");

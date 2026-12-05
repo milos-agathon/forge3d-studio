@@ -14,9 +14,11 @@ import { Viewport3D } from "./viewport/Viewport3D";
 import type { RendererPreference } from "./viewport/forge3dWebMapping";
 import { CloseIcon } from "./components/icons";
 import { useSession } from "./state/session-context";
+import { terrainCompatibilityMessages } from "./state/terrainCompatibility";
 
 export default function App() {
   const { state, error, notice, actions } = useSession();
+  const compatibility = state?.terrainCompatibility;
   // Properties sidebar visibility (N). UI state, like the timeline.
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // The two workspaces: the scene (objects, materials, light) and the
@@ -58,6 +60,12 @@ export default function App() {
             </aside>
             <section className="workspace__center">
               <RecoveryBanner dismissed={recoveryDismissed} onDismiss={dismissRecovery} />
+              {compatibility && (
+                <div className="terrain-compatibility" role="status" data-terrain-compatibility={compatibility.reason}>
+                  <span>{terrainCompatibilityMessages[compatibility.reason].notice}
+                    {compatibility.saveRequiresCopy && " Use Save As to preserve the original file."}</span>
+                </div>
+              )}
               <Viewport3D preference={rendererPreference} onBackend={setRendererStatus} />
               <RenderQueue />
             </section>
