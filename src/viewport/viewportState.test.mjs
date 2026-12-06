@@ -256,6 +256,33 @@ test("backend eligibility follows the headless project's mode, environment and s
   assert.equal(choose().backend, "native");
 });
 
+test("the replacement can be selected before WebGPU and retains the saved-layout route", () => {
+  const project = structuredClone(bryce);
+  project.viewport.mode = "solid";
+  const model = new ViewportModel(project, 1);
+  const choose = (preference, gpu, compatibilityFallback = false, failure) =>
+    viewportTerrainBackend(model.current, preference, { gpu, compatibilityFallback, failure });
+  assert.equal(choose("auto", false).backend, "three");
+  assert.equal(choose("auto", false, true).backend, "compatibility");
+  assert.equal(choose("auto", true, true, "WebGPU startup failed").backend, "compatibility");
+  assert.equal(choose("auto", true, true).backend, "forge3d-web");
+  for (const gpu of [false, true]) {
+    assert.equal(choose("three", gpu, true).backend, "three");
+    assert.equal(choose("compatibility", gpu).backend, "compatibility");
+  }
+  for (const reason of ["multipleTerrains", "terrainTransform"]) {
+    model.setProject(project, 1, false, undefined, undefined, reason);
+    assert.equal(choose("auto", true).backend, "three");
+    assert.equal(choose("auto", true, true).backend, "compatibility");
+    assert.equal(choose("compatibility", true).reason, reason === "multipleTerrains"
+      ? "Multiple visible terrains" : "Terrain transform");
+    assert.equal(choose("three", true, true).backend, "three");
+  }
+  project.viewport.mode = "rendered";
+  model.setProject(project, 1, false, undefined, undefined, "multipleTerrains");
+  assert.equal(choose("compatibility", false, true).backend, "native");
+});
+
 test("a failed sibling DEM does not disqualify the admitted terrain from WebGPU", () => {
   const project = structuredClone(bryce);
   project.viewport.mode = "solid";

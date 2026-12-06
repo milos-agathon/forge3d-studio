@@ -17,11 +17,15 @@ export function TopBar({
   onWorkspace,
   renderer,
   onRenderer,
+  compatibilityFallback,
+  onCompatibilityFallback,
   onRetryWebGpu,
 }: {
   workspace: "scene" | "cartography";
   renderer: RendererPreference;
   onRenderer(renderer: RendererPreference): void;
+  compatibilityFallback: boolean;
+  onCompatibilityFallback(enabled: boolean): void;
   onRetryWebGpu(): void;
   onWorkspace(workspace: "scene" | "cartography"): void;
 }) {
@@ -155,14 +159,22 @@ export function TopBar({
         {menuOpen === "view" && (
           <div className="menu__dropdown" role="menu" aria-label="Viewport renderer">
             <span className="menu__heading">Viewport renderer</span>
-            {(["auto", "forge3d-web", "three"] as const).map(value => (
+            {([
+              ["auto", "Auto"], ["forge3d-web", "forge3d-web"], ["three", "three.js"],
+              ["compatibility", "Compatibility editor"],
+            ] as const).map(([value, label]) => (
               <button key={value} type="button" role="menuitemradio" aria-checked={renderer === value}
                 onClick={() => { onRenderer(value); setMenuOpen(false); }}>
-                {value === "auto" ? "Auto" : value === "three" ? "three.js" : value}
+                {label}
                 {renderer === value && <kbd aria-hidden="true">✓</kbd>}
               </button>
             ))}
             <div className="menu__separator" />
+            <button type="button" role="menuitemcheckbox" aria-checked={compatibilityFallback}
+              onClick={() => { onCompatibilityFallback(!compatibilityFallback); setMenuOpen(false); }}>
+              Use Compatibility editor for fallback
+              {compatibilityFallback && <kbd aria-hidden="true">✓</kbd>}
+            </button>
             <button type="button" role="menuitem" disabled={!state}
               onClick={() => { onRetryWebGpu(); setMenuOpen(false); }}>
               Retry WebGPU

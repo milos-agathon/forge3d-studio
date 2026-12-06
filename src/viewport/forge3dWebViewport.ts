@@ -74,6 +74,9 @@ interface View {
   mapTerrain?: ViewportTerrain;
   mapGridOn: boolean;
   preference: RendererPreference;
+  compatibilityFallback?: boolean;
+  compatibilityReady?: boolean;
+  compatibilityError?: string;
   background: THREE.Color;
   clay: THREE.Color;
   projectionCamera: THREE.PerspectiveCamera;
@@ -141,6 +144,17 @@ function terrainBounds({ upload, transform }: NonNullable<SubmittedFrame["terrai
 export function viewportErrorReason(error: unknown): string {
   const cause = error && typeof error === "object" && "message" in error ? String(error.message) : String(error);
   return error && typeof error === "object" && "code" in error ? `${error.code} · ${cause}` : cause;
+}
+
+function compatibilityReason(reason: string) {
+  if (reason.startsWith("WebGPU recovery failed · ")) return "WebGPU recovery failed · Device recreation rejected";
+  if (reason.startsWith("WebGPU startup failed · WEBGPU_ADAPTER_UNAVAILABLE · ")) {
+    return "WebGPU startup failed · No compatible WebGPU adapter is available";
+  }
+  if (reason.startsWith("WebGPU startup failed · DEVICE_REQUEST_FAILED · ")) {
+    return "WebGPU startup failed · Device request failed";
+  }
+  return reason;
 }
 
 function resourceLimit(error: unknown) {
@@ -853,6 +867,7 @@ export class ForgeTerrainViewport {
       gpu: !!(navigator as Navigator & { gpu?: unknown }).gpu,
       failure: this.failure?.reason,
       failedTerrains: view.failedTerrains,
+      compatibilityFallback: view.compatibilityFallback,
     });
   }
 
@@ -873,11 +888,16 @@ export class ForgeTerrainViewport {
     return this.mounted && (runtime === this.readback || runtime === this.#web) && !!this.readback?.live;
   }
 
-  private fallback(view: View, reason: string, previewError?: string) {
-    if (view.editorReady) this.report(`Viewport three.js · ${reason}`, previewError);
-    else if (!view.editorError) this.report(`Viewport three.js · Starting compatibility renderer · ${reason}`, previewError);
+  private fallback(view: View, backend: "three" | "compatibility", reason: string, previewError?: string) {
+    const compatibility = backend === "compatibility";
+    const label = compatibility ? "compatibility editor" : "three.js";
+    const message = compatibility ? compatibilityReason(reason) : reason;
+    const ready = compatibility ? view.compatibilityReady : view.editorReady;
+    const error = compatibility ? view.compatibilityError : view.editorError;
+    if (ready) this.report(`Viewport ${label} · ${message}`, previewError);
+    else if (!error) this.report(`Viewport ${label} · Starting compatibility renderer · ${message}`, previewError);
     else {
-      const problem = `${reason} · ${view.editorError}`;
+      const problem = `${message} · ${error}`;
       this.report(`Viewport unavailable · ${problem}`, problem);
     }
   }
@@ -1253,8 +1273,8 @@ export class ForgeTerrainViewport {
       this.report("Viewport native · Rendered mode");
       return;
     }
-    if (backend === "three") {
-      this.fallback(view, reason, previewError);
+    if (backend === "three" || backend === "compatibility") {
+      this.fallback(view, backend, reason, previewError);
       return;
     }
     const { camera, dimensions, settings } = frame;
@@ -1543,7 +1563,8 @@ export class ForgeTerrainViewport {
       : { reason, inputs: drawInputs(view), strokes: view.mapStrokes, fills: view.mapFills };
     this.recovery = undefined;
     this.release();
-    this.fallback(view, this.failure.reason);
+    const { backend } = this.backend(view);
+    if (backend === "three" || backend === "compatibility") this.fallback(view, backend, this.failure.reason);
     this.invalidate();
   }
 
