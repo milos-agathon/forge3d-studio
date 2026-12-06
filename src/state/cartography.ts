@@ -38,4 +38,3 @@ export function plateLayer(project: Project | null | undefined): CartographyLaye
   const plates = visibleLayers(project).filter((layer) => layer.type === "plate");
   return plates.length > 0 ? plates[plates.length - 1] : null;
 }
-
