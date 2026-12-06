@@ -1,7 +1,8 @@
 import { AddEquation, Color, CustomBlending, DepthTexture, FloatType, InstancedBufferAttribute, InstancedMesh,
   Light, Line, LineBasicMaterial, LineLoop, LineSegments, Mesh, OneFactor, OneMinusSrcAlphaFactor, Plane, Vector3, Uint32BufferAttribute, UnsignedShortType, WebGLRenderTarget, ZeroFactor,
   type Group, type Material, type Object3D, type PerspectiveCamera, type Points, type Scene, type WebGLRenderer } from "three";
-import { depthTieWindow, type Pixel, type RasterCandidate, type StudioHit } from "./viewportPicking";
+import { depthTieWindow, type Pixel, type StudioHit } from "./viewportPicking";
+import type { RasterCandidate } from "./editorPicking";
 import type { ViewportDimensions } from "./viewportState";
 
 function pickTarget(renderer: WebGLRenderer, depthBits: number, size: ViewportDimensions, pixel: Pixel, slots = 1) {

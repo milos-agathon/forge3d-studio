@@ -66,10 +66,8 @@ fn aces(color: vec3f) -> vec3f {
 }
 `;
 
-/** The scene presents premultiplied alpha, so its depth-tested coverage
- * composites over this independently exposed panorama. */
+/** Fill the uncovered portion of the scene's premultiplied swapchain. */
 export class EnvironmentBackdrop {
-  private readonly canvas: HTMLCanvasElement;
   private readonly context: GPUCanvasContext;
   private readonly device: GPUDevice;
   private readonly texture: GPUTexture;
@@ -80,15 +78,9 @@ export class EnvironmentBackdrop {
   private readonly parameters = new Float32Array(20);
 
   constructor(scene: HTMLCanvasElement, image: RgbeImage) {
-    const device = scene.getContext("webgpu")!.getConfiguration()!.device;
+    this.context = scene.getContext("webgpu")!;
+    const { device, format } = this.context.getConfiguration()!;
     this.device = device;
-    this.canvas = scene.ownerDocument.createElement("canvas");
-    this.canvas.className = "viewport-canvas viewport-canvas--environment";
-    this.canvas.setAttribute("aria-hidden", "true");
-    this.canvas.hidden = true;
-    this.context = this.canvas.getContext("webgpu")!;
-    const format = navigator.gpu.getPreferredCanvasFormat();
-    this.context.configure({ device, format, alphaMode: "opaque" });
 
     const { width, height, data } = backdropPixels(image, device.limits.maxTextureDimension2D);
     this.texture = device.createTexture({
@@ -98,10 +90,11 @@ export class EnvironmentBackdrop {
     device.queue.writeTexture({ texture: this.texture }, data, { bytesPerRow: width * 4 }, [width, height]);
     this.uniforms = device.createBuffer({ size: this.parameters.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const module = device.createShaderModule({ label: "Studio HDRI backdrop", code: shader });
+    const behind: GPUBlendComponent = { srcFactor: "one-minus-dst-alpha", dstFactor: "one" };
     this.pipeline = device.createRenderPipeline({
       label: "Studio HDRI backdrop", layout: "auto",
       vertex: { module, entryPoint: "vertex" },
-      fragment: { module, entryPoint: "fragment", targets: [{ format }] },
+      fragment: { module, entryPoint: "fragment", targets: [{ format, blend: { color: behind, alpha: behind } }] },
     });
     this.binding = device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
@@ -111,14 +104,10 @@ export class EnvironmentBackdrop {
         { binding: 2, resource: device.createSampler({ minFilter: "linear", magFilter: "linear", addressModeU: "repeat" }) },
       ],
     });
-    scene.before(this.canvas);
   }
 
-  draw(camera: PerspectiveCamera, width: number, height: number, intensity: number, exposure: number) {
-    if (this.canvas.width !== width) this.canvas.width = width;
-    if (this.canvas.height !== height) this.canvas.height = height;
-    // The full-size layer uses the editor's CSS aspect and lens, including the
-    // current roll. Terrain rebasing and framebuffer stretch stay in the scene.
+  draw(camera: PerspectiveCamera, intensity: number, exposure: number) {
+    // Sample the equirectangular image through the submitted viewport lens.
     this.rayMatrix.makeRotationFromQuaternion(camera.quaternion).multiply(camera.projectionMatrixInverse);
     this.parameters.set(this.rayMatrix.elements);
     this.parameters[16] = intensity * exposure / 0.6;
@@ -126,22 +115,17 @@ export class EnvironmentBackdrop {
     const commands = this.device.createCommandEncoder();
     const pass = commands.beginRenderPass({
       colorAttachments: [{ view: this.context.getCurrentTexture().createView(),
-        loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }],
+        loadOp: "load", storeOp: "store" }],
     });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.binding);
     pass.draw(3);
     pass.end();
     this.device.queue.submit([commands.finish()]);
-    this.canvas.hidden = false;
   }
 
-  hide() { this.canvas.hidden = true; }
-
   dispose() {
-    this.context.unconfigure();
     this.texture.destroy();
     this.uniforms.destroy();
-    this.canvas.remove();
   }
 }

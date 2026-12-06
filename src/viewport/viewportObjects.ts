@@ -52,7 +52,7 @@ function frontIndices(geometry: THREE.BufferGeometry, eye: THREE.Vector3, back?:
 
 export function buildObjects(module: WebModule, objects: ViewportObject[], hierarchy: Map<string, ViewportObject>,
   placement: UniformTransform, clay: THREE.Color, settings: Pick<ViewportFrame["settings"], "mode" | "exposure">,
-  groups?: Map<string, THREE.Group>, imports?: ReadonlyMap<string, readonly ImportedPrimitive[]>) {
+  imports?: ReadonlyMap<string, readonly ImportedPrimitive[]>) {
   const solid = settings.mode === "solid";
   const records = new Map<string, DisplayedObject>();
   const clayMaterial: MaterialInput = { id: "import-clay", baseColor: [clay.r, clay.g, clay.b, 1],
@@ -62,9 +62,7 @@ export function buildObjects(module: WebModule, objects: ViewportObject[], hiera
     const { id, kind } = object;
     const ancestor = object.parent ? objectParentWorld(object.parent, hierarchy) : undefined;
     const parent = ancestor?.matrix ?? new THREE.Matrix4();
-    const group = groups?.get(id);
-    group?.updateWorldMatrix(true, false);
-    const world = group?.matrixWorld.clone() ?? localMatrix(object).premultiply(parent);
+    const world = localMatrix(object).premultiply(parent);
     const relative = runtimeMatrix(world, placement);
     const record: DisplayedObject = { object, parent, world, axis: ancestor?.singular ? undefined : worldXAxis(parent),
       center: new THREE.Vector3().setFromMatrixPosition(relative).toArray(), bounds: new THREE.Box3(),

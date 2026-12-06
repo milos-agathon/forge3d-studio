@@ -118,9 +118,8 @@ export function modellingGridVisible({ settings, objects }: ViewportFrame) {
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,
-  device: Pick<BackendState, "gpu" | "failure"> & { editorAvailable?: boolean;
-    failedTerrains?: ReadonlyMap<string, string> }) {
-  const { editorAvailable, failedTerrains, ...capabilities } = device;
+  device: Pick<BackendState, "gpu" | "failure"> & { failedTerrains?: ReadonlyMap<string, string> }) {
+  const { failedTerrains, ...capabilities } = device;
   const visible = frame.objects.filter(object => object.visible && object.kind.type === "terrain");
   const terrains = visible.filter(object => !failedTerrains?.has(object.id));
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
@@ -137,15 +136,12 @@ export function viewportTerrainBackend(frame: ViewportFrame, preference: Rendere
   if (sunShadows && (shadowResolution < 256 || shadowResolution > 4096 || (shadowResolution & (shadowResolution - 1)))) {
     return { backend: "three" as const, reason: "Shadow map size requires three.js", object, terrain, objects: [] as ViewportObject[] };
   }
-  const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
-  const gpuMeshes = meshes.filter(({ kind }) => kind.type === "mesh" &&
-    (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture)));
-  const helpers = !editorAvailable
-    ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
-  if ((editorAvailable === false || sunShadows) && meshes.length > gpuMeshes.length) {
+  const objects = frame.objects.filter(item => item.visible &&
+    (item.kind.type === "mesh" || item.kind.type === "camera" || item.kind.type === "light"));
+  if (mode === "material" && objects.some(({ kind }) => kind.type === "mesh" && kind.source.type !== "gltf" && kind.material.texture)) {
     return { backend: "three" as const, reason: "Mesh objects require three.js", object, terrain, objects: [] as ViewportObject[] };
   }
-  return { ...choice, object, terrain, objects: [...gpuMeshes, ...helpers] };
+  return { ...choice, object, terrain, objects };
 }
 
 // The shell's local and COG samplers both clamp requests to this range.

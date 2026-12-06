@@ -16,7 +16,7 @@ export function keyboardStep(cube: DisplayedPose, rig: TransformRig, tool: Trans
   }
   const local = orientation(start.rotationDeg);
   if (tool === "move") {
-    if (grip === "XYZ") axis.set(vertical?0:1,vertical?1:0,0).applyQuaternion(rig.camera.quaternion);
+    if (grip === "XYZ") axis.set(vertical?0:1,vertical?1:0,0).applyQuaternion(rig.cameraRotation);
     else if (space === "local") {
       const world = cube.parent.clone().multiply(new Matrix4().compose(new Vector3(),local,new Vector3().copy(start.scale)));
       const orientation = new Quaternion();
@@ -27,8 +27,8 @@ export function keyboardStep(cube: DisplayedPose, rig: TransformRig, tool: Trans
   }
   const screen = grip === "XYZE" || grip === "E";
   if (screen) {
-    if (grip === "E") axis.copy(rig.camera.position).normalize();
-    else axis.set(vertical?1:0,vertical?0:1,0).applyQuaternion(rig.camera.quaternion);
+    if (grip === "E") axis.copy(rig.eye).normalize();
+    else axis.set(vertical?1:0,vertical?0:1,0).applyQuaternion(rig.cameraRotation);
   }
   if (space === "world" || screen) {
     const parent = new Quaternion();

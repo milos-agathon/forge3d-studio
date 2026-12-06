@@ -1,34 +1,23 @@
 import { prepareStrokes, type MapStrokeLayer } from "./mapStrokes";
-import { EditorMapComposite } from "./editorMapComposite";
-import { EditorDepthImage } from "./editorDepthImage";
 import { prepareFill, type MapFillLayer } from "./mapPolygons";
-import { backdropPixels } from "./environmentBackdrop";
 import type { RgbeImage } from "@forge3d/web";
 import type { PolygonGeometry, VectorGeometry, GraticuleGeometry } from "../bridge/types";
-import { primitiveGeometry, buildCameraGizmo, buildLightGizmo } from "./viewportGeometry";
+import { buildCameraGizmo, buildLightGizmo } from "./viewportGeometry";
 import { isEditable } from "../state/shortcuts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
-import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
-import { LineMaterial } from "three/addons/lines/LineMaterial.js";
-import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 
 import { FREE_VIEW_FOCUS_DISTANCE, FreeCamera, type CameraDrag } from "./freeCamera";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation, type ViewportEnvironment } from "./forge3dWebViewport";
-import { worldXAxis, localMatrix, objectParentWorld, studioUnitsPerGroundUnit, terrainGroundSpan, terrainVertexRelief, type RendererPreference } from "./forge3dWebMapping";
-import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, modellingGridVisible, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
+import { worldXAxis, localMatrix, objectParentWorld, terrainGroundSpan, type RendererPreference } from "./forge3dWebMapping";
+import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
 import { assetKey, assetRevision, assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
-import { editorDepthWinner, editorPrimitiveVisible, editorRasterDepths } from "./editorDepthWinner";
-import { canvasPixel, pickEditor, type StudioHit } from "./viewportPicking";
-import { hillshadePixels } from "./hillshade";
+import { canvasPixel, type StudioHit } from "./viewportPicking";
 import { bridge } from "../bridge/env";
 import type {
   CameraObject,
-  Primitive,
   SceneObject,
   Transform,
   ViewportMode,
@@ -38,11 +27,11 @@ import { useSession } from "../state/session-context";
 import { AxisGizmo, type Axis } from "./AxisGizmo";
 import { ViewportTransform } from "./viewportTransform";
 import { NorthArrow } from "./NorthArrow";
-import { formatDistance, GRID_OPACITY, MODELLING_GRID_CENTRE, MODELLING_GRID_DIVISIONS, MODELLING_GRID_LINE,
-  MODELLING_GRID_SIZE, terrainMapFrame, type MapGridRulers } from "./mapGrid";
+import { formatDistance, terrainMapFrame, type MapGridRulers } from "./mapGrid";
 import { MapGridLabels } from "./mapGridLabels";
-import { buildMapGrid, type MapGridHandle } from "./mapGridLayer";
-import type { Asset, Material, Project, TerrainPreview } from "../bridge/types";
+import type { MapGridHandle } from "./mapGridLayer";
+import type { EditorEnvironment, EditorViewport, LabelView, Runtime } from "./threeEditor";
+import type { Asset, Project, TerrainPreview } from "../bridge/types";
 import {
   base64ToArrayBuffer,
   clearAssetCaches,
@@ -55,20 +44,17 @@ import {
   plateLayer,
   DEFAULT_POLYGON_COLOUR,
 } from "../state/cartography";
-import { sceneSun, lightingRig, type LightingRig } from "./lighting";
-import { rampColor } from "./colormap";
+import { lightingRig } from "./lighting";
 import { TERRAIN_VIEW_SIZE } from "./viewMath";
 import {
   anchorWorld,
   drapeLift,
 } from "./cartography";
-import { bakeSunVisibility, visibilityBytesToRgba } from "./sunVisibility";
-import { buildPolygonMesh, placePolygons } from "./polygonMesh";
+import { placePolygons } from "./polygonMesh";
 import { groundSpanMetres } from "../state/groundScale";
 import { publishGroundScale, useGroundScale } from "../state/groundScaleStore";
 
 const DEG = Math.PI / 180;
-const GPU_STEP_WITHOUT_SUN_SHADOWS = 3;
 /** Fly-camera keys: WASD in the view plane, Q/E down and up, Shift to sprint. */
 const FLY_KEYS = new Set(["w", "a", "s", "d", "q", "e"]);
 const ACCENT = 0xefa026;
@@ -92,105 +78,6 @@ const SKY_GROUND = [0.10, 0.09, 0.08] as const;
 const SKY_GAIN = 1.6;
 
 type Quaternion = [number, number, number, number];
-
-interface EditorEnvironment {
-  background: THREE.Texture;
-  target: THREE.WebGLRenderTarget;
-}
-
-interface Runtime {
-  pointSizeRange: Float32Array;
-  maxLineWidth: number;
-  depthBits: number;
-  renderer: THREE.WebGLRenderer;
-  scene: THREE.Scene;
-  camera: THREE.PerspectiveCamera;
-  /** Cartography lines (vector, graticule) draped on the terrain; cleared and rebuilt per stack change. */
-  overlay: THREE.Group;
-  /** Line materials, whose resolution follows the canvas size in pixels. */
-  lineMaterials: LineMaterial[];
-  /** The shadow rig values the renderer is currently configured with. */
-  shadowKey: string;
-  orbit: OrbitControls;
-  gizmo: TransformControls;
-  sun: THREE.DirectionalLight;
-  hemi: THREE.HemisphereLight;
-  grid: THREE.GridHelper;
-  objects: Map<string, THREE.Group>;
-  syncedObjects?: ViewportFrame["objects"];
-  helpers: THREE.BoxHelper[];
-  /** Selection + camera-view identity the current helpers were built for. */
-  helperKey: string;
-  /** Built-in sky gradient, used until a project HDRI replaces it. */
-  studioEnvironment: THREE.Texture | null;
-  /** Environment lighting the scene right now (PMREM output). */
-  environment: THREE.Texture | null;
-  /** HDRI source texture for the Material background, when one is loaded. */
-  environmentBackground: THREE.Texture | null;
-  pmrem: THREE.PMREMGenerator | null;
-  /** GPU capability probe: 0 = full quality, 1 = hard shadows, 2 = no IBL,
-   *  3 = no shadows. Raised one step at a time when `gl.getError()` reports a
-   *  rejected draw (WebKit/ANGLE rejects three's shadow depth textures or
-   *  half-float filtering). */
-  glStep: number;
-  /** False until the probe has seen a clean frame after the last downgrade. */
-  glProbed: boolean;
-  /** Editor changes wake the host frame. The host clears this before drawing. */
-  needsRender: boolean;
-  selectionNeedsRender: boolean;
-}
-
-interface EditorViewport {
-  cursorElevation(clientX: number, clientY: number, camera: THREE.PerspectiveCamera): number | null;
-  resize(dimensions: ViewportDimensions): void;
-  update(): boolean;
-  present(frame: TerrainPresentation | undefined, previewError?: string, camera?: THREE.PerspectiveCamera, mapDepth?: number): void;
-  interruptTransform(): void;
-}
-
-/** Per-mesh shading state: what the built content looks like, and its clay. */
-interface ShadingRecord {
-  studioMaterial?: THREE.Material | THREE.Material[];
-  clayMaterial?: THREE.Material | THREE.Material[];
-  /** Terrain only: decoded albedo drape. */
-  drape?: THREE.Texture | null;
-  /** Terrain only: the mesh carries per-vertex elevation-ramp colours. */
-  ramp?: boolean;
-  /** Terrain only: the baked hillshade texture (grey multiplier, below). */
-  hillshade?: THREE.Texture | null;
-  sunVisibility?: THREE.Texture | null;
-}
-
-function makeEditorEnvironment(pixels: RgbeImage, pmrem: THREE.PMREMGenerator): EditorEnvironment {
-  const { width, height } = pixels;
-  const { data } = backdropPixels(pixels);
-  const source = new THREE.DataTexture(
-    Uint16Array.from(pixels.data, THREE.DataUtils.toHalfFloat),
-    width, height, THREE.RGBAFormat, THREE.HalfFloatType,
-  );
-  source.mapping = THREE.EquirectangularReflectionMapping;
-  source.colorSpace = THREE.LinearSRGBColorSpace;
-  source.minFilter = THREE.LinearFilter;
-  source.magFilter = THREE.LinearFilter;
-  source.generateMipmaps = false;
-  source.flipY = true;
-  source.needsUpdate = true;
-  let target: THREE.WebGLRenderTarget;
-  try {
-    target = pmrem.fromEquirectangular(source);
-  } finally {
-    source.dispose();
-  }
-  const background = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
-  background.mapping = THREE.EquirectangularReflectionMapping;
-  background.colorSpace = THREE.LinearSRGBColorSpace;
-  background.minFilter = THREE.LinearFilter;
-  background.magFilter = THREE.LinearFilter;
-  background.generateMipmaps = false;
-  background.flipY = true;
-  background.needsUpdate = true;
-  return { background, target };
-}
 
 /**
  * The engine's built-in sky as a linear equirect texture.
@@ -219,441 +106,6 @@ function studioSkyRadiance(width = 128, height = 64) {
   return { width, height, data };
 }
 
-function clayMaterial(side: THREE.Side = THREE.FrontSide): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({
-    color: CLAY_COLOUR,
-    roughness: 0.62,
-    metalness: 0.0,
-    side,
-  });
-}
-
-function buildPrimitive(primitive: Primitive, material?: Material): THREE.Object3D {
-  const geometry = primitiveGeometry(primitive);
-  const side = primitive.type === "plane" ? THREE.DoubleSide : THREE.FrontSide;
-  const standard = new THREE.MeshStandardMaterial({
-    color: material
-      ? new THREE.Color(material.baseColor[0], material.baseColor[1], material.baseColor[2])
-      : CLAY_COLOUR,
-    roughness: material?.roughness ?? 0.62,
-    metalness: material?.metallic ?? 0.04,
-    side,
-  });
-  const mesh = new THREE.Mesh(geometry, standard);
-  // Both materials live on the mesh: Solid swaps in the clay, Material swaps
-  // the authored material back. Neither is rebuilt when the mode changes.
-  mesh.userData.owned = true;
-  mesh.userData.studioMaterial = standard;
-  mesh.userData.clayMaterial = clayMaterial(side);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  return mesh;
-}
-
-/**
- * Swap a subtree between its authored materials and Solid's clay.
- *
- * Imported glTF scenes share materials with the asset cache, so the original
- * is only referenced (never disposed) and restored verbatim. Terrain has its
- * own drape-aware path ([`applyTerrainShading`]).
- */
-function setSolidShading(root: THREE.Object3D, solid: boolean): void {
-  root.traverse((node) => {
-    const mesh = node as THREE.Mesh;
-    if (!(mesh as { isMesh?: boolean }).isMesh) return;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    const record = node.userData as ShadingRecord;
-    if (!record.studioMaterial || !record.clayMaterial) {
-      record.studioMaterial = mesh.material;
-      record.clayMaterial = clayMaterial(THREE.DoubleSide);
-    }
-    mesh.material = solid ? record.clayMaterial : record.studioMaterial;
-  });
-}
-
-/** Solid is clay; Material shows the albedo drape (or clay without one).
- *
- * The drape is drawn opaque. It used to inherit the overlay's strength as
- * material opacity, which made the terrain 82% opaque and blended it with the
- * dark backdrop — the preview then read darker than the same frame from the
- * engine, which composites the overlay onto a lit material instead. Neither the
- * sun nor the exposure may change with a slider, so the preview keeps the
- * surface opaque; the still honours the opacity in its overlay pass.
- */
-function applyTerrainShading(mesh: THREE.Mesh, solid: boolean, hillshade: boolean): void {
-  const material = mesh.material as THREE.MeshStandardMaterial;
-  const { drape = null, ramp = false, hillshade: hillshadeMap = null } = mesh.userData as ShadingRecord;
-  // Material shows the cartography: a draped raster when one is attached,
-  // otherwise the elevation ramp when a colormap is chosen. Solid is clay.
-  // Hillshade rides on top unless a raster drape is already there.
-  const draped = !solid && drape !== null;
-  const ramped = !solid && !draped && ramp;
-  const map = draped ? drape : hillshade ? hillshadeMap : null;
-  const colour = draped || ramped ? 0xffffff : CLAY_COLOUR;
-  // Playback re-applies shading on every snapshot; only touch the material
-  // when the mode (or the drape/ramp) actually changed, so `needsUpdate` does
-  // not rebuild the program every frame.
-  let changed = false;
-  if (material.map !== map) {
-    material.map = map;
-    changed = true;
-  }
-  if (material.vertexColors !== ramped) {
-    material.vertexColors = ramped;
-    changed = true;
-  }
-  if (material.color.getHex() !== colour) {
-    material.color.setHex(colour);
-    changed = true;
-  }
-  if (material.transparent) {
-    material.transparent = false;
-    changed = true;
-  }
-  if (material.opacity !== 1) {
-    material.opacity = 1;
-    changed = true;
-  }
-  if (changed) material.needsUpdate = true;
-}
-
-/** Re-apply the mode's shading to one object's built content. */
-function applyShading(
-  runtime: Runtime,
-  object: SceneObject,
-  mode: ViewportMode,
-  hillshade: boolean,
-): void {
-  const group = runtime.objects.get(object.id);
-  if (!group) return;
-  const solid = mode === "solid";
-  if (object.kind.type === "terrain") {
-    for (const child of group.children) {
-      if (child instanceof THREE.Mesh) applyTerrainShading(child, solid, hillshade);
-    }
-    return;
-  }
-  if (object.kind.type === "mesh") setSolidShading(group, solid);
-}
-
-/**
- * Environment lighting and backdrop for the current mode.
- *
- * Solid stays neutral: no IBL and no HDRI sky (the clay view is for shape).
- * Material uses the project HDRI — including as the background, like Blender's
- * Material preview — or the built-in studio sky. The project's IBL intensity
- * scales the light; the fallback is additionally dimmed so it reads as fill.
- */
-function recompileMaterials(runtime: Runtime): void {
-  for (const group of runtime.objects.values()) {
-    group.traverse((node) => {
-      const mesh = node as THREE.Mesh;
-      const material = mesh.material as THREE.Material | THREE.Material[] | undefined;
-      if (Array.isArray(material)) material.forEach((entry) => (entry.needsUpdate = true));
-      else if (material) material.needsUpdate = true;
-    });
-  }
-}
-
-/**
- * The GPU rejected a draw: three's shadow depth texture with a comparison
- * sampler, or half-float filtering (WebKit/ANGLE). Degrade one step at a time
- * and say so in the viewport instead of spamming INVALID_OPERATION forever.
- * Returns the note to show.
- */
-function applyGpuStep(runtime: Runtime): string {
-  runtime.glStep += 1;
-  const step = runtime.glStep;
-  if (step >= 1) {
-    runtime.renderer.shadowMap.type = THREE.BasicShadowMap;
-    recompileMaterials(runtime);
-  }
-  if (step >= 2) {
-    // Keep the 8-bit backdrop; drop only the IBL, which needs the half-float
-    // PMREM output the platform cannot sample. Every mode now needs the same
-    // fallback fill the engine's environment would have provided.
-    runtime.environment = null;
-    runtime.scene.environment = null;
-    runtime.hemi.intensity = 0.25;
-  }
-  if (step >= GPU_STEP_WITHOUT_SUN_SHADOWS) {
-    runtime.sun.castShadow = false;
-    for (const group of runtime.objects.values()) {
-      group.traverse((node) => {
-        const mesh = node as THREE.Mesh;
-        if (mesh.isMesh) mesh.castShadow = false;
-      });
-    }
-  }
-  return step === 1
-    ? "GPU limit: hard shadows"
-    : step === 2
-      ? "GPU limit: no image-based lighting"
-      : "GPU limit: shadows off";
-}
-
-/**
- * Environment lighting and backdrop for the current mode.
- *
- * Lighting is identical in every mode: one sun, one environment. Solid and
- * Material differ only in the surface they show (clay vs. albedo) and in the
- * backdrop (neutral vs. the project HDRI). The project's IBL intensity scales
- * the environment exactly as it scales the engine's.
- */
-function applyEnvironment(
-  runtime: Runtime,
-  mode: "solid" | "material",
-  iblIntensity: number,
-  backgroundIntensity: number,
-): void {
-  const solid = mode === "solid";
-  const noIbl = runtime.glStep >= 2;
-  runtime.scene.environment = noIbl ? null : runtime.environment;
-  runtime.scene.environmentIntensity = noIbl ? 0 : iblIntensity;
-  // The engine applies no ambient beyond the environment image, so neither does
-  // the preview. Only a device that cannot sample the environment (glStep 2)
-  // gets the fallback fill, and then every mode gets it.
-  runtime.hemi.intensity = noIbl ? 0.25 : 0;
-  const backdrop = runtime.environmentBackground;
-  if (solid || !backdrop || backgroundIntensity <= 0.001) {
-    // Solid stays neutral; 0 on the slider hides the HDRI and leaves the
-    // neutral studio backdrop rather than fading to black.
-    runtime.scene.background = solid ? SOLID_BG : MATERIAL_BG;
-    runtime.scene.backgroundIntensity = 1;
-  } else {
-    runtime.scene.background = backdrop;
-    runtime.scene.backgroundIntensity = backgroundIntensity;
-  }
-}
-
-/**
- * Apply the project's shadow settings to the directional light.
- *
- * The still renders with the project's shadow filter and map size
- * (`renderer_config.shadows`: `shadowTechnique`, `shadowResolution`,
- * `slope_scale_bias` 1e-04, `normal_bias` 1e-05). The preview honours the
- * filter and the map size: `pcf` keeps three's PCF, `pcss` maps to
- * PCFSoftShadowMap (three has no blocker search — this is the softer PCF
- * variant, not the engine's PCSS). The slope bias maps to a depth bias of
- * the same magnitude, with a world-space normal bias so the 12-unit viewer
- * does not acne at grazing light.
- *
- * The engine's ray-marched sun visibility has no equivalent in three.js:
- * a ridge cannot shadow the ground behind it here. That gap is documented,
- * not worked around.
- */
-function applyShadowRig(runtime: Runtime, rig: LightingRig): void {
-  const enabled = rig.shadows.enabled && runtime.glStep < GPU_STEP_WITHOUT_SUN_SHADOWS;
-  const key = `${enabled ? 1 : 0}|${rig.shadows.technique}|${rig.shadows.resolution}`;
-  runtime.sun.castShadow = enabled;
-  if (runtime.shadowKey === key) return;
-  runtime.shadowKey = key;
-  const size = Math.max(256, Math.min(8192, Math.round(rig.shadows.resolution)));
-  if (runtime.sun.shadow.mapSize.x !== size) {
-    runtime.sun.shadow.mapSize.set(size, size);
-    // A map of a different size never reallocates on its own: free it and
-    // the next frame builds one at the new size.
-    if (runtime.sun.shadow.map) {
-      runtime.sun.shadow.map.dispose();
-      runtime.sun.shadow.map = null;
-    }
-  }
-  // The still's slope_scale_bias is a slope-proportional depth offset; at
-  // the viewer's scale the same magnitude is applied uniformly.
-  runtime.sun.shadow.bias = -1.0e-4;
-  runtime.sun.shadow.normalBias = 0.05;
-  const type =
-    rig.shadows.technique === "pcss" ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
-  if (runtime.renderer.shadowMap.type !== type) {
-    runtime.renderer.shadowMap.type = type;
-    // three bakes the PCF strides into the material programs; a type change
-    // without a recompile keeps stale samplers.
-    recompileMaterials(runtime);
-  }
-}
-
-/**
- * A displaced grid from a sampled DEM.
- *
- * The Studio viewport is a preview: this is real elevation data at reduced
- * resolution, scaled so the scene fits the viewport. Forge3D still receives the
- * original GeoTIFF and renders the full-resolution surface.
- *
- * The surface is neutral clay here. Elevation shading used to double as a fake
- * albedo ramp; Solid must show no colour at all, and Material supplies the real
- * drape ([`applyTerrainShading`]).
- */
-/**
- * Hillshade: a greyscale relief map baked from the DEM's slope/aspect against
- * a fixed sun azimuth/altitude (matches QGIS: 315° azimuth, 45° altitude, ½ past). Keyed to
- * the grid's metric resolution, not the preview's world scale. Tracks the
- * terrain data, not the camera, so it composes with any view direction.
- */
-function bakeHillshade(preview: ViewportTerrain["preview"]): THREE.DataTexture {
-  const { resolution } = preview;
-  const data = hillshadePixels(preview);
-  const texture = new THREE.DataTexture(
-    data,
-    resolution,
-    resolution,
-    THREE.RGBAFormat,
-    THREE.UnsignedByteType,
-  );
-  texture.flipY = true;
-  texture.colorSpace = THREE.NoColorSpace;
-  texture.magFilter = THREE.LinearFilter;
-  texture.minFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
-  texture.needsUpdate = true;
-  return texture;
-}
-
-function buildTerrainMesh(
-  terrain: ViewportTerrain,
-  ramp: { stops: [number, number, number][]; strength: number } | null,
-  hillshade: boolean,
-  sun: {
-    /** Baked ray-march matches the still's `sun_visibility` (its direction
-     *  toward the sun and the project's step count). */
-    toward: [number, number, number];
-    steps: number;
-  } | null,
-): THREE.Mesh {
-  const { preview, zScale } = terrain;
-  const resolution = preview.resolution;
-  const geometry = new THREE.PlaneGeometry(1, 1, resolution - 1, resolution - 1);
-  geometry.rotateX(-Math.PI / 2);
-
-  const [spanX, spanZ] = terrainGroundSpan(preview);
-  const horizontal = studioUnitsPerGroundUnit(preview);
-  const minElevation = preview.minElevation;
-
-  const position = geometry.attributes.position as THREE.BufferAttribute;
-  const span = Math.max(1e-6, preview.maxElevation - preview.minElevation);
-  const colours = ramp ? new Float32Array(position.count * 3) : null;
-  for (let index = 0; index < position.count; index += 1) {
-    const row = Math.floor(index / resolution);
-    const column = index % resolution;
-    const elevation = preview.heights[row * resolution + column] ?? minElevation;
-    position.setY(index, terrainVertexRelief(preview, elevation) * zScale * horizontal);
-    if (colours && ramp) {
-      // The same elevation domain the renderer maps through the LUT, and the
-      // engine's linear stops — which is the space vertex colours live in.
-      const [r, g, b] = rampColor(
-        ramp.stops,
-        (elevation - minElevation) / span,
-        ramp.strength,
-      );
-      colours[index * 3] = r;
-      colours[index * 3 + 1] = g;
-      colours[index * 3 + 2] = b;
-    }
-  }
-  if (colours) {
-    geometry.setAttribute("color", new THREE.BufferAttribute(colours, 3));
-  }
-
-  geometry.computeVertexNormals();
-  let meshSunVisibilityTexture: THREE.DataTexture | null = null;
-  // The still lights terrain with lambert_physical: a Lambertian BRDF with
-  // direct-sun visibility — no specular lobe, not even a dielectric one.
-  // MeshPhysicalMaterial with specularIntensity 0 is exactly that, so the
-  // Material preview's slopes glint no more than the clay would.
-  const material = new THREE.MeshPhysicalMaterial({
-    color: CLAY_COLOUR,
-    roughness: 0.95,
-    metalness: 0.0,
-    specularIntensity: 0.0,
-    side: THREE.DoubleSide,
-  });
-  if (sun) {
-    const bytes = bakeSunVisibility({
-      heights: preview.heights,
-      resolution: preview.resolution,
-      minElevation: preview.minElevation,
-      spanXz: [spanX, spanZ],
-      zScale,
-      toward: sun.toward,
-      steps: sun.steps,
-    });
-    const rgba = visibilityBytesToRgba(bytes);
-    const texture = new THREE.DataTexture(
-      rgba,
-      preview.resolution,
-      preview.resolution,
-      THREE.RGBAFormat,
-      THREE.UnsignedByteType,
-    );
-    texture.flipY = true;
-    texture.colorSpace = THREE.NoColorSpace;
-    texture.magFilter = THREE.LinearFilter;
-    texture.minFilter = THREE.LinearFilter;
-    texture.generateMipmaps = false;
-    texture.needsUpdate = true;
-    // Multiply the direct-light irradiance term, like the still's
-    // `direct_radiance * terrain_visibility`.
-    material.onBeforeCompile = (shader) => {
-      // Fail loudly if three's chunk ever stops matching this literal:
-      // a silent no-op patch would render a lit frame with no shadow at all.
-      const ORIGINAL_IRRADIANCE =
-        "vec3 irradiance = dotNL * directLight.color;";
-      // onBeforeCompile runs before three.js expands its shader includes.
-      const physicalInclude = "#include <lights_physical_pars_fragment>";
-      const physicalLighting = THREE.ShaderChunk.lights_physical_pars_fragment;
-      if (!shader.fragmentShader.includes(physicalInclude) || !physicalLighting.includes(ORIGINAL_IRRADIANCE)) {
-        throw new Error(
-          "the heightfield sun-visibility patch expected an irradiance line in the physical shader that is not there",
-        );
-      }
-      shader.uniforms.sunVisibility = { value: texture };
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          "void main() {",
-          "varying vec2 sunVisibilityUv;\nvoid main() {",
-        )
-        .replace(
-          "#include <begin_vertex>",
-          "#include <begin_vertex>\n  sunVisibilityUv = uv;",
-        );
-      const terrainLighting = physicalLighting.replace(
-        ORIGINAL_IRRADIANCE,
-        "vec3 irradiance = dotNL * directLight.color * texture2D(sunVisibility, sunVisibilityUv).r;",
-      );
-      shader.fragmentShader = shader.fragmentShader.replace(physicalInclude, () =>
-        `varying vec2 sunVisibilityUv;\nuniform sampler2D sunVisibility;\n${terrainLighting}`,
-      );
-    };
-    material.customProgramCacheKey = () => "sunVisibilityTerrain";
-    meshSunVisibilityTexture = texture;
-  }
-  // Hillshade stays in the mesh so the workspace can flip it live; its
-  // texture is baked once against the DEM.
-  const hillshadeTexel = bakeHillshade(preview);
-  if (hillshade) {
-    material.map = hillshadeTexel;
-    material.vertexColors = colours !== null;
-  }
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  // The grid is built in unit space; the footprint is what gives it metres.
-  mesh.scale.set(spanX * horizontal, 1, spanZ * horizontal);
-  mesh.userData.owned = true;
-  mesh.userData.studioMaterial = mesh.material;
-  mesh.userData.drape = null;
-  mesh.userData.hillshade = hillshadeTexel;
-  mesh.userData.forgeTerrain = terrain;
-  mesh.userData.sunVisibility = meshSunVisibilityTexture;
-  // Whether this mesh carries an elevation ramp at all (the attribute is fixed
-  // once built; the mode decides if it is shown).
-  mesh.userData.ramp = colours !== null;
-  // Used by the viewport diagnostics to convert local units to ground units.
-  mesh.userData.elevation = { min: minElevation, scale: Math.max(1e-9, zScale * horizontal) };
-  return mesh;
-}
-
-/** One label anchor: where its div goes, and what it says. */
 interface CartographyAnchor {
   id: string;
   text: string;
@@ -685,65 +137,6 @@ function labelInk(rgba: [number, number, number, number] | undefined): {
 }
 
 /** Remove every overlay child (draped lines and filled polygon meshes) and its GPU buffers. */
-function disposeOverlayObjects(group: THREE.Group): void {
-  for (const child of [...group.children]) {
-    group.remove(child);
-    const line = child as LineSegments2;
-    line.geometry?.dispose();
-    (line.material as LineMaterial | undefined)?.dispose();
-  }
-}
-
-function addEditorStrokes(runtime: Runtime, container: HTMLElement, layer: MapStrokeLayer, order: number) {
-  const groups = new Map<string, { colour: number[]; positions: number[] }>();
-  for (const { colour, endpoints } of layer.lines) {
-    const key = colour.join(",");
-    const group = groups.get(key) ?? { colour, positions: [] };
-    for (const coordinate of endpoints) group.positions.push(coordinate);
-    groups.set(key, group);
-  }
-  for (const { colour, positions } of groups.values()) {
-    const geometry = new LineSegmentsGeometry().setPositions(positions);
-    const material = new LineMaterial({ color: new THREE.Color(colour[0], colour[1], colour[2]),
-      linewidth: layer.width, transparent: true, opacity: colour[3], depthTest: true, depthWrite: false });
-    material.resolution.set(container.clientWidth, container.clientHeight);
-    const line = new LineSegments2(geometry, material);
-    line.frustumCulled = false;
-    line.renderOrder = 4 + order;
-    runtime.overlay.add(line);
-    runtime.lineMaterials.push(material);
-  }
-}
-
-interface LabelView {
-  rect: DOMRectReadOnly;
-  localToWorld: THREE.Matrix4;
-  viewMatrix: THREE.Matrix4;
-  projectionMatrix: THREE.Matrix4;
-  studioUnitsPerUnit: number;
-  occludes(anchor: THREE.Vector3, endOffset: number): boolean;
-}
-
-function editorLabelView(runtime: Runtime, terrain: ViewportTerrain, camera: THREE.PerspectiveCamera,
-  rect: DOMRectReadOnly): LabelView | undefined {
-  const group = runtime.objects.get(terrain.request.objectId);
-  const mesh = group?.children.find(child => child.userData.forgeTerrain === terrain);
-  if (!group?.visible || !mesh) return;
-  const ray = new THREE.Raycaster(), direction = new THREE.Vector3();
-  return {
-    rect, localToWorld: group.matrixWorld,
-    viewMatrix: camera.matrixWorldInverse, projectionMatrix: camera.projectionMatrix,
-    studioUnitsPerUnit: 1,
-    occludes(anchor, endOffset) {
-      direction.subVectors(anchor, camera.position);
-      ray.far = direction.length() - endOffset;
-      if (ray.far <= 0) return false;
-      ray.set(camera.position, direction.normalize());
-      return ray.intersectObject(mesh, false).length > 0;
-    },
-  };
-}
-
 function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, view: LabelView, layout: DOMRectReadOnly) {
   const { rect } = view;
   const world = new THREE.Vector3();
@@ -842,42 +235,6 @@ function requestedTerrainResolution(asset: Asset | undefined, span: [number, num
   return Number.isFinite(maxSpan) && maxSpan > 0 ? remoteRung : TERRAIN_RUNGS[0];
 }
 
-// A placement group carries the ancestor matrix separately from editable
-// local TRS and from the mesh children rebuilt by disposeChildren.
-function removeObjectGroup(scene: THREE.Scene, group: THREE.Group) {
-  scene.remove(group.parent && group.parent !== scene ? group.parent : group);
-}
-
-function applyTransform(group: THREE.Object3D, transform: Transform): void {
-  group.position.set(
-    transform.translation.x,
-    transform.translation.y,
-    transform.translation.z,
-  );
-  // Studio's model applies X, then Y, then Z (`Rz * Ry * Rx`), which is three's
-  // "ZYX" order — see crates/studio-core/src/math.rs.
-  group.rotation.set(
-    transform.rotationDeg.x * DEG,
-    transform.rotationDeg.y * DEG,
-    transform.rotationDeg.z * DEG,
-    "ZYX",
-  );
-  group.scale.set(transform.scale.x, transform.scale.y, transform.scale.z);
-}
-
-function readTransform(object: THREE.Object3D): Transform {
-  const euler = new THREE.Euler().setFromQuaternion(object.quaternion, "ZYX");
-  return {
-    translation: { x: object.position.x, y: object.position.y, z: object.position.z },
-    rotationDeg: {
-      x: euler.x / DEG,
-      y: euler.y / DEG,
-      z: euler.z / DEG,
-    },
-    scale: { x: object.scale.x, y: object.scale.y, z: object.scale.z },
-  };
-}
-
 /**
  * A camera as the scene transform the renderer expects.
  *
@@ -893,47 +250,6 @@ function cameraTransform(camera: THREE.PerspectiveCamera): Transform {
     rotationDeg: { x: euler.x / DEG, y: euler.y / DEG, z: euler.z / DEG },
     scale: { x: 1, y: 1, z: 1 },
   };
-}
-
-/**
- * Remove a group's contents. Only geometry this crate created is disposed:
- * imported glTF scenes share geometry and materials with the asset cache, and
- * disposing them would break every other object using the same file. The one
- * material we always own is the Solid clay we put on that clone.
- */
-function disposeChildren(group: THREE.Group): void {
-  const releaseAsset = group.userData.releaseAsset as (() => void) | undefined;
-  for (const child of [...group.children]) {
-    group.remove(child);
-    const owned = !releaseAsset && Boolean(child.userData.owned);
-    const seen = new Set<THREE.Material>();
-    const disposeMaterial = (material: unknown) => {
-      if (!material) return;
-      const entries = Array.isArray(material) ? material : [material];
-      for (const entry of entries as THREE.Material[]) {
-        if (seen.has(entry)) continue;
-        seen.add(entry);
-        entry.dispose();
-      }
-    };
-    child.traverse((node) => {
-      const mesh = node as {
-        geometry?: { dispose(): void };
-        material?: THREE.Material | THREE.Material[];
-        userData?: ShadingRecord;
-      };
-      if (owned) {
-        mesh.geometry?.dispose();
-        disposeMaterial(mesh.material);
-        disposeMaterial(mesh.userData?.studioMaterial);
-        mesh.userData?.hillshade?.dispose();
-        mesh.userData?.sunVisibility?.dispose();
-      }
-      disposeMaterial(mesh.userData?.clayMaterial);
-    });
-  }
-  releaseAsset?.();
-  delete group.userData.releaseAsset;
 }
 
 interface EditorTexture {
@@ -1007,7 +323,6 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   });
   const remoteRung = hasRemoteTerrain ? ladderRung : TERRAIN_RUNGS[0];
   const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const xGripRef = useRef<HTMLButtonElement>(null);
   const transformHandlesRef = useRef<ViewportTransform | null>(null);
   const single = project?.selection.length === 1 && scene?.objects.find(object => object.id === project.selection[0]);
@@ -1024,7 +339,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const runtimeRef = useRef<Runtime | null>(null);
   const pressRef = useRef<{ id: number; x: number; y: number; generation: number } | null>(null);
-  const editorRef = useRef<EditorViewport | null>(null);
+  const editorRef = useRef<(EditorViewport & { module: typeof import("./threeEditor") }) | null>(null);
+  const editorWantedRef = useRef(false);
   const editorErrorRef = useRef<string>(undefined);
   const hostSyncRef = useRef<() => void>(null);
   const scheduleFrameRef = useRef<() => void>(null);
@@ -1245,9 +561,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
 
   useEffect(() => {
     const container = containerRef.current;
-    const canvas = canvasRef.current;
     const grip = xGripRef.current;
-    if (!container || !canvas || !grip) return;
+    if (!container || !grip) return;
 
     const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 2000);
     const target = orbitTarget.set(0, 0.8, 0);
@@ -1264,10 +579,9 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     const terrainSurface = document.createElement("div");
     terrainSurface.className = "viewport-terrain-surface";
     terrainSurface.append(terrainCanvas);
-    container.insertBefore(terrainSurface, canvas);
+    container.prepend(terrainSurface);
     let dirty = true;
     let mounted = true;
-    let wantsEditor = false;
     let animation: number | undefined;
     const scheduleFrame = () => {
       if (mounted && animation === undefined) animation = requestAnimationFrame(tick);
@@ -1339,25 +653,6 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       updateAnchors(undefined, camera);
     }, (source, resolution, heights, owner) => {
       if (mounted && terrainViewport.owns(owner) && viewport.admitTerrain(source, resolution, heights, owner)) previewsChanged(version => version + 1);
-    }, (pixel, frame, depth) => {
-      const runtime = runtimeRef.current, editor = editorRef.current;
-      if (!editor || !runtime) return false;
-      if (!displayed?.gpu || displayed.frame !== frame || viewport.current !== frame || !lastTerrain?.submitted) return true;
-      const rect = terrainCanvas.getBoundingClientRect();
-      const x = rect.left + (pixel[0] + .5) * rect.width / lastTerrain.width;
-      const y = rect.top + (pixel[1] + .5) * rect.height / lastTerrain.height;
-      const gl = runtime.renderer.getContext();
-      const editorPixel = canvasPixel(x, y, canvas.getBoundingClientRect(),
-        {width: gl.drawingBufferWidth, height: gl.drawingBufferHeight});
-      if (!editorPixel) return true;
-      const rgba = new Uint8Array(4);
-      try {
-        editor.present(lastTerrain, lastPreviewError, displayedCamera, depth);
-        gl.readPixels(editorPixel[0], gl.drawingBufferHeight - 1 - editorPixel[1], 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-        return rgba[3] === 255;
-      } finally {
-        if (depth !== undefined) editor.present(lastTerrain, lastPreviewError, displayedCamera);
-      }
     }, loadColormapStops, scheduleFrame);
     retryWebGpuRef.current = () => terrainViewport.retryWebGpu();
     const transformHandles = new ViewportTransform(grip, terrainCanvas, () => {
@@ -1383,7 +678,6 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     type PendingPreview = { request: TerrainPreviewRequest; current(): boolean; samplingCurrent(): boolean; error?: string };
     const previews = new Map<string, PendingPreview>();
     const view = () => {
-      const runtime = runtimeRef.current;
       const frame = viewport.current;
       const map = mapRef.current;
       const mappedTerrain = map && frame.terrains.get(map.terrain.request.objectId) === map.terrain ? map : undefined;
@@ -1405,7 +699,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
-        editor: runtime ? { objects: runtime.objects } : undefined,
+        editorReady: !!editorRef.current,
         editorError: editorErrorRef.current };
     };
 
@@ -1533,7 +827,6 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     let lastPreviewError: string | undefined;
     let rejectedSelection: readonly string[] | undefined;
     const freeCamera = new FreeCamera(camera, target);
-    // Hybrid and fallback both have an editor. Its canvas already owns input.
     const hostNavigates = () => !runtimeRef.current && owner === "orbit" && !transformHandles.active;
     const flyKeys = new Set<string>();
     const flyAngles = new THREE.Euler(0, 0, 0, "YXZ");
@@ -1547,7 +840,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     };
     let navigationChanged = false;
     const inputSurface = (event: Event) =>
-      event.target === canvas || event.target === container || event.target === terrainCanvas ||
+      event.target === editorRef.current?.canvas || event.target === container || event.target === terrainCanvas ||
       grip.parentElement!.contains(event.target as Node);
     let lastSample = -Infinity;
     let hoverTimer: number | undefined;
@@ -1661,7 +954,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         drag = { id: event.pointerId, kind, x: event.clientX, y: event.clientY };
         container.setPointerCapture(event.pointerId);
       }
-      if (runtimeRef.current?.orbit.enabled && event.target === canvas) orbitPointers.add(event.pointerId);
+      if (runtimeRef.current?.orbit.enabled && event.target === editorRef.current?.canvas) orbitPointers.add(event.pointerId);
       // A second contact starts a navigation gesture even if the first finger stays still.
       const canPick = event.isPrimary && event.button === 0 && inputSurface(event) && viewportModeRef.current !== "rendered";
       pressRef.current = canPick
@@ -1752,7 +1045,9 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       const presentation = displayed;
       const frame = presentation?.frame, dimensions = frame?.dimensions;
       if (!presentation || !frame || !dimensions) return;
-      const surface = presentation.gpu ? terrainCanvas : canvas;
+      const editor = editorRef.current;
+      const surface = presentation.gpu ? terrainCanvas : editor?.canvas;
+      if (!surface) return;
       const rect = surface.getBoundingClientRect();
       const pixel = canvasPixel(event.clientX, event.clientY, rect, presentation.size);
       const runtime = runtimeRef.current;
@@ -1769,24 +1064,12 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (!pixel || !current()) return;
 
       const pick = presentation.gpu ? terrainViewport.pick(frame, pixel) : undefined;
-      const gl = runtime?.renderer.getContext();
-      const editorSize = gl && { ...dimensions, width: gl.drawingBufferWidth, height: gl.drawingBufferHeight };
-      const editorPixel = editorSize && canvasPixel(event.clientX, event.clientY, canvas.getBoundingClientRect(), editorSize);
       const additive = event.shiftKey || event.ctrlKey || event.metaKey;
       const selectedIds = async () => {
         const gpu = await pick;
         if (!current() || (presentation.gpu && !gpu)) return;
-        const owned = gpu?.visibleIds ?? [];
-        const hit = runtime && editorSize && editorPixel ? pickEditor(displayedCamera, editorSize, editorPixel, frame.objects, runtime.objects,
-          owned, gpu?.revision ?? presentation.revision, {
-            pointSizeRange: runtime.pointSizeRange, maxLineWidth: runtime.maxLineWidth,
-            gpuHit: gpu?.hit,
-            rasterDepths: candidates => editorRasterDepths(runtime, displayedCamera, editorSize, editorPixel, candidates),
-            primitiveVisible: (object, offset, instanceId) => editorPrimitiveVisible(runtime.renderer, runtime.depthBits, displayedCamera,
-              editorSize, editorPixel, object, offset, instanceId),
-            resolveDepth: candidates => editorDepthWinner(runtime, displayedCamera, editorSize, editorPixel, candidates, owned),
-          })
-          : gpu?.hit ?? null;
+        const hit = presentation.gpu ? gpu?.hit ?? null
+          : editor?.pick(displayedCamera, { ...dimensions, ...presentation.size }, pixel, frame, presentation.revision) ?? null;
         if (import.meta.env.DEV) lastPick = { pixel, hit, projectId: frame.projectId, projectGeneration: frame.projectGeneration };
         return hit ? [hit.id] : additive ? undefined : [];
       };
@@ -1828,9 +1111,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       let labelView: LabelView | undefined;
       if (viewport.current.settings.mode !== "rendered" && anchors.length && terrain &&
           viewport.current.terrains.get(terrain.request.objectId) === terrain) {
-        const runtime = runtimeRef.current;
-        labelView = terrainViewport.labelView(terrain);
-        if (!labelView && !presented && runtime) labelView = editorLabelView(runtime, terrain, drawCamera, canvas.getBoundingClientRect());
+        labelView = presented?.submitted ? terrainViewport.labelView(terrain) : editorRef.current?.labelView(terrain, drawCamera);
       }
       labelLayer.style.display = labelView ? "" : "none";
       if (labelView) projectLabels(anchors, labelDivsRef.current, labelView, labelLayer.getBoundingClientRect());
@@ -1858,7 +1139,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         if (!runtime && rejectedSelection !== selection.current) {
           rejectedSelection = terrainViewport.refreshSelection(selection.current) === false ? selection.current : undefined;
         }
-        if (redrawSelection && displayed) editor?.present(lastTerrain, lastPreviewError, displayedCamera);
+        if (redrawSelection && displayed) editor?.present(lastPreviewError, displayedCamera);
         // CSS can remap the existing pixels without resizing or submitting a new buffer.
         if (layoutChanged && displayed) {
           updateAnchors(lastTerrain, displayedCamera);
@@ -1879,19 +1160,27 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       const quaternion = camera.quaternion.toArray();
       setQuaternion(previous => previous.some((value, index) => Math.abs(value - quaternion[index]) > 1e-4) ? quaternion : previous);
       const next = view();
-      const choice = terrainViewport.prepare(next);
-      // Some material previews pair WebGPU terrain with editor-only meshes.
-      // Probe the same backend choice without an editor to detect that demand.
-      const needsEditor = choice.backend !== "forge3d-web" ||
-        (!!editor && terrainViewport.backend({ ...next, editor: undefined }).backend === "three");
-      if (needsEditor !== wantsEditor) {
-        wantsEditor = needsEditor;
-        setEditorRequested(needsEditor);
+      terrainViewport.sync(next);
+      const needsEditor = terrainViewport.backend(next).backend === "three";
+      // Dispose the active editor before preparing a WebGPU runtime.
+      if (editor && !needsEditor) {
+        editorWantedRef.current = false;
+        setEditorRequested(false);
+        return;
       }
-      if (needsEditor ? !editor && !editorErrorRef.current : !!editor) return;
+      const choice = terrainViewport.prepare(next);
+      const requestEditor = needsEditor && !choice.runtimePending;
+      if (requestEditor !== editorWantedRef.current) {
+        editorWantedRef.current = requestEditor;
+        setEditorRequested(requestEditor);
+      }
+      if (needsEditor && !editor && !editorErrorRef.current) {
+        terrainViewport.draw(next);
+        return;
+      }
       const previewError = preparePreviews(choice);
       const inputs = view();
-      let presented = terrainViewport.draw(inputs, previewError);
+      const presented = terrainViewport.draw(inputs, previewError);
       if (presented?.submitted === false && displayed?.gpu && lastTerrain?.submitted &&
           !terrainCanvas.hidden && terrainViewport.owns(lastTerrain.owner) && sameProject(displayed.frame, inputs.frame)) {
         if (layoutChanged) updateAnchors(lastTerrain, displayedCamera);
@@ -1900,14 +1189,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       // The standalone renderer consumes pose arrays. Refresh the pan basis
       // on submission, as three.js does when it renders the Field camera.
       if (!editor && presented?.submitted) camera.updateMatrix();
-      try {
-        editor?.present(presented, previewError);
-      } catch (error) {
-        if (!presented?.submitted || !presented.mixedMap) throw error;
-        terrainViewport.rejectDisplay(inputs, error);
-        presented = undefined;
-        editor?.present(presented, previewError);
-      }
+      editor?.present(previewError);
       lastTerrain = presented;
       lastPreviewError = previewError;
       updateAnchors(presented, camera);
@@ -1933,8 +1215,10 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       endDrag();
       freeCamera.clear();
       pressRef.current = null;
-      const orbit = runtimeRef.current?.orbit;
-      if (!orbit?.enabled) return;
+      const editor = editorRef.current;
+      const orbit = editor?.runtime.orbit;
+      if (!editor || !orbit?.enabled) return;
+      const { canvas } = editor;
       const eye = camera.position.clone(), pivot = target.clone(), rotation = camera.quaternion.clone();
       // Release OrbitControls' document listeners and pointer anchors as well
       // as its damping. Re-enabling input requires a new pointerdown.
@@ -2141,447 +1425,45 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   useEffect(() => {
     if (!editorRequested) return;
     const container = containerRef.current;
-    const canvas = canvasRef.current;
     const camera = cameraRef.current;
-    if (!container || !canvas || !camera) return;
-
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        canvas,
-        antialias: true,
-        alpha: true,
-        // Ask for the discrete adapter on hybrid hosts instead of letting the
-        // browser pick the power-saving one.
-        powerPreference: "high-performance",
+    if (!container || !camera) return;
+    let cancelled = false;
+    void import("./threeEditor").then(module => {
+      if (cancelled || !editorWantedRef.current) return;
+      const editor = module.mountThreeEditor({
+        container, camera, orbitTarget, viewport, mapGridRef, orbitAwaitingGesture,
+        skyPixels: studioSkyRadiance(),
+        orbitEnabled: () => !flyModeRef.current && !cameraViewRef.current,
+        showMapGrid: () => mapGridOnRef.current,
+        mapTerrainId: () => mapRef.current?.terrain.request.objectId,
+        committedTransform: id => stateRef.current?.project.scene.objects.find(object => object.id === id)?.transform,
+        interruptSelection: () => { pressRef.current = null; },
+        commit: (id, transform) => { void actionsRef.current.apply({ type: "setTransform", id, transform }); },
+        cameraMoved,
+        cameraStopped: finishCameraMove,
+        scheduleFrame: () => scheduleFrameRef.current?.(),
+        onGpuNote: setGpuNote,
       });
-    } catch (cause) {
-      editorErrorRef.current = `WebGL unavailable · ${viewportErrorReason(cause)}`;
-      canvas.hidden = true;
-      setEditorAvailable(false);
-      hostSyncRef.current?.();
-      return () => { editorErrorRef.current = undefined; };
-    }
-    canvas.hidden = false;
-    editorErrorRef.current = undefined;
-    setEditorAvailable(true);
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    // The renderer tone-maps (ACES, exposure 1.35); without this the viewport
-    // reads much brighter than the Rendered frame.
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.35;
-    // Material preview only, but the map must exist before any light casts.
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFShadowMap;
-
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(SOLID_BACKGROUND);
-
-    const eye = camera.position.clone(), rotation = camera.quaternion.clone(), pivot = orbitTarget.clone();
-    const orbit = new OrbitControls(camera, canvas);
-    orbit.target = orbitTarget;
-    orbit.enableDamping = true;
-    orbit.dampingFactor = 0.09;
-    orbit.screenSpacePanning = false;
-    orbit.minDistance = 0.8;
-    orbit.maxDistance = 150;
-    // Free orbit, Blender-style: the old 89.5° cap made it impossible to look
-    // at the scene from below the ground plane.
-    orbit.maxPolarAngle = Math.PI;
-    orbit.update();
-    camera.position.copy(eye);
-    camera.quaternion.copy(rotation);
-    orbitTarget.copy(pivot);
-    camera.updateMatrix();
-    orbit.enabled = !flyModeRef.current && !cameraViewRef.current;
-    orbitAwaitingGesture.current = true;
-
-    const gizmo = new TransformControls(camera, canvas);
-    gizmo.setSize(0.85);
-    scene.add(gizmo.getHelper());
-
-    const hemi = new THREE.HemisphereLight(0xc8d4e8, 0x1b1f26, 0);
-    const sun = new THREE.DirectionalLight(0xffffff, 3);
-    sun.position.set(6, 9, 4);
-    // One shadow rig for every mode: Solid and Material differ by the surface
-    // they show, not by how they are lit.
-    sun.castShadow = false;
-    sun.shadow.mapSize.set(1024, 1024);
-    sun.shadow.bias = -0.0008;
-    sun.shadow.camera.near = 0.5;
-    sun.shadow.camera.far = 80;
-    const shadowExtent = TERRAIN_VIEW_SIZE;
-    sun.shadow.camera.left = -shadowExtent;
-    sun.shadow.camera.right = shadowExtent;
-    sun.shadow.camera.top = shadowExtent;
-    sun.shadow.camera.bottom = -shadowExtent;
-    sun.shadow.camera.updateProjectionMatrix();
-    // Sun + environment only — the engine's terrain shader has no fill light,
-    // so neither does the preview. `hemi` is the fallback for a device that
-    // cannot sample the environment (see `applyGpuStep`).
-    scene.add(hemi, sun);
-
-    // The built-in sky is the *same* gradient the render service writes into its
-    // studio HDR (`write_sky_hdr` in studio_render.py), prefiltered once at
-    // mount and swapped for the project's HDRI when one is set. A device that
-    // cannot filter the float target keeps the fallback hemisphere light.
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    let studioEnvironment: THREE.Texture | null = null;
-    const skyPixels = studioSkyRadiance();
-    const sky = new THREE.DataTexture(skyPixels.data, skyPixels.width, skyPixels.height, THREE.RGBAFormat, THREE.FloatType);
-    sky.colorSpace = THREE.LinearSRGBColorSpace;
-    sky.mapping = THREE.EquirectangularReflectionMapping;
-    sky.needsUpdate = true;
-    try {
-      studioEnvironment = pmrem.fromEquirectangular(sky).texture;
-    } catch {
-      studioEnvironment = null;
-    } finally {
-      sky.dispose();
-    }
-
-    const grid = new THREE.GridHelper(MODELLING_GRID_SIZE, MODELLING_GRID_DIVISIONS, MODELLING_GRID_CENTRE, MODELLING_GRID_LINE);
-    const gridMaterial = grid.material as THREE.Material;
-    gridMaterial.transparent = true;
-    gridMaterial.opacity = GRID_OPACITY;
-    scene.add(grid);
-
-    const axes = new THREE.AxesHelper(1.1);
-    scene.add(axes);
-
-    const overlay = new THREE.Group();
-    overlay.matrixAutoUpdate = false;
-    overlay.name = "cartography-overlay";
-    overlay.userData.owned = true;
-    scene.add(overlay);
-
-    const gl = renderer.getContext();
-    let needsRender = true;
-    const runtime: Runtime = {
-      pointSizeRange: gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE),
-      maxLineWidth: gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)[1],
-      depthBits: gl.getParameter(gl.DEPTH_BITS),
-      renderer,
-      scene,
-      camera,
-      orbit,
-      gizmo,
-      sun,
-      hemi,
-      grid,
-      objects: new Map(),
-      helpers: [],
-      helperKey: "",
-      studioEnvironment,
-      environment: studioEnvironment,
-      environmentBackground: null,
-      pmrem,
-      overlay,
-      lineMaterials: [],
-      shadowKey: "",
-      glStep: 0,
-      glProbed: false,
-      get needsRender() { return needsRender; },
-      set needsRender(value) {
-        needsRender = value;
-        if (value && runtimeRef.current === this) scheduleFrameRef.current?.();
-      },
-      selectionNeedsRender: false,
-    };
-    runtimeRef.current = runtime;
-    const resize = ({ cssWidth: width, cssHeight: height, pixelRatio }: ViewportDimensions) => {
-      renderer.setDrawingBufferSize(width, height, pixelRatio);
-      // Three rounds the viewport on resize but floors the drawing buffer.
-      // Rebind the display target so its first draw uses the same physical
-      // viewport as subsequent draws after an offscreen pick.
-      renderer.setRenderTarget(null);
-      for (const line of runtime.lineMaterials) line.resolution.set(width, height);
-    };
-
-    gizmo.addEventListener("dragging-changed", (event) => {
-      // Fly mode owns the camera: re-enabling OrbitControls here would let its
-      // own pointer handlers rotate the camera behind the fly-look handler.
-      if (event.value) pressRef.current = null;
-      orbit.enabled = !event.value && !flyModeRef.current && !cameraViewRef.current;
-    });
-    gizmo.addEventListener("objectChange", () => {
-      const dragged = gizmo.object;
-      if (dragged) {
-        const hierarchy = new Map(viewport.current.objects.map(o => [o.id,o]));
-        const id = dragged.userData.studioId;
-        const authored = hierarchy.get(id);
-        if (authored) hierarchy.set(id, { ...authored, translation: dragged.position.toArray(),
-          scale: dragged.scale.toArray(), rotationDeg: [dragged.rotation.x / DEG, dragged.rotation.y / DEG, dragged.rotation.z / DEG] });
-        for (const object of hierarchy.values()) {
-          const placement = runtime.objects.get(object.id)?.parent;
-          if (!object.visible || !object.parent || !placement || placement === runtime.scene) continue;
-          placement.matrix.copy(objectParentWorld(object.parent, hierarchy).matrix);
-          placement.updateMatrixWorld(true);
-        }
-        const sun = sceneSun([...hierarchy.values()], runtime.objects);
-        if (sun) runtime.sun.position.fromArray(sun.direction).multiplyScalar(-20);
-      }
-      for (const helper of runtime.helpers) helper.update();
-      // The gizmo moves the object directly; the command that records it is
-      // applied later, so this frame has to be drawn on its own.
-      runtime.needsRender = true;
-    });
-    // Rendered mode follows the camera. A viewport frame is throttled to one
-    // per 120 ms (the SSAO pass, which alone costs ~4.8 s, is reserved for
-    // final stills), and the session keeps only the newest pending request, so
-    // a drag does not queue frames it cannot finish.
-    orbit.addEventListener("change", () => {
-      if (!orbit.enabled) return;
-      orbitAwaitingGesture.current = false;
-      runtime.needsRender = true;
-      cameraMoved(orbit.getDistance());
-    });
-    orbit.addEventListener("end", finishCameraMove);
-
-    gizmo.addEventListener("mouseUp", () => {
-      const target = gizmo.object;
-      const id = target?.userData.studioId as string | undefined;
-      if (!target || !id) return;
-      void actionsRef.current.apply({
-        type: "setTransform",
-        id,
-        transform: readTransform(target),
-      });
-    });
-
-    const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2();
-
-    const cursorElevation: EditorViewport["cursorElevation"] = (clientX, clientY, displayedCamera) => {
-      const rect = canvas.getBoundingClientRect();
-      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(pointer, displayedCamera);
-      const terrains: THREE.Object3D[] = [];
-      for (const [id, terrain] of viewport.current.terrains) {
-        runtime.objects.get(id)?.traverseVisible(child => {
-          if (child.userData.forgeTerrain === terrain && child.userData.elevation) terrains.push(child);
-        });
-      }
-      const hit = terrains.length ? raycaster.intersectObjects(terrains, false)[0] : undefined;
-      if (!hit) return null;
-      const { min, scale } = hit.object.userData.elevation as { min: number; scale: number };
-      return min + hit.object.worldToLocal(hit.point.clone()).y / scale;
-    };
-
-    const orbitEye = new THREE.Vector3(), orbitPivot = new THREE.Vector3();
-    const update = () => {
-      let moved = false;
-      if (orbit.enabled && !orbitAwaitingGesture.current && !gizmo.dragging) {
-        orbitEye.copy(camera.position);
-        orbitPivot.copy(orbit.target);
-        moved = orbit.update();
-        // OrbitControls can still accumulate motion below its change threshold.
-        if (orbitEye.distanceToSquared(camera.position) + orbitPivot.distanceToSquared(orbit.target) > 1e-18) {
-          scheduleFrameRef.current?.();
-        }
-      }
-      runtime.overlay.visible = viewportModeRef.current !== "rendered" && viewport.current.terrains.size > 0;
-      const surfaceId = runtime.overlay.visible && runtime.overlay.children.length > 0 && mapRef.current?.terrain.request.objectId;
-      const terrainGroup = surfaceId ? runtime.objects.get(surfaceId) : undefined;
-      if (terrainGroup) {
-        // The overlay and terrain group are siblings. Follow live gizmo edits
-        // as well as project edits without fetching the layer geometry again.
-        terrainGroup.updateMatrix();
-        if (!runtime.overlay.matrix.equals(terrainGroup.matrix)) {
-          terrainGroup.updateMatrixWorld(true);
-          runtime.overlay.matrix.copy(terrainGroup.matrix);
-          runtime.overlay.updateMatrixWorld(true);
-          runtime.needsRender = true;
-        }
-      }
-      const mapGrid = mapGridRef.current;
-      if (mapGrid && !mapGrid.attachedTo(runtime.scene)) {
-        mapGrid.dispose();
-        mapGridRef.current = null;
-      }
-      for (const helper of runtime.helpers) helper.update();
-      return moved;
-    };
-
-    const depthMaterials = new WeakMap<THREE.Material, THREE.Material>();
-    const depthOnly = (source: THREE.Material) => {
-      let material = depthMaterials.get(source);
-      if (!material) {
-        material = source.clone();
-        material.colorWrite = false;
-        material.depthWrite = true;
-        material.transparent = false;
-        if (source.transparent) material.alphaTest = Math.max(source.alphaTest, 1e-6);
-        const depth = material;
-        const disposeDepth = () => {
-          depth.dispose();
-          depthMaterials.delete(source);
-          source.removeEventListener("dispose", disposeDepth);
-        };
-        source.addEventListener("dispose", disposeDepth);
-        depthMaterials.set(source, material);
-      }
-      return material;
-    };
-    const depthImage = new EditorDepthImage();
-    let composite: EditorMapComposite | undefined;
-    const present: EditorViewport["present"] = (frame, previewError, drawCamera = camera, mapDepth) => {
-      const mixedMap = frame?.submitted ? frame.mixedMap : undefined;
-      if (composite && composite.device !== mixedMap?.device) {
-        composite.dispose();
-        composite = undefined;
-        canvas.style.opacity = "";
-      }
-      // While WebGPU owns terrain presentation, the editor can only use the
-      // successfully submitted terrain, and only for depth.
-      const depthSource = frame?.submitted ? frame.terrain : undefined;
-      const depthTerrain = depthSource && runtime.objects.get(depthSource.request.objectId)?.children.find(
-        child => child.userData.forgeTerrain === depthSource);
-      const accepted = viewport.current.terrains;
-      for (const { id, kind, visible } of viewport.current.objects) {
-        if (kind.type !== "terrain") continue;
-        const group = runtime.objects.get(id);
-        if (!group) continue;
-        const terrain = accepted.get(id);
-        group.visible = visible && group.userData.terrain === terrain &&
-          (frame ? depthTerrain?.parent === group : !!terrain || !previewError);
-        for (const helper of runtime.helpers) {
-          if (helper.object === group) helper.visible = group.visible;
-        }
-      }
-      for (const child of runtime.overlay.children) {
-        if (child instanceof LineSegments2 || child instanceof THREE.Mesh) {
-          child.visible = !frame || (frame.submitted && frame.editorMapStrokes);
-        }
-      }
-      if (!accepted.size || (frame && !depthTerrain)) {
-        runtime.overlay.visible = false;
-      }
-      grid.visible = !frame && modellingGridVisible(viewport.current);
-      const mapGrid = mapGridRef.current;
-      mapGrid?.setVisible(!frame && mapGridOnRef.current && viewportModeRef.current !== "rendered");
-      if (mapGrid && !frame) {
-        drawCamera.updateMatrixWorld();
-        mapGrid.update(drawCamera, container.clientWidth, container.clientHeight);
-      }
-      if (frame?.submitted) {
-        // Retain depth for editor helpers and gizmos over WebGPU-owned surfaces.
-        const roots = [depthTerrain, ...frame.objectIds.map(id => runtime.objects.get(id)?.children[0])];
-        const saved: { surface: THREE.Mesh | THREE.Line | THREE.Points; order: number; material: THREE.Material | THREE.Material[] }[] = [];
-        for (const root of roots) root?.traverseVisible(surface => {
-          if (!(surface instanceof THREE.Mesh || surface instanceof THREE.Line || surface instanceof THREE.Points)) return;
-          const { material, renderOrder } = surface;
-          saved.push({ surface, order: renderOrder, material });
-          surface.renderOrder = -Infinity;
-          surface.material = Array.isArray(material) ? material.map(depthOnly) : depthOnly(material);
-        });
-        const background = scene.background;
-        scene.background = null;
-        renderer.setClearAlpha(0);
-        const autoClear = renderer.autoClear;
-        try {
-          if (mapDepth !== undefined) {
-            // Both cameras use the same normalized window depth. Seed the editor
-            // depth buffer with the native hit, so only foreground coverage
-            // (including the real material's alpha test) reaches this probe.
-            const levels = 2 ** Math.min(24,runtime.depthBits) - 1;
-            renderer.state.buffers.depth.setClear(Math.max(0, Math.ceil(mapDepth * levels) - 1) / levels);
-            renderer.clear();
-            renderer.state.buffers.depth.setClear(1);
-            renderer.autoClear = false;
-          }
-          if (mixedMap && mapDepth === undefined) {
-            composite ??= new EditorMapComposite(mixedMap.device, canvas, depthImage);
-            composite.present(renderer, scene, drawCamera, mixedMap);
-            canvas.style.opacity = "0";
-          } else {
-            renderer.render(scene, drawCamera);
-          }
-        } finally {
-          renderer.autoClear = autoClear;
-          renderer.state.buffers.depth.setClear(1);
-          for (const { surface, order, material } of saved) {
-            surface.material = material;
-            surface.renderOrder = order;
-          }
-          scene.background = background;
-          renderer.setClearAlpha(1);
-        }
-      } else {
-        renderer.setClearAlpha(1);
-        renderer.render(scene, drawCamera);
-      }
-      // Some webviews reject the first draw of a shadow/float-texture pass.
-      // Probe once per change; a rejected draw downgrades one step and the
-      // next frame re-probes, so the error cannot repeat forever.
-      if (!runtime.glProbed) {
-        runtime.glProbed = true;
-        const error = renderer.getContext().getError();
-        if (error !== renderer.getContext().NO_ERROR) {
-          setGpuNote(applyGpuStep(runtime));
-          runtime.glProbed = false;
-          runtime.needsRender = true;
-        }
-      }
-    };
-    const interruptTransform = () => {
-      if (!gizmo.dragging) return;
-      const group = gizmo.object;
-      const committed = group && stateRef.current?.project.scene.objects.find(object => object.id === group.userData.studioId);
-      if (group && committed) {
-        applyTransform(group, committed.transform);
-        gizmo.dispatchEvent({ type: "objectChange" });
-      }
-      gizmo.axis = null;
-      gizmo.pointerUp(null);
-      gizmo.disconnect();
-      gizmo.connect(canvas);
-    };
-    editorRef.current = { resize, update, present, cursorElevation, interruptTransform };
-    if (viewport.current.dimensions) resize(viewport.current.dimensions);
-    hostSyncRef.current?.();
-
-    return () => {
-      runtimeRef.current = null;
-      editorRef.current = null;
+      editorRef.current = { ...editor, module };
+      runtimeRef.current = editor.runtime;
+      if (viewport.current.dimensions) editor.resize(viewport.current.dimensions);
       editorErrorRef.current = undefined;
-      canvas.hidden = true;
-      composite?.dispose();
-      canvas.style.opacity = "";
-      gizmo.detach();
-      gizmo.dispose();
-      orbit.dispose();
-      for (const group of runtime.objects.values()) {
-        // Builds still in flight for this runtime are stale from here on
-        // (React StrictMode tears the first runtime down while its DEM is
-        // being sampled): they must not install anything, least of all
-        // touch the map grid the next runtime owns.
-        group.userData.signature = null;
-        disposeChildren(group);
-        removeObjectGroup(scene, group);
-      }
-      runtime.objects.clear();
-      for (const helper of runtime.helpers) {
-        scene.remove(helper);
-        helper.geometry.dispose();
-        (helper.material as THREE.Material).dispose();
-      }
-      grid.geometry.dispose();
-      (grid.material as THREE.Material).dispose();
-      axes.dispose();
-      sun.shadow.dispose();
-      runtime.studioEnvironment?.dispose();
-      runtime.pmrem?.dispose();
-      disposeOverlayObjects(overlay);
-      scene.remove(overlay);
-      overlay.clear();
-
-      mapGridRef.current?.dispose();
-      mapGridRef.current = null;
-      renderer.dispose();
+      setEditorAvailable(true);
+      hostSyncRef.current?.();
+    }).catch(cause => {
+      if (cancelled) return;
+      editorErrorRef.current = "WebGL unavailable · " + viewportErrorReason(cause);
+      hostSyncRef.current?.();
+    });
+    return () => {
+      cancelled = true;
+      const editor = editorRef.current;
+      editorRef.current = runtimeRef.current = null;
+      editorErrorRef.current = undefined;
+      editor?.dispose();
       if (hostSyncRef.current) {
         setEditorAvailable(false);
+        setGpuNote(null);
         hostSyncRef.current();
       }
     };
@@ -2590,8 +1472,9 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   // Project state → three.js scene. Runs on every edit; the map diff keeps it
   // to what actually changed.
   useLayoutEffect(() => {
-    const runtime = runtimeRef.current;
-    if (!runtime) return;
+    const editor = editorRef.current;
+    if (!editor) return;
+    const { runtime, module } = editor;
     const project = sceneProject;
     const frame = viewport.current;
     const { objects } = frame;
@@ -2599,8 +1482,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     const hillshade = project?.viewport.hillshade ?? true;
     if (!project) {
       for (const group of runtime.objects.values()) {
-        disposeChildren(group);
-        removeObjectGroup(runtime.scene, group);
+        module.disposeChildren(group);
+        module.removeObjectGroup(runtime.scene, group);
       }
       runtime.objects.clear();
       runtime.gizmo.detach();
@@ -2622,8 +1505,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (live.has(id)) continue;
       // Invalidates any build still in flight for this group.
       group.userData.signature = null;
-      disposeChildren(group);
-      removeObjectGroup(runtime.scene, group);
+      module.disposeChildren(group);
+      module.removeObjectGroup(runtime.scene, group);
       runtime.objects.delete(id);
     }
 
@@ -2651,10 +1534,10 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         group.parent!.matrix.copy(parentMatrix);
         group.parent!.matrixWorldNeedsUpdate = true;
       } else if (group.parent !== runtime.scene) {
-        removeObjectGroup(runtime.scene, group);
+        module.removeObjectGroup(runtime.scene, group);
         runtime.scene.add(group);
       }
-      applyTransform(group, object.transform);
+      module.applyTransform(group, object.transform);
 
       // The preview's elevation ramp: the engine's own LUT, sampled by the
       // shell and applied to the mesh, so Material shows the map without a
@@ -2677,11 +1560,11 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (group.userData.signature !== signature || group.userData.terrain !== terrain) {
         group.userData.signature = signature;
         group.userData.terrain = terrain;
-        disposeChildren(group);
+        module.disposeChildren(group);
       } else {
         // Rebuilt content keeps its geometry; a mode switch (or a material
         // edit) only changes how it is shaded.
-        applyShading(runtime, object, viewportModeRef.current, hillshade);
+        module.applyShading(runtime, object, viewportModeRef.current, hillshade);
         continue;
       }
 
@@ -2693,7 +1576,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         const meshKind = object.kind;
         const source = meshKind.source;
         if (source.type === "primitive") {
-          const built = buildPrimitive(source.primitive, meshKind.material);
+          const built = module.buildPrimitive(source.primitive, meshKind.material);
           group.add(built);
           const textureAsset = meshKind.material.texture
             ? project.assets.find((entry) => entry.id === meshKind.material.texture)
@@ -2717,19 +1600,19 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
             );
             continue;
           }
-          group.add(buildLoadingPlaceholder());
+          group.add(module.buildLoadingPlaceholder());
           loadAssetScene(assetSource(frame, asset, frameObject.meshRevision), readMesh, source.node)
             .then(({ root, release }) => {
               if (!current()) {
                 release();
                 return;
               }
-              disposeChildren(group);
+              module.disposeChildren(group);
               group.userData.releaseAsset = release;
               group.add(root);
               // glTF materials are the Material preview's albedo; Solid draws
               // the same geometry as clay.
-              setSolidShading(root, viewportModeRef.current === "solid");
+              module.setSolidShading(root, viewportModeRef.current === "solid");
               setProblem(null);
               runtime.needsRender = true;
             })
@@ -2742,7 +1625,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         }
       } else if (object.kind.type === "terrain") {
         if (!terrain) {
-          if (object.visible && terrainAsset) group.add(buildLoadingPlaceholder());
+          if (object.visible && terrainAsset) group.add(module.buildLoadingPlaceholder());
           continue;
         }
         const { preview } = terrain;
@@ -2751,8 +1634,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           : Promise.resolve(null);
         void rampData.then(ramp => {
             if (!terrainCurrent()) return;
-            disposeChildren(group);
-            const mesh = buildTerrainMesh(
+            module.disposeChildren(group);
+            const mesh = module.buildTerrainMesh(
               terrain,
               ramp,
               hillshade,
@@ -2765,13 +1648,13 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
             const gridHost = containerRef.current;
             const mapFrame = terrainMapFrame(preview);
             if (gridHost && mapFrame) {
-              const handle = buildMapGrid(mesh, mapFrame, gridHost, preview.spanMetresPerUnit ?? 1);
+              const handle = module.buildMapGrid(mesh, mapFrame, gridHost, preview.spanMetresPerUnit ?? 1);
               handle.setVisible(
                 mapGridOnRef.current && viewportModeRef.current !== "rendered",
               );
               mapGridRef.current = handle;
             }
-            applyTerrainShading(mesh, viewportModeRef.current === "solid", stateRef.current?.project.viewport.hillshade ?? true);
+            module.applyTerrainShading(mesh, viewportModeRef.current === "solid", stateRef.current?.project.viewport.hillshade ?? true);
             runtime.needsRender = true;
             // The drape is the terrain's albedo: Material shows it, Solid
             // stays clay. The shell decodes the raster; a scene without an
@@ -2781,7 +1664,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
                 .then((texture) => {
                   if (!terrainCurrent()) return;
                   mesh.userData.drape = texture;
-                  applyTerrainShading(mesh, viewportModeRef.current === "solid", stateRef.current?.project.viewport.hillshade ?? true);
+                  module.applyTerrainShading(mesh, viewportModeRef.current === "solid", stateRef.current?.project.viewport.hillshade ?? true);
                   runtime.needsRender = true;
                 })
                 .catch((cause) => {
@@ -2803,7 +1686,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       } else {
         group.add(buildLightGizmo(object.kind));
       }
-      applyShading(runtime, object, viewportModeRef.current, hillshade);
+      module.applyShading(runtime, object, viewportModeRef.current, hillshade);
     }
 
     // The scene's directional light drives the actual lighting.
@@ -2833,7 +1716,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     // the built-in sky). Solid renders the same light on clay; Material on the
     // albedo drape; Rendered is the engine frame, which uses this same sun,
     // environment and exposure.
-    applyEnvironment(
+    module.applyEnvironment(
       runtime,
       solidView ? "solid" : "material",
       project.render.iblIntensity,
@@ -2843,7 +1726,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     // Rendered; the preview now agrees instead of running 0.95 against the
     // engine's 1.35.
     runtime.renderer.toneMappingExposure = rig.exposure;
-    applyShadowRig(runtime, rig);
+    module.applyShadowRig(runtime, rig);
 
     runtime.syncedObjects = objects;
     runtime.needsRender = true;
@@ -2953,6 +1836,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   const strokeCache = useMemo(() => new Map<string, Promise<VectorGeometry | GraticuleGeometry>>(), [project?.id, projectGeneration, overlayAssets]);
   useLayoutEffect(() => {
     const runtime = runtimeRef.current;
+    const module = editorRef.current?.module;
     const host = hostSyncRef.current;
     const container = containerRef.current;
     if (!container) return;
@@ -2961,7 +1845,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     mapRef.current = undefined;
     hostSyncRef.current?.();
     if (runtime) {
-      disposeOverlayObjects(runtime.overlay);
+      module?.disposeOverlayObjects(runtime.overlay);
       runtime.overlay.visible = viewportModeRef.current !== "rendered";
       runtime.lineMaterials = [];
       runtime.needsRender = true;
@@ -3010,7 +1894,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           const strokes = prepareStrokes(layer, geometry, preview, zScale);
           if (strokes.lines.some(line => line.colour[3] > 0)) {
             layers.push(strokes);
-            if (runtime) addEditorStrokes(runtime, container, strokes, layers.length);
+            if (runtime) module?.addEditorStrokes(runtime, container, strokes, layers.length);
           }
           if ("labels" in geometry) {
             const ink = labelInk(layer.colour);
@@ -3037,7 +1921,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           const fill = prepareFill(layer.id, colour, parts, preview);
           if (fill) fills.push(fill);
           if (runtime) {
-            const mesh = buildPolygonMesh(parts, colour);
+            const mesh = module?.buildPolygonMesh(parts, colour);
             if (mesh) runtime.overlay.add(mesh);
           }
         } catch (cause) {
@@ -3097,7 +1981,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   const environmentPath = environmentAsset?.path;
   const environmentRevision = environmentAsset && assetRevision(environmentAsset, assetGenerations.get(environmentAsset.id));
   useEffect(() => {
-    const runtime = runtimeRef.current;
+    const editor = editorRef.current;
+    const runtime = editor?.runtime ?? null;
     const host = hostSyncRef.current;
     let cancelled = false;
     let editorEnvironment: EditorEnvironment | undefined;
@@ -3107,7 +1992,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         runtime.environment = editorEnvironment?.target.texture ?? runtime.studioEnvironment;
         runtime.environmentBackground = editorEnvironment?.background ?? null;
         const settings = stateRef.current?.project.render;
-        applyEnvironment(runtime, viewportModeRef.current === "solid" ? "solid" : "material",
+        editor?.module.applyEnvironment(runtime, viewportModeRef.current === "solid" ? "solid" : "material",
           settings?.iblIntensity ?? 1, settings?.environmentBackgroundIntensity ?? 1);
         runtime.needsRender = true;
       }
@@ -3142,7 +2027,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       environmentRef.current = loaded;
       try {
         if (runtime?.pmrem) {
-          editorEnvironment = makeEditorEnvironment(pixels, runtime.pmrem);
+          editorEnvironment = editor?.module.makeEditorEnvironment(pixels, runtime.pmrem);
           runtime.glProbed = false;
         }
       } finally {
@@ -3257,7 +2142,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     };
   }, [demDims, renderScale, size.height, size.width, state?.project.render.height, state?.project.render.width]);
   // Only Rendered composes an engine frame. Solid and Material are the live
-  // three.js scene — that is what keeps Material's orbit free and instant.
+  // viewport, with an independent renderer for Rendered and export.
   // The plate's crop frame: the still composes at the project's render
   // settings, so the viewport shows that aspect as a dashed letterbox while
   // the Plate layer is visible — the plate's crop shape, at the still's
@@ -3436,7 +2321,6 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
 
   return (
     <div className="viewport" ref={containerRef}>
-      <canvas ref={canvasRef} className="viewport-canvas" hidden />
       <div ref={labelLayerRef} className="viewport-cartography" hidden={mode === "rendered"} aria-hidden="true" />
       <div className="world-x-handle" hidden>
         <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
@@ -3630,13 +2514,4 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       )}
     </div>
   );
-}
-
-function buildLoadingPlaceholder(): THREE.Object3D {
-  const placeholder = new THREE.Mesh(
-    new THREE.BoxGeometry(1, 1, 1),
-    new THREE.MeshBasicMaterial({ color: 0x3a444b, wireframe: true }),
-  );
-  placeholder.userData.owned = true;
-  return placeholder;
 }
