@@ -3,13 +3,13 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { consecutiveEdits } from "./vp07-consecutive-edits.mjs";
 import { CUBE_ID, TERRAIN_ID } from "./vp01/fixture.mjs";
+import { beginWorldXDrag } from "./vp07-page.mjs";
 
 export async function reviewCases({cdp, evaluate, wait, read, mouse, hasCapture, commandCounts, menu, open, ready, named,
   expectedTravel, originalBryce, relief, directory, eye, aim, grip, D, S, raf}) {
   const report = {};
   const cube = p => p.scene.objects.find(o => o.id === CUBE_ID);
   const translation = async () => cube((await read()).project).transform.translation;
-  const visible = `!!${grip}.getClientRects().length`;
   const frameCube = D + '.frame.objects.find(o=>o.id==="' + CUBE_ID + '")';
   const image = () => evaluate(`(async()=>{
     const pixels=await ${D}.terrainViewport.diagnosticRuntime.readRgba();
@@ -41,26 +41,7 @@ export async function reviewCases({cdp, evaluate, wait, read, mouse, hasCapture,
     await named("World-aligned");
     return file;
   }
-  async function drag(point, delta = 44, afterMove) {
-    await wait(visible);
-    const [x,y] = point ?? await evaluate(`(()=>{const r=${grip}.getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2]})()`);
-    await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",x,y,buttons:0});
-    await mouse("mousePressed",x,y);
-    assert.equal(await hasCapture(),true);
-    for (let i=1; i<=9; ++i) {
-      await mouse("mouseMoved",x+delta*i/9,y);
-      if (afterMove) {
-        await evaluate(raf);
-        await afterMove();
-      }
-    }
-    await evaluate(raf);
-    return async () => {
-      await mouse("mouseReleased",x+delta,y);
-      await evaluate(raf);
-      assert.equal(await hasCapture(),false);
-    };
-  }
+  const drag = (point, delta, afterMove) => beginWorldXDrag(cdp, wait, { point, delta, afterMove });
 
   // Hold the real native Undo acknowledgement. Exercise both the editor
   // shortcut and a separate toolbar action that bypasses the keyboard handler.

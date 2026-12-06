@@ -145,6 +145,7 @@ interface EditorViewport {
   resize(dimensions: ViewportDimensions): void;
   update(): boolean;
   present(frame: TerrainPresentation | undefined, previewError?: string, camera?: THREE.PerspectiveCamera, mapDepth?: number): void;
+  interruptTransform(): void;
 }
 
 /** Per-mesh shading state: what the built content looks like, and its clay. */
@@ -966,8 +967,9 @@ function mapGeometry<T>(cache: Map<string, Promise<T>>, key: string, read: () =>
   return pending;
 }
 
-export function Viewport3D({ preference, onBackend }: {
+export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   preference: RendererPreference;
+  webGpuRetry: number;
   onBackend(value: string): void;
 }) {
   const preferenceRef = useRef(preference);
@@ -1026,6 +1028,7 @@ export function Viewport3D({ preference, onBackend }: {
   const editorErrorRef = useRef<string>(undefined);
   const hostSyncRef = useRef<() => void>(null);
   const scheduleFrameRef = useRef<() => void>(null);
+  const retryWebGpuRef = useRef<() => void>(null);
   const [viewport] = useState(() => new ViewportModel());
   const [previewVersion, previewsChanged] = useState(0);
   const previewResolutionRef = useRef({ terrainResolution, remoteRung });
@@ -1046,6 +1049,7 @@ export function Viewport3D({ preference, onBackend }: {
   const [problem, setProblem] = useState<string | null>(null);
   const [mapProblem, setMapProblem] = useState<string | null>(null);
   const [backendProblem, setBackendProblem] = useState<string>();
+  const [editorRequested, setEditorRequested] = useState(false);
   const [editorAvailable, setEditorAvailable] = useState(false);
   /** Shown when the GPU probe had to downgrade a feature (see Runtime.glStep). */
   const [gpuNote, setGpuNote] = useState<string | null>(null);
@@ -1178,6 +1182,7 @@ export function Viewport3D({ preference, onBackend }: {
   }, [viewport, sceneProject, projectGeneration, cameraView, assetGenerations, visibility, terrainCompatibility]);
 
   useLayoutEffect(() => { hostSyncRef.current?.(); }, [preference, terrainResolution, remoteRung, mapGridOn]);
+  useLayoutEffect(() => { retryWebGpuRef.current?.(); }, [webGpuRetry]);
   useLayoutEffect(() => { transformHandlesRef.current?.refresh(true); }, [transformTarget, projectGeneration, state?.snapshotSequence, preference]);
 
   const readTerrain = useCallback(
@@ -1262,6 +1267,7 @@ export function Viewport3D({ preference, onBackend }: {
     container.insertBefore(terrainSurface, canvas);
     let dirty = true;
     let mounted = true;
+    let wantsEditor = false;
     let animation: number | undefined;
     const scheduleFrame = () => {
       if (mounted && animation === undefined) animation = requestAnimationFrame(tick);
@@ -1319,6 +1325,18 @@ export function Viewport3D({ preference, onBackend }: {
         onBackend(status);
         setBackendProblem(error);
       }
+    }, () => {
+      transformHandles.interrupt();
+      editorRef.current?.interruptTransform();
+      stopOrbit();
+      const orbit = runtimeRef.current?.orbit;
+      if (orbit && owner === "orbit") {
+        orbit.enabled = true;
+        orbitAwaitingGesture.current = true;
+      }
+      clearHover();
+      lastPick = displayed = lastTerrain = undefined;
+      updateAnchors(undefined, camera);
     }, (source, resolution, heights, owner) => {
       if (mounted && terrainViewport.owns(owner) && viewport.admitTerrain(source, resolution, heights, owner)) previewsChanged(version => version + 1);
     }, (pixel, frame, depth) => {
@@ -1341,6 +1359,7 @@ export function Viewport3D({ preference, onBackend }: {
         if (depth !== undefined) editor.present(lastTerrain, lastPreviewError, displayedCamera);
       }
     }, loadColormapStops, scheduleFrame);
+    retryWebGpuRef.current = () => terrainViewport.retryWebGpu();
     const transformHandles = new ViewportTransform(grip, terrainCanvas, () => {
       const selected = transformTargetRef.current;
       const snapshot = stateRef.current;
@@ -1716,7 +1735,10 @@ export function Viewport3D({ preference, onBackend }: {
         endDrag();
         if (hostNavigates() || (looking && !lookPending)) finishCameraMove();
       }
-      if (transformHandles.active) { transformHandles.finish(event); return; }
+      if (transformHandles.active) {
+        if (!terrainViewport.lost()) transformHandles.finish(event);
+        return;
+      }
       const press = pressRef.current;
       if (!press || press.id !== event.pointerId || event.button !== 0) return;
       pressRef.current = null;
@@ -1828,8 +1850,8 @@ export function Viewport3D({ preference, onBackend }: {
       // effect applies its transforms. Never submit that new revision using
       // the previous editor matrices, including on Undo of a parent drag.
       if (runtime && runtime.syncedObjects !== viewport.current.objects) return;
-      const moved = !transformHandles.active && editor?.update();
       const lost = terrainViewport.lost();
+      const moved = !transformHandles.active && editor?.update();
       const redrawSelection = runtime?.selectionNeedsRender;
       if (runtime) runtime.selectionNeedsRender = false;
       if (!dirty && !navigationChanged && !moved && !runtime?.needsRender && !lost) {
@@ -1856,10 +1878,25 @@ export function Viewport3D({ preference, onBackend }: {
       viewStore.cameraTransform = cameraTransform(camera);
       const quaternion = camera.quaternion.toArray();
       setQuaternion(previous => previous.some((value, index) => Math.abs(value - quaternion[index]) > 1e-4) ? quaternion : previous);
-      const choice = terrainViewport.prepare(view());
+      const next = view();
+      const choice = terrainViewport.prepare(next);
+      // Some material previews pair WebGPU terrain with editor-only meshes.
+      // Probe the same backend choice without an editor to detect that demand.
+      const needsEditor = choice.backend !== "forge3d-web" ||
+        (!!editor && terrainViewport.backend({ ...next, editor: undefined }).backend === "three");
+      if (needsEditor !== wantsEditor) {
+        wantsEditor = needsEditor;
+        setEditorRequested(needsEditor);
+      }
+      if (needsEditor ? !editor && !editorErrorRef.current : !!editor) return;
       const previewError = preparePreviews(choice);
       const inputs = view();
       let presented = terrainViewport.draw(inputs, previewError);
+      if (presented?.submitted === false && displayed?.gpu && lastTerrain?.submitted &&
+          !terrainCanvas.hidden && terrainViewport.owns(lastTerrain.owner) && sameProject(displayed.frame, inputs.frame)) {
+        if (layoutChanged) updateAnchors(lastTerrain, displayedCamera);
+        return;
+      }
       // The standalone renderer consumes pose arrays. Refresh the pan basis
       // on submission, as three.js does when it renders the Field camera.
       if (!editor && presented?.submitted) camera.updateMatrix();
@@ -1880,7 +1917,7 @@ export function Viewport3D({ preference, onBackend }: {
         !displayedCamera.projectionMatrix.equals(camera.projectionMatrix));
       const gl = runtime?.renderer.getContext();
       const size = presented?.submitted ? { width: presented.width, height: presented.height }
-        : gl && { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight };
+        : !presented && gl ? { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight } : undefined;
       displayed = size ? { frame: viewport.current, orientation: quaternion, gpu: !!presented?.submitted,
         preference: preferenceRef.current, revision: ++revision, size } : undefined;
       if (displayed) {
@@ -2083,6 +2120,7 @@ export function Viewport3D({ preference, onBackend }: {
       navigationRef.current = null;
       hostSyncRef.current = null;
       scheduleFrameRef.current = null;
+      retryWebGpuRef.current = null;
       cameraRef.current = null;
       viewStore.resolve = null;
       viewStore.cameraTransform = null;
@@ -2101,6 +2139,7 @@ export function Viewport3D({ preference, onBackend }: {
   }, []);
 
   useEffect(() => {
+    if (!editorRequested) return;
     const container = containerRef.current;
     const canvas = canvasRef.current;
     const camera = cameraRef.current;
@@ -2120,7 +2159,8 @@ export function Viewport3D({ preference, onBackend }: {
       editorErrorRef.current = `WebGL unavailable · ${viewportErrorReason(cause)}`;
       canvas.hidden = true;
       setEditorAvailable(false);
-      return;
+      hostSyncRef.current?.();
+      return () => { editorErrorRef.current = undefined; };
     }
     canvas.hidden = false;
     editorErrorRef.current = undefined;
@@ -2137,6 +2177,7 @@ export function Viewport3D({ preference, onBackend }: {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(SOLID_BACKGROUND);
 
+    const eye = camera.position.clone(), rotation = camera.quaternion.clone(), pivot = orbitTarget.clone();
     const orbit = new OrbitControls(camera, canvas);
     orbit.target = orbitTarget;
     orbit.enableDamping = true;
@@ -2148,6 +2189,12 @@ export function Viewport3D({ preference, onBackend }: {
     // at the scene from below the ground plane.
     orbit.maxPolarAngle = Math.PI;
     orbit.update();
+    camera.position.copy(eye);
+    camera.quaternion.copy(rotation);
+    orbitTarget.copy(pivot);
+    camera.updateMatrix();
+    orbit.enabled = !flyModeRef.current && !cameraViewRef.current;
+    orbitAwaitingGesture.current = true;
 
     const gizmo = new TransformControls(camera, canvas);
     gizmo.setSize(0.85);
@@ -2478,11 +2525,28 @@ export function Viewport3D({ preference, onBackend }: {
         }
       }
     };
-    editorRef.current = { resize, update, present, cursorElevation };
+    const interruptTransform = () => {
+      if (!gizmo.dragging) return;
+      const group = gizmo.object;
+      const committed = group && stateRef.current?.project.scene.objects.find(object => object.id === group.userData.studioId);
+      if (group && committed) {
+        applyTransform(group, committed.transform);
+        gizmo.dispatchEvent({ type: "objectChange" });
+      }
+      gizmo.axis = null;
+      gizmo.pointerUp(null);
+      gizmo.disconnect();
+      gizmo.connect(canvas);
+    };
+    editorRef.current = { resize, update, present, cursorElevation, interruptTransform };
+    if (viewport.current.dimensions) resize(viewport.current.dimensions);
+    hostSyncRef.current?.();
 
     return () => {
       runtimeRef.current = null;
       editorRef.current = null;
+      editorErrorRef.current = undefined;
+      canvas.hidden = true;
       composite?.dispose();
       canvas.style.opacity = "";
       gizmo.detach();
@@ -2516,8 +2580,12 @@ export function Viewport3D({ preference, onBackend }: {
       mapGridRef.current?.dispose();
       mapGridRef.current = null;
       renderer.dispose();
+      if (hostSyncRef.current) {
+        setEditorAvailable(false);
+        hostSyncRef.current();
+      }
     };
-  }, []);
+  }, [editorRequested]);
 
   // Project state → three.js scene. Runs on every edit; the map diff keeps it
   // to what actually changed.
@@ -2836,7 +2904,7 @@ export function Viewport3D({ preference, onBackend }: {
       if (runtime.gizmo.object !== editable) runtime.gizmo.attach(editable);
     }
     runtime.selectionNeedsRender = true;
-  }, [cameraView, flyMode, project, previewVersion, space, tool]);
+  }, [cameraView, editorAvailable, flyMode, project, previewVersion, space, tool]);
 
   // The map overlay: vector lines, their labels and the graticule, draped
   // on the terrain in the same 0..1 lattice the still uses. Rebuilt only
@@ -3089,7 +3157,7 @@ export function Viewport3D({ preference, onBackend }: {
       editorEnvironment?.background.dispose();
       editorEnvironment?.target.dispose();
     };
-  }, [environmentPath, environmentRevision, environmentProjectId, projectGeneration, viewport]);
+  }, [editorAvailable, environmentPath, environmentRevision, environmentProjectId, projectGeneration, viewport]);
 
   // Update the host in the same commit as the evaluated scene. On the first
   // mount the host and optional editor are constructed by passive effects.
@@ -3368,7 +3436,7 @@ export function Viewport3D({ preference, onBackend }: {
 
   return (
     <div className="viewport" ref={containerRef}>
-      <canvas ref={canvasRef} className="viewport-canvas" />
+      <canvas ref={canvasRef} className="viewport-canvas" hidden />
       <div ref={labelLayerRef} className="viewport-cartography" hidden={mode === "rendered"} aria-hidden="true" />
       <div className="world-x-handle" hidden>
         <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
