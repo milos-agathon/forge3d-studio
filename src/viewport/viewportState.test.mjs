@@ -75,15 +75,15 @@ test("the visible terrain appearance and its asset revision are available withou
   project.viewport.mode = "material";
   Object.assign(project.render, { environment: null, shadows: false, sunVisibility: false });
   project.cartography = [
-    { type: "imagery", asset: imagery.id, visible: true },
+    { id: "image", type: "imagery", asset: imagery.id, visible: true },
     { type: "elevationRamp", colormap: "terrain", visible: true },
     { type: "imagery", asset: "hidden", visible: false },
-    { type: "elevationRamp", colormap: "viridis", strength: 0.25, visible: true },
+    { id: "ramp", type: "elevationRamp", colormap: "viridis", strength: 0.25, visible: true },
   ];
   const model = new ViewportModel(project, 1);
   const { settings } = model.current;
-  assert.deepEqual(settings.imagery, { asset: imagery, revision: assetRevision(imagery) });
-  assert.deepEqual(settings.elevationRamp, { colormap: "viridis", strength: 0.25 });
+  assert.deepEqual(settings.imagery, { layerId: "image", asset: imagery, revision: assetRevision(imagery) });
+  assert.deepEqual(settings.elevationRamp, { layerId: "ramp", colormap: "viridis", strength: 0.25 });
   const choice = viewportTerrainBackend(model.current, "auto", { gpu: true, editorAvailable: false });
   assert.equal(choice.backend, "forge3d-web");
   assert.ok(choice.objects.some(object => object.id === meshObject.id));

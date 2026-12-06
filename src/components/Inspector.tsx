@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   Asset,
   CapabilityLevel,
@@ -19,6 +19,7 @@ import { RECIPES } from "../state/recipes";
 import { DatasetPicker } from "./DatasetPicker";
 import { bridge } from "../bridge/env";
 import { base64ToArrayBuffer, listGltfNodes } from "../viewport/assets";
+import { assetRevision, assetSource } from "../viewport/assetIdentity";
 import { useSession } from "../state/session-context";
 import { footprintLabel } from "../state/groundScale";
 import { useGroundScale } from "../state/groundScaleStore";
@@ -1256,26 +1257,26 @@ export function MapSection() {
 }
 
 function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | undefined }) {
-  const { actions, assetGenerations } = useSession();
+  const { actions, assetGenerations, projectGeneration, state } = useSession();
   const [nodes, setNodes] = useState<string[] | null>(null);
   const [nodeError, setNodeError] = useState<string | null>(null);
   const source = object.kind.type === "mesh" ? object.kind.source : null;
   const current = source?.type === "gltf" ? source.node : null;
-  const generation = asset && assetGenerations.get(asset.id);
+  const projectId = state?.project.id ?? null;
+  const revision = asset && assetRevision(asset, assetGenerations.get(asset.id));
 
   // Node names come from the file itself (parse through the shell, cached by
-  // path in assets.ts) — they are derived data, never stored in the project.
-  useEffect(() => {
-    if (!asset?.path) {
-      setNodes(null);
-      return;
-    }
-    let live = true;
+  // revision in assets.ts) — they are derived data, never stored in the project.
+  useLayoutEffect(() => {
     setNodes(null);
     setNodeError(null);
-    listGltfNodes(asset.path, (path) =>
-      bridge.readMeshFile(path).then((payload) => base64ToArrayBuffer(payload.base64)),
-    )
+    if (!asset?.path || !revision) return;
+    let live = true;
+    listGltfNodes(assetSource({ projectId, projectGeneration }, asset, revision), async (path, signal) => {
+      const { base64 } = await bridge.readMeshFile(path);
+      signal.throwIfAborted();
+      return base64ToArrayBuffer(base64);
+    })
       .then((names) => {
         if (live) setNodes(names);
       })
@@ -1288,7 +1289,7 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
     return () => {
       live = false;
     };
-  }, [asset?.id, asset?.path, generation]);
+  }, [projectId, projectGeneration, object.id, revision]);
 
   return (
     <Section title="Mesh">
