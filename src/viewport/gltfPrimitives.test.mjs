@@ -49,7 +49,7 @@ test("diffuse roughness and bump retain independent UVs, red-channel maps and au
       const draws = await importedPrimitives(root,forge.decodePng);
       const mesh = {id:file,kind:{type:"mesh",source:{type:"gltf"}},translation:[0,0,0],rotationDeg:[0,0,0],scale:[1,1,1]};
       const frame = buildObjects(forge,[mesh],new Map([[file,mesh]]),{translation:[0,0,0],scale:1},new THREE.Color(),
-        {mode:"material",exposure:1},undefined,new Map([[file,draws]]));
+        {mode:"material",exposure:1},new Map([[file,draws]]));
       updateFaces(frame,[0,0,5]);
       submitObjectBatches(forge,frame,frame.records.get(file).draws,[0,0,-1]);
       const submitted = frame.materials.materials.find(m=>m.index===1).material;
@@ -93,7 +93,7 @@ test("all six optical maps retain authored UV1, colour space, samplers and mip d
       const draws = await importedPrimitives(root,forge.decodePng);
       const object = {id:file,kind:{type:"mesh",source:{type:"gltf"}},translation:[0,0,0],rotationDeg:[0,0,0],scale:[1,1,1]};
       const scene = buildObjects(forge,[object],new Map([[file,object]]),{translation:[0,0,0],scale:1},new THREE.Color(),
-        {mode:"material",exposure:1},undefined,new Map([[file,draws]]));
+        {mode:"material",exposure:1},new Map([[file,draws]]));
       updateFaces(scene,[0,0,5]);
       submitObjectBatches(forge,scene,scene.records.get(file).draws,[0,0,-1]);
       const material = scene.materials.materials.find(row=>row.index===1).material;
@@ -135,7 +135,7 @@ test("a named transparent node keeps the source sphere for draw order and only i
     const object = { id: file, kind: { type: "mesh", source: { type: "gltf" } },
       translation: [0, 0, 2], rotationDeg: [0, 0, 0], scale: [1, 1, 2] };
     const scene = buildObjects(forge, [object], new Map([[file, object]]), { translation: [0, 0, 0], scale: 1 },
-      new THREE.Color(), { mode: "material", exposure: 1 }, undefined, new Map([[file, imported]]));
+      new THREE.Color(), { mode: "material", exposure: 1 }, new Map([[file, imported]]));
     const draw = scene.records.get(file).draws[0];
     assert.equal(draw.sortCenter[2], 2 + 2 * depth);
     assert.deepEqual(draw.bounds.min.toArray(), [-1, -1, 2.5]);
@@ -167,7 +167,7 @@ test("a glTF transmission map keeps linear texels and its transformed UVs", asyn
     const object = { id: file, kind: { type: "mesh", source: { type: "gltf" } },
       translation: [0, 0, 0], rotationDeg: [0, 0, 0], scale: [1, 1, 1] };
     const scene = buildObjects(forge, [object], new Map([[file, object]]), { translation: [0, 0, 0], scale: 1 },
-      new THREE.Color(), { mode: "material", exposure: 1 }, undefined, new Map([[file, imported]]));
+      new THREE.Color(), { mode: "material", exposure: 1 }, new Map([[file, imported]]));
     updateFaces(scene, [0, 0, 5]);
     submitObjectBatches(forge, scene, scene.records.get(file).draws, [0, 0, -1]);
     const material = scene.materials.materials.find(row => row.index === 1).material;
@@ -198,7 +198,7 @@ test("two-sided BLEND submits the back faces before the front faces from either 
     const object = { id: order, kind: { type:"mesh", source:{ type:"gltf" } },
       translation:[0,0,0], rotationDeg:[0,0,0], scale:[1,1,1] };
     const scene = buildObjects(forge, [object], new Map([[object.id, object]]), { translation:[0,0,0],scale:1 },
-      new THREE.Color(), { mode:"material",exposure:1 }, undefined, new Map([[object.id,imported]]));
+      new THREE.Color(), { mode:"material",exposure:1 }, new Map([[object.id,imported]]));
     for (const [eyeZ, expected] of [[5,[0,.25]], [-5,[.25,0]], [5,[0,.25]]]) {
       updateFaces(scene, [0,0,eyeZ]);
       submitObjectBatches(forge, scene, scene.records.get(object.id).draws, [0,0,-1]);
@@ -221,7 +221,7 @@ test("the authored normal-map tangent sign survives conversion and scatter packi
       const object = { id:file, kind:{ type:"mesh", source:{ type:"gltf" } },
         translation:[0,0,0], rotationDeg:[0,0,0], scale:[-1,1,1] };
       const scene = buildObjects(forge, [object], new Map([[object.id, object]]), { translation:[0,0,0],scale:1 },
-        new THREE.Color(), { mode:"material",exposure:1 }, undefined, new Map([[object.id,imported]]));
+        new THREE.Color(), { mode:"material",exposure:1 }, new Map([[object.id,imported]]));
       updateFaces(scene, [0,0,5]);
       submitObjectBatches(forge, scene, scene.records.get(object.id).draws, [0,0,-1]);
       assert.deepEqual([...scene.batches[0].levels[0].mesh.tangents], [-1,0,0,-sign, -1,0,0,-sign, -1,0,0,-sign]);
@@ -242,7 +242,7 @@ test("BLEND submits the authored order of triangles within a single facing", asy
     const object = { id: order, kind: { type: "mesh", source: { type: "gltf" } },
       translation: [0, 0, 0], rotationDeg: [0, 0, 0], scale: [1, 1, 1] };
     const scene = buildObjects(forge, [object], new Map([[object.id, object]]), { translation: [0, 0, 0], scale: 1 },
-      new THREE.Color(), { mode: "material", exposure: 1 }, undefined, new Map([[object.id, imported]]));
+      new THREE.Color(), { mode: "material", exposure: 1 }, new Map([[object.id, imported]]));
     updateFaces(scene, [0, 0, 5]);
     submitObjectBatches(forge, scene, scene.records.get(object.id).draws, [0, 0, -1]);
     const { indices, positions } = scene.batches[0].levels[0].mesh;
@@ -304,7 +304,7 @@ test("glTF specular strength retains linear alpha and the colour map retains sRG
     const object = { id: file, kind: { type: "mesh", source: { type: "gltf" } },
       translation: [0, 0, 0], rotationDeg: [0, 0, 0], scale: [1, 1, 1] };
     const scene = buildObjects(forge, [object], new Map([[file, object]]), { translation: [0, 0, 0], scale: 1 },
-      new THREE.Color(), { mode: "material", exposure: 1 }, undefined, new Map([[file, imported]]));
+      new THREE.Color(), { mode: "material", exposure: 1 }, new Map([[file, imported]]));
     updateFaces(scene, [0, 0, 5]);
     submitObjectBatches(forge, scene, scene.records.get(file).draws, [0, 0, -1]);
     const { textureUvs } = scene.batches[0].levels[0].mesh;
@@ -370,7 +370,7 @@ test("whole scene and named root keep their transforms and one UUID across separ
     translation: [10, 0, 0], rotationDeg: [0, 0, 0], scale: [1, 1, 1] };
   const copy = { ...object, id: copyId };
   const displayed = buildObjects(forge, [object, copy], new Map([[firstId, object], [copyId, copy]]),
-    { translation: [0, 0, 0], scale: 1 }, new THREE.Color(0x8a949a), { mode: "material", exposure: 1.35 }, undefined,
+    { translation: [0, 0, 0], scale: 1 }, new THREE.Color(0x8a949a), { mode: "material", exposure: 1.35 },
     new Map([[firstId, whole], [copyId, named]]));
   const [original, duplicate] = [...displayed.records.values()];
   assert.deepEqual(original.draws.map(draw => draw.imported.origin[0]), [12.5, 14.5, 17]);
@@ -396,7 +396,7 @@ test("one point and one line close to the camera have a submitted pixel footprin
   const id = "304a98fb-de89-4977-b2c1-cbcc020ba2b2";
   const mesh = { id, kind: { type: "mesh", source: { type: "gltf" } }, translation: [0,0,0], rotationDeg: [0,0,0], scale:[1,1,1] };
   const scene = buildObjects(forge, [mesh], new Map([[id, mesh]]), { translation: [0,0,0], scale: 1 }, new THREE.Color(),
-    { mode: "solid", exposure: 1.35 }, undefined, new Map([[id, draws]]));
+    { mode: "solid", exposure: 1.35 }, new Map([[id, draws]]));
   const camera = new forge.Camera({ position:[0,0,4], target:[0,0,0], up:[0,1,0], fovYDegrees:45, near:.1, far:10 });
   updateRasterPrimitives(scene, camera, { width:101, height:101 });
   const surfaces = scene.records.get(id).draws;
@@ -448,7 +448,7 @@ test("RGBA instance attributes keep their RGB stride and tint Solid clay", async
   const id = "rgba-instances";
   const object = { id, kind: { type: "mesh", source: { type: "gltf" } }, translation: [0,0,0], rotationDeg: [0,0,0], scale: [1,1,1] };
   const colors = mode => buildObjects(forge, [object], new Map([[id, object]]), { translation: [0,0,0], scale: 1 },
-    new THREE.Color(), { mode, exposure: 1 }, undefined, new Map([[id, draws]])).records.get(id).draws
+    new THREE.Color(), { mode, exposure: 1 }, new Map([[id, draws]])).records.get(id).draws
     .map(draw => {
       const color = draw.surface.geometry.getAttribute("color");
       return color && [color.getX(0), color.getY(0), color.getZ(0), Math.round(10 * color.getW(0)) / 10];
@@ -467,7 +467,7 @@ test("large local coordinates cancel their node translation before vertex packin
   const object = { id, kind: { type: "mesh", source: { type: "gltf" } }, translation: [.4,0,0], rotationDeg:[0,0,0], scale:[1,1,1] };
   for (const scale of [1, 6.3]) {
     const scene = buildObjects(forge, [object], new Map([[id, object]]), { translation:[0,0,0], scale }, new THREE.Color(),
-      { mode: "material", exposure: 1.35 }, undefined, new Map([[id, draws]]));
+      { mode: "material", exposure: 1.35 }, new Map([[id, draws]]));
     const { geometry } = scene.records.get(id).draws[0].surface;
     assert.ok(Math.abs(geometry.getAttribute("position").getX(0) * scale - (-.6)) < 1e-6);
     const camera = new forge.Camera({ position: [0, 8 / scale, 4 / scale], target: [0,0,0], fovYDegrees: 45, near: .05, far: 2000 });
@@ -524,7 +524,7 @@ test("display and UUID-coverage batches size their material tables independently
     const draws = await importedPrimitives(root, forge.decodePng);
     const object = { id: "stress", kind: { type: "mesh", source: { type: "gltf" } }, translation:[0,0,0], rotationDeg:[0,0,0], scale:[1,1,1] };
     const scene = buildObjects(forge, [object], new Map([[object.id, object]]), { translation:[0,0,0],scale:1 }, new THREE.Color(),
-      { mode:"material",exposure:1.35 }, undefined, new Map([[object.id,draws]]));
+      { mode:"material",exposure:1.35 }, new Map([[object.id,draws]]));
     updateFaces(scene, [0,0,42]);
     submitObjectBatches(forge, scene, scene.records.get(object.id).draws, [0,0,-1]);
     assert.equal(scene.batches.length, 255);

@@ -66,6 +66,10 @@ async function listeners(cdp) {
   try {
     for (const [name, expression] of Object.entries(targets)) {
       const { result: { objectId } } = await cdp.send("Runtime.evaluate", { expression, objectGroup: "vp29-listeners" });
+      if (!objectId) {
+        result[name] = [];
+        continue;
+      }
       const events = await cdp.send("DOMDebugger.getEventListeners", { objectId });
       result[name] = events.listeners.filter(({ type }) => /^(pointer|lostpointer|key|wheel|touch|webgl)/.test(type))
         .map(({ type, useCapture }) => useCapture ? type + " (capture)" : type).sort();

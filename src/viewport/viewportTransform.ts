@@ -1,13 +1,10 @@
-import { Quaternion, Vector3 } from "three";
-import { SVGRenderer } from "three/addons/renderers/SVGRenderer.js";
 import type { Transform, ToolSpace, Vec3 } from "../bridge/types";
-import { TransformRig, type TransformTool, type DisplayedPose } from "./transformRig";
-import { moveLocal, nativeVector, orientation, rotationDegrees, sameOrientation } from "./transformPrecision";
+import { TransformRig, type TransformTool, type DisplayedPose, type Handle, type TransformGesture } from "./transformRig";
+import { moveLocal, orientation, sameOrientation } from "./transformPrecision";
 import type { Triple } from "./forge3dWebMapping";
 
-import { renderTransformGuides } from "./transformGuides";
+import { renderTransformGuides, transformOverlay } from "./transformGuides";
 import { KeyboardGrips, keyboardStep } from "./transformKeyboard";
-import type { TransformControlsGizmo } from "three/addons/controls/TransformControls.js";
 
 interface Target {
   generation: number;
@@ -28,13 +25,9 @@ interface Pending extends Edit {
 }
 interface Drag extends Edit {
   pointer: number;
-  cube: DisplayedPose;
   rect: DOMRect;
   start: Transform;
-  down: [number, number];
-  orientation: Quaternion;
-  startRotation: Quaternion;
-  rig: TransformRig;
+  gesture: TransformGesture;
 }
 
 // Position the keyboard-accessible world X button on the visible shaft.
@@ -86,10 +79,8 @@ export class ViewportTransform {
   private drag?: Drag;
   private settling?: Pending;
   private display?: TransformRig;
-  private gesture?: TransformRig;
-  private hoverPose?: DisplayedPose;
-  private presentedPlane?: { target: Target; rotation?: Quaternion };
-  private renderer = new SVGRenderer();
+  private hoverHandle?: Handle;
+  private overlay: SVGSVGElement;
   private keyboard: KeyboardGrips;
 
   constructor(private grip: HTMLButtonElement, private canvas: HTMLCanvasElement,
@@ -97,11 +88,8 @@ export class ViewportTransform {
     private displayed: (id: string, allowPreviousFrame: boolean) => DisplayedPose | undefined,
     private invalidate: () => void,
     private commit: (id: string, transform: Transform, sequence: number | Promise<number | null>) => Promise<number | null>) {
-    const overlay = this.renderer.domElement;
-    overlay.classList.add("transform-handles");
-    overlay.setAttribute("aria-hidden", "true");
-    this.renderer.setPrecision(2);
-    this.grip.parentElement!.before(overlay);
+    this.overlay = transformOverlay(grip.ownerDocument);
+    this.grip.parentElement!.before(this.overlay);
     this.keyboard = new KeyboardGrips(this.grip.parentElement!, (axis, vertical, amount) => {
       const target = this.target();
       const cube = target && this.displayedFor(target);
@@ -166,88 +154,48 @@ export class ViewportTransform {
     const layout = this.canvas.parentElement!.getBoundingClientRect();
     const offsetX = rect.left - layout.left;
     const offsetY = rect.top - layout.top;
-    const line = target?.tool === "move" && target.space === "world" && cube?.axis && projectedHandle(cube, rect);
+    this.display = visible && target && cube
+      ? new TransformRig(cube, rect.width, rect.height, target.tool, target.space)
+      : undefined;
+    const line = target?.tool === "move" && target.space === "world" && cube && this.display?.handles.includes("X") &&
+      projectedHandle(cube, rect);
     const handle = this.grip.parentElement!;
     handle.hidden = !line && !this.drag;
     handle.style.visibility = !line ? "hidden" : "";
     if (line) {
-      handle.style.transform = `translate(${line.x + offsetX}px, ${line.y + offsetY}px) rotate(${line.angle}rad)`;
+      handle.style.transform = "translate(" + (line.x + offsetX) + "px, " + (line.y + offsetY) + "px) rotate(" + line.angle + "rad)";
       handle.style.width = line.width + "px";
     }
-    const overlay = this.renderer.domElement;
-    this.hoverPose = visible ? cube : undefined;
-    overlay.removeAttribute("data-hover");
-    overlay.style.display = visible ? "" : "none";
-    if (!visible || !cube || !target) {
-      if (!target) this.presentedPlane = undefined;
+    const overlay = this.overlay;
+    overlay.style.display = this.display ? "" : "none";
+    if (!this.display || !target) {
+      overlay.removeAttribute("data-hover");
+      this.hoverHandle = undefined;
       this.keyboard.element.hidden = true;
       return;
     }
-    this.display ??= new TransformRig();
-    const controls = this.display.controls;
-    const previous = this.presentedPlane?.target;
-    if (previous?.id !== target.id || previous.generation !== target.generation) {
-      this.presentedPlane = { target };
-      controls.axis = null;
-    }
-    // Hover can paint an SVG highlight between scene submissions. Only an
-    // actual frame changes the plane used by the next pointer-down.
-    controls.axis = this.drag?.rig.controls.axis ?? (controls.dragging ? null : controls.axis);
-    this.display.configure(cube, target.tool, target.space);
-    controls.dragging = !!this.drag;
-    if (this.drag) {
-      // The overlay uses the current submitted pivot as its floating origin.
-      controls.worldPositionStart.fromArray(this.drag.cube.center).sub(new Vector3(...cube.center)).multiplyScalar(cube.scale);
-      controls.worldQuaternionStart.copy(this.drag.rig.controls.worldQuaternionStart);
-      controls.rotationAxis.copy(this.drag.rig.controls.rotationAxis);
-      // Field submits the translated object between pointer events. The next
-      // ray sees its current plane, while pointStart and the grab pose stay fixed.
-      if (!beforeDraw && target.tool === "move") {
-        const { rig, transform, start } = this.drag;
-        rig.object.position.copy(transform.translation).sub(start.translation);
-        rig.scene.updateMatrixWorld(true);
-      }
-    }
-    overlay.style.left = `${offsetX}px`;
-    overlay.style.top = `${offsetY}px`;
-    this.renderer.setSize(rect.width, rect.height);
-    this.paint(this.display);
-    // Field redraws its controls on toolbar changes even when the underlying
-    // scene is stationary. In particular, entering Rotate resets the grab
-    // plane to the camera. A hover-only highlight must still leave it alone.
-    if (!beforeDraw || previous?.tool !== target.tool || previous.space !== target.space) {
-      const axis = controls.axis;
-      let rotation = this.presentedPlane?.rotation;
-      if (target.tool === "rotate" || axis === "XYZ" || axis === "E") rotation = undefined;
-      else if (axis && ["X","Y","Z","XY","XZ","YZ"].includes(axis)) {
-        rotation = this.display.plane.quaternion.clone();
-      }
-      this.presentedPlane = { target, rotation };
-    }
-    const gizmo = controls.getHelper().getObjectByProperty("isTransformControlsGizmo",true) as TransformControlsGizmo;
-    const axes = gizmo.gizmo[controls.mode].children.filter(mesh => mesh.visible &&
-      !(line && mesh.name === "X")).map(mesh => mesh.name);
-    this.keyboard.show(target.tool,target.space,[...new Set(axes)]);
+    overlay.style.left = offsetX + "px";
+    overlay.style.top = offsetY + "px";
+    overlay.setAttribute("width", String(rect.width));
+    overlay.setAttribute("height", String(rect.height));
+    this.paint();
+    this.keyboard.show(target.tool, target.space, this.display.handles.filter(axis => !(line && axis === "X")));
   }
 
-  private paint(rig: TransformRig) {
-    renderTransformGuides(this.renderer, rig);
-    this.renderer.domElement.style.backgroundColor = "transparent";
+  private paint() {
+    if (this.display) {
+      renderTransformGuides(this.overlay, this.display, this.drag?.gesture.handle ?? this.hoverHandle, !!this.drag);
+    }
   }
 
   hover(event?: PointerEvent) {
-    const rig = this.display;
-    if (!rig || !this.hoverPose || this.active) return;
-    const previous = rig.controls.axis;
-    if (event) {
-      rig.setRay(this.hoverPose, this.canvas.getBoundingClientRect(), event);
-      rig.controls.pointerHover(null);
-    } else {
-      rig.controls.axis = null;
-    }
-    if (rig.controls.axis === previous) return;
-    this.renderer.domElement.toggleAttribute("data-hover", !!rig.controls.axis);
-    this.paint(rig);
+    if (!this.display || this.active) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const handle = event && this.display.hit(event.clientX - rect.left, event.clientY - rect.top);
+    if (handle === this.hoverHandle) return;
+    this.hoverHandle = handle;
+    this.overlay.toggleAttribute("data-hover", !!handle);
+    this.paint();
   }
 
   begin(event: PointerEvent) {
@@ -256,92 +204,27 @@ export class ViewportTransform {
     const cube = target && this.displayedFor(target);
     if (!target || !cube?.axis) return false;
     const rect = this.canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
     const edit = this.startingEdit(target);
-    const pivot = cube.camera.worldToScreen(cube.center, cube);
-    if (!pivot || pivot.depth < 0 || pivot.depth > 1) return false;
-    const rig = this.gesture ??= new TransformRig();
-    // Field hit-tests the submitted picker, then records pointStart on the
-    // last submitted plane. The new axis plane takes effect on the held frame.
-    // Hover alone does not submit a new drag plane in the desktop editor.
-    rig.controls.axis = "XYZ";
-    rig.configure(cube, target.tool, target.space);
-    rig.setRay(cube, rect, event);
-    rig.controls.pointerHover(null);
-    const axis = rig.controls.axis;
-    if (!axis) return false;
-    rig.controls.axis = "XYZ";
-    rig.configure(cube, target.tool, target.space, edit.transform);
-    rig.controls.axis = axis;
-    const presented = this.presentedPlane?.rotation;
-    if (presented) {
-      rig.plane.quaternion.copy(presented);
-      rig.plane.updateMatrix();
-      rig.plane.matrixWorld.multiplyMatrices(rig.plane.parent!.matrixWorld,rig.plane.matrix);
-    }
-    if (!rig.intersectsPlane()) return false;
+    const rig = new TransformRig(cube, rect.width, rect.height, target.tool, target.space);
+    if (!rig.pivot) return false;
+    const x = event.clientX - rect.left, y = event.clientY - rect.top;
+    const axis = event.target === this.grip && target.tool === "move" && target.space === "world" ? "X" : rig.hit(x, y);
+    const gesture = axis && rig.begin(axis, x, y, edit.transform);
+    if (!gesture) return false;
     this.grip.setPointerCapture(event.pointerId);
-    rig.controls.pointerDown(null);
-    rig.scene.updateMatrixWorld(true);
-    this.drag = { ...edit, start: edit.transform, cube, rect, rig, pointer: event.pointerId,
-      down: [event.clientX,event.clientY], orientation: rig.object.getWorldQuaternion(new Quaternion()),
-      startRotation: rig.object.quaternion.clone() };
-    this.renderer.domElement.dataset.axis = rig.controls.axis;
+    this.drag = { ...edit, start: edit.transform, rect, gesture, pointer: event.pointerId };
+    this.overlay.dataset.axis = gesture.handle;
     this.invalidate();
     return true;
-  }
-
-  private result(drag: Drag): Transform {
-    const { start, target, cube } = drag;
-    const { object, controls } = drag.rig;
-    if (target.tool === "move") {
-      // Use the frozen full parent linear map (including shear), and constrain
-      // both the native f32 displacement and its displayed serialization.
-      const delta = controls.pointEnd.clone().sub(controls.pointStart);
-      const axis = controls.axis!;
-      const local = target.space === "local" && axis !== "XYZ";
-      if (local) delta.applyQuaternion(drag.orientation.clone().invert());
-      if (!axis.includes("X")) delta.x = 0;
-      if (!axis.includes("Y")) delta.y = 0;
-      if (!axis.includes("Z")) delta.z = 0;
-      if (local) {
-        // Three projects onto the decomposed world axes, then applies the
-        // authored rotation. Its decomposition puts the determinant sign on X.
-        // Undo the remaining sign flips before returning to the displayed basis.
-        const ySign = start.scale.y < 0 ? -1 : 1;
-        const zSign = start.scale.z < 0 ? -1 : 1;
-        delta.multiply(new Vector3(ySign * zSign, ySign, zSign)).applyQuaternion(drag.orientation);
-      }
-      // Under shear the displayed basis is not orthogonal. Its plane normal
-      // is the cross product of the two displayed directions.
-      let normal: Vector3 | undefined;
-      if (axis.length === 2) {
-        const basis = (key: string) => {
-          const v = new Vector3(+(key === "X"), +(key === "Y"), +(key === "Z"));
-          return local ? v.applyQuaternion(drag.orientation) : v;
-        };
-        normal = basis(axis[0]).cross(basis(axis[1])).normalize();
-      } else if (axis === "XYZ") normal = drag.rig.camera.getWorldDirection(new Vector3());
-      const length = delta.length();
-      return { ...start, translation: moveLocal(start.translation, cube.axis, length, delta.normalize(), normal) };
-    }
-    if (target.tool === "scale") return { ...start, scale: nativeVector(object.scale, start.scale) };
-    if (sameOrientation(drag.startRotation,object.quaternion)) return start;
-    return { ...start, rotationDeg: rotationDegrees(object.quaternion, start.rotationDeg) };
-  }
-
-  private intersectsDragPlane(drag: Drag, event: PointerEvent) {
-    drag.rig.setRay(drag.cube, drag.rect, event);
-    return drag.rig.intersectsPlane();
   }
 
   move(event: PointerEvent) {
     const drag = this.drag;
     if (!drag || drag.pointer !== event.pointerId) return;
     if (!this.grip.hasPointerCapture(drag.pointer)) { this.cancel(); return; }
-    if (!this.intersectsDragPlane(drag, event)) return;
-    drag.rig.controls.pointerMove(null);
-    const next = event.clientX === drag.down[0] && event.clientY === drag.down[1] ? drag.start : this.result(drag);
-    if (!samePose(next, drag.transform)) {
+    const next = drag.gesture.sample(event.clientX - drag.rect.left, event.clientY - drag.rect.top);
+    if (next && !samePose(next, drag.transform)) {
       drag.transform = next;
       this.invalidate();
     }
@@ -350,9 +233,9 @@ export class ViewportTransform {
   finish(event: PointerEvent) {
     const drag = this.drag;
     if (!drag || drag.pointer !== event.pointerId) return;
-    // Field commits the last held pose. Mouse-up can carry new coordinates,
-    // which determine whether this release is valid without changing the pose.
-    const valid = this.grip.hasPointerCapture(drag.pointer) && this.intersectsDragPlane(drag, event);
+    // Commit the last held pose. A release must still intersect the gesture plane.
+    const valid = this.grip.hasPointerCapture(drag.pointer) &&
+      drag.gesture.sample(event.clientX - drag.rect.left, event.clientY - drag.rect.top);
     this.cancel();
     const live = this.target();
     if (valid && live?.tool === drag.target.tool && live.space === drag.target.space &&
@@ -387,10 +270,8 @@ export class ViewportTransform {
 
   dispose() {
     this.cancel();
-    this.renderer.domElement.remove();
+    this.overlay.remove();
     this.keyboard.element.remove();
-    this.gesture?.dispose();
-    this.display?.dispose();
   }
 
   interrupt() {
@@ -402,8 +283,8 @@ export class ViewportTransform {
     const drag = this.drag;
     if (!drag || (event && event.pointerId !== drag.pointer)) return;
     this.drag = undefined;
-    drag.rig.controls.pointerUp(null);
-    delete this.renderer.domElement.dataset.axis;
+    this.hoverHandle = undefined;
+    delete this.overlay.dataset.axis;
     if (this.grip.hasPointerCapture(drag.pointer)) this.grip.releasePointerCapture(drag.pointer);
     this.invalidate();
   }

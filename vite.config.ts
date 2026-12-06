@@ -1,10 +1,25 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+const threeBuild = decodeURIComponent(new URL("./node_modules/three/build/", import.meta.url).pathname)
+  .replace(/^\/(?=[A-Za-z]:\/)/, "");
+
 // Tauri drives the dev server: fixed port, no screen clearing, and the Rust
 // tree excluded from the file watcher (Cargo owns those rebuilds).
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: "studio-three-core",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (source !== "three") return;
+      // Share the same core constructors with the renderer and the loaders.
+      // The WebGL build reexports them and supplies LineMaterial's shaders.
+      const path = importer?.split(/[?#]/, 1)[0].replaceAll("\\", "/");
+      const editor = path?.endsWith("/viewport/threeEditor.ts") || path?.endsWith("/lines/LineMaterial.js");
+      return threeBuild + (editor ? "three.module.js" : "three.core.js");
+    },
+  }],
+  optimizeDeps: { exclude: ["three"] },
   clearScreen: false,
   server: {
     port: 1420,
