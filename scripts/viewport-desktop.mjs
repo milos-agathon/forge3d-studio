@@ -49,7 +49,7 @@ export async function desktop({ root, field, out, values, report, role, port, me
     buildShell(source, candidate ? "candidate" : "field", origin);
   const plugins = candidate ? [...candidatePlugins ?? []] : [];
   const ready = Promise.withResolvers();
-  if (direct) {
+  if (direct && beforeStudio) {
     // Let the harness attach and seed a project before the app entry starts.
     plugins.push({ name: "replay-startup", configureServer(server) {
       server.middlewares.use((request, _response, next) => {
@@ -61,7 +61,7 @@ export async function desktop({ root, field, out, values, report, role, port, me
   const vite = await createServer({ root: source, plugins,
     optimizeDeps: direct ? { entries: ["index.html"] } : undefined,
     server: { host: "localhost", port: direct ? Number(origin.port) : 0, strictPort: direct, hmr: false,
-      watch: direct ? null : undefined }, logLevel: "error" });
+      watch: direct ? { ignored: () => true } : undefined }, logLevel: "error" });
   let gate = direct ? { start: ready.resolve, close: ready.resolve } : undefined;
   let app;
   try {
@@ -70,9 +70,11 @@ export async function desktop({ root, field, out, values, report, role, port, me
     gate ??= await gateStudio(origin, upstream);
     app = await launchStudio({ root: source, origin, endpoint: new URL("http://127.0.0.1:0"), shell, dir: join(out, role), blocked });
     const { cdp } = app;
-    await cdp.send("Page.enable");
-    await cdp.send("Page.bringToFront");
-    await cdp.send("Emulation.setDeviceMetricsOverride", { ...metrics, deviceScaleFactor: 1, mobile: false });
+    if (metrics) {
+      await cdp.send("Page.enable");
+      await cdp.send("Page.bringToFront");
+      await cdp.send("Emulation.setDeviceMetricsOverride", { ...metrics, deviceScaleFactor: 1, mobile: false });
+    }
     await until(cdp, "!!window.__TAURI_INTERNALS__?.invoke");
     report[role + "Shell"] = { sha256: sha256(await readFile(shell)), flags: app.flags, pid: app.pid };
     if (candidate) {

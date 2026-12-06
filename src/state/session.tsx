@@ -13,6 +13,7 @@ import { bridge } from "../bridge/env";
 import { SessionContext, type SessionApi } from "./session-context";
 import { SessionSnapshots, type SelectionInput } from "./sessionSnapshots";
 import { base64ToArrayBuffer, inspectGltf, putAssetBytes } from "../viewport/assets";
+import { assetRevision, assetSource } from "../viewport/assetIdentity";
 import { findRecipe, type RecipeId } from "./recipes";
 import {
   canCancelJob,
@@ -117,6 +118,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const cancelledJobs = useRef(new Set<string>());
   const queueBusy = useRef(false);
   const noticeTimer = useRef<number | null>(null);
+  const integrityRequest = useRef(0);
 
   const flash = useCallback((message: string) => {
     setNotice(message);
@@ -142,13 +144,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * real read failure — this is what puts the "missing" badge on it.
    */
   const refreshAssetIntegrity = useCallback(async () => {
+    if (!snapshots.owns(sessionId)) return;
+    const request = ++integrityRequest.current;
+    const current = () => snapshots.owns(sessionId) && request === integrityRequest.current;
     try {
-      setAssetIntegrity(await bridge.checkAssets());
+      const integrity = await bridge.checkAssets();
+      if (current()) setAssetIntegrity(integrity);
     } catch {
       // Integrity is a convenience; never turn it into an error toast.
-      setAssetIntegrity([]);
+      if (current()) setAssetIntegrity([]);
     }
-  }, []);
+  }, [sessionId, snapshots]);
 
   // Re-check when the asset list changes (import, relink, undo, open), not on
   // every snapshot — the playhead produces one per frame.
@@ -164,7 +170,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       return;
     }
     void refreshAssetIntegrity();
-  }, [assetSignature, hasProject, refreshAssetIntegrity]);
+  }, [assetSignature, assetGenerations, hasProject, refreshAssetIntegrity]);
 
   useEffect(() => {
     let cancelled = false;
@@ -248,7 +254,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             }
           },
         ));
-        return result ? { ...result.applied, projectSequence: result.state.projectSequence } : null;
+        return result ? { ...result.applied, projectSequence: result.state.projectSequence, snapshot: result.state } : null;
       } catch (cause) {
         fail(cause);
         return null;
@@ -386,16 +392,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         node: null,
       });
       const id = applied?.affected[0];
-      if (!id) return; // stale/rejected session: do not cache or report success
-      putAssetBytes(payload.path, buffer);
+      if (!id || !snapshots.owns(sessionId)) return;
+      const { project } = applied.snapshot;
+      const imported = project.scene.objects.find(object => object.id === id)?.kind;
+      if (imported?.type === "mesh" && imported.source.type === "gltf") {
+        const { asset: assetId } = imported.source;
+        const asset = project.assets.find(asset => asset.id === assetId);
+        if (asset) putAssetBytes(assetSource({ projectId: project.id, projectGeneration }, asset, assetRevision(asset)), buffer);
+      }
       await select([id]);
       flash(`Imported ${payload.name} (${meshes} mesh${meshes === 1 ? "" : "es"})`);
     } catch (cause) {
-      fail(cause);
+      if (snapshots.owns(sessionId)) fail(cause);
     } finally {
       setBusy(false);
     }
-  }, [applyCommand, fail, flash, select]);
+  }, [applyCommand, fail, flash, projectGeneration, select, sessionId, snapshots]);
 
   const refreshEngine = useCallback(
     async (force = false) => {
@@ -411,6 +423,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   // The renderer costs seconds per frame, so requests are serialised and only
   // the newest queued view matters: dragging the camera must not build a queue.
   const pendingRender = useRef<{
+    sessionId: number;
     width: number;
     height: number;
     quality: "preview" | "final";
@@ -426,13 +439,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       while (pendingRender.current) {
         const request = pendingRender.current;
         pendingRender.current = null;
+        if (!snapshots.owns(request.sessionId)) continue;
         setRender((current) => ({ ...current, busy: true, error: null }));
         try {
           const view = await request.view;
-          if (pendingRender.current) continue;
+          if (pendingRender.current || !snapshots.owns(request.sessionId)) continue;
           const frame = await bridge.renderFrame(request.width, request.height, request.quality, view);
-          setRender({ frame, busy: false, error: null });
+          if (snapshots.owns(request.sessionId)) setRender({ frame, busy: false, error: null });
         } catch (cause) {
+          if (!snapshots.owns(request.sessionId)) continue;
+          if (cause instanceof DOMException && cause.name === "AbortError") {
+            setRender(current => ({ ...current, busy: false }));
+            continue;
+          }
           setRender({
             frame: null,
             busy: false,
@@ -443,17 +462,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } finally {
       renderInFlight.current = false;
     }
-  }, []);
+  }, [snapshots]);
 
   const renderViewport = useCallback(
     async (width: number, height: number, quality: "preview" | "final" = "preview") => {
+      if (!snapshots.owns(sessionId)) return;
       const view = viewStore.resolve?.();
       // A newer request may supersede this promise before the queue reads it.
       void view?.catch(() => undefined);
-      pendingRender.current = { width, height, quality, view };
+      pendingRender.current = { sessionId, width, height, quality, view };
       await pumpRender();
     },
-    [pumpRender],
+    [pumpRender, sessionId, snapshots],
   );
 
   /**
@@ -466,10 +486,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // A new project (or a close) has no rendered frame yet.
-  const projectId = state?.project.id ?? null;
   useEffect(() => {
     setRender({ frame: null, busy: false, error: null });
-  }, [projectId]);
+  }, [sessionId]);
 
   const selectedMesh = useCallback(() => {
     const project = state?.project;
@@ -588,6 +607,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const relinkAsset = useCallback(
     async (assetId: string) => {
+      if (!snapshots.owns(sessionId)) return;
       try {
         const picked = await openDialog({ multiple: false });
         const path = typeof picked === "string" ? picked : null;
@@ -600,12 +620,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           path,
           byteSize: prepared.value,
         }, prepared.generation);
-        if (applied) flash("Asset relinked");
+        if (applied && snapshots.owns(sessionId)) flash("Asset relinked");
       } catch (cause) {
-        fail(cause);
+        if (snapshots.owns(sessionId)) fail(cause);
       }
     },
-    [applyCommand, fail, flash, prepareSourceChange],
+    [applyCommand, fail, flash, prepareSourceChange, sessionId, snapshots],
   );
 
   const importTerrainDem = useCallback(async () => {
