@@ -501,8 +501,7 @@ async function replay(cdp, replaceSamePath) {
   assert.equal(baselineCounts.nativeDeviceSubscriptions, 1);
   assert.ok(baselineCounts.buffers > 0 && baselineCounts.textures > 0 && baselineCounts.events > 0);
   assert.deepEqual(baseline.ids.selection, [demBId]);
-  assert.equal(await ev(`!${d}.runtime && __vp01Contexts.some(c => c.requested === "webgl2") &&
-    __vp01Contexts.filter(c => c.requested.includes("webgl")).every(c => c.result === null)`), true);
+  assert.equal(await ev(`!${d}.runtime && !__vp01Contexts.some(c => c.requested.includes("webgl"))`), true);
 
   for (let i = 1; i <= 3; i++) {
     const terrain = `terrain-${i}`, mesh = `mesh-${i}`, hdr = `hdr-${i}`, pick = `pick-${i}`;
@@ -636,7 +635,7 @@ async function replay(cdp, replaceSamePath) {
   assert.deepEqual(await capture("b-final"), samePixels);
   report.final = { ...await view(), counts: await count() };
   report.contexts = await ev("__vp01Contexts");
-  assert.ok(report.contexts.every(context => !context.requested.includes("webgl") || context.result === null));
+  assert.ok(report.contexts.every(context => !context.requested.includes("webgl")));
   assert.equal(await ev('vp27.trace.filter(event => event.command === "set_selection").length'), 0);
   assert.deepEqual(await ev("vp27.disposedUploads"), []);
   assert.deepEqual(report.errors, []);

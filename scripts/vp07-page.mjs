@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+
 export function instrument() {
   window.probe = { calls: [], trace: [] };
   const fetch = window.fetch;
@@ -26,6 +28,36 @@ export function instrument() {
     }, true);
   }
   window.confirm = () => true;
+}
+
+export async function beginWorldXDrag(cdp, wait, { point, delta = 44, afterMove } = {}) {
+  const evaluate = expression => cdp.evaluate(expression);
+  const grip = 'document.querySelector(".world-x-grip")';
+  const hasCapture = () => evaluate(`${grip}.hasPointerCapture(probe.pointer)`);
+  const raf = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))";
+  const mouse = (type, x, y) => cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left",
+    buttons: type === "mouseReleased" ? 0 : 1, ...(type === "mouseMoved" ? {} : { clickCount: 1 }) });
+  await wait(`!!${grip}.getClientRects().length`);
+  const [x, y] = point ?? await evaluate(`(() => {
+    const r = ${grip}.getBoundingClientRect();
+    return [r.x + r.width / 2, r.y + r.height / 2];
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
+  await mouse("mousePressed", x, y);
+  assert.equal(await hasCapture(), true);
+  for (let i = 1; i <= 9; i++) {
+    await mouse("mouseMoved", x + delta * i / 9, y);
+    if (afterMove) {
+      await evaluate(raf);
+      await afterMove();
+    }
+  }
+  await evaluate(raf);
+  return async () => {
+    await mouse("mouseReleased", x + delta, y);
+    await evaluate(raf);
+    assert.equal(await hasCapture(), false);
+  };
 }
 
 // The cube mask is the difference from a real terrain-only draw at this pose.

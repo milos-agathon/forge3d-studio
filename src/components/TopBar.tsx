@@ -17,10 +17,12 @@ export function TopBar({
   onWorkspace,
   renderer,
   onRenderer,
+  onRetryWebGpu,
 }: {
   workspace: "scene" | "cartography";
   renderer: RendererPreference;
   onRenderer(renderer: RendererPreference): void;
+  onRetryWebGpu(): void;
   onWorkspace(workspace: "scene" | "cartography"): void;
 }) {
   const { state, actions, busy } = useSession();
@@ -160,6 +162,11 @@ export function TopBar({
                 {renderer === value && <kbd aria-hidden="true">✓</kbd>}
               </button>
             ))}
+            <div className="menu__separator" />
+            <button type="button" role="menuitem" disabled={!state}
+              onClick={() => { onRetryWebGpu(); setMenuOpen(false); }}>
+              Retry WebGPU
+            </button>
           </div>
         )}
       </div>

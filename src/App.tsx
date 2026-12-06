@@ -32,9 +32,14 @@ export default function App() {
     return "auto";
   });
   const [rendererStatus, setRendererStatus] = useState("");
+  const [webGpuRetry, setWebGpuRetry] = useState(0);
   const chooseRenderer = (value: RendererPreference) => {
     setRendererPreference(value);
     try { localStorage.setItem("studio.viewport.renderer", value); } catch { /* Session preference still applies. */ }
+  };
+  const retryWebGpu = () => {
+    if (rendererPreference === "three") chooseRenderer("forge3d-web");
+    setWebGpuRetry(retry => retry + 1);
   };
   const cartography = workspace === "cartography";
   // One flag for both banner mounts (start screen, viewport): Restore swaps
@@ -46,7 +51,8 @@ export default function App() {
 
   return (
     <div className="app">
-      <TopBar workspace={workspace} onWorkspace={setWorkspace} renderer={rendererPreference} onRenderer={chooseRenderer} />
+      <TopBar workspace={workspace} onWorkspace={setWorkspace} renderer={rendererPreference} onRenderer={chooseRenderer}
+        onRetryWebGpu={retryWebGpu} />
 
       <main
         className={`workspace${state ? "" : " workspace--empty"}${
@@ -66,7 +72,7 @@ export default function App() {
                     {compatibility.saveRequiresCopy && " Use Save As to preserve the original file."}</span>
                 </div>
               )}
-              <Viewport3D preference={rendererPreference} onBackend={setRendererStatus} />
+              <Viewport3D preference={rendererPreference} webGpuRetry={webGpuRetry} onBackend={setRendererStatus} />
               <RenderQueue />
             </section>
             {sidebarOpen && (

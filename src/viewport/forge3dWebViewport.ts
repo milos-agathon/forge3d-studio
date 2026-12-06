@@ -125,6 +125,8 @@ interface SubmittedFrame {
 
 const emptyTransform = { translation: [0, 0, 0] as [number, number, number], scale: 1 };
 const selectionWarningPrefix = "Selection outline unavailable · ";
+const skippedFrame = Symbol("WebGPU skipped a frame");
+const maxSurfaceRetries = 3;
 
 function samePlacement(transform: TerrainTransform, object: ViewportObject) {
   return transform.objectScale === object.scale[0] &&
@@ -166,7 +168,7 @@ class ViewportReadback {
   constructor(web: Forge3DRuntime, private encodePng: WebModule["encodePng"],
     private invalidateUploads: () => void, private presentDisplay: () => boolean,
     private setVectors: (vectors: DisplayVectors["vectors"]) => void, private device: GPUDevice | undefined,
-    private checkHealth: () => void) {
+    private onDeviceLost: () => void) {
     this.#web = web;
     void this.device?.lost.then(() => this.markDeviceLost());
   }
@@ -185,7 +187,7 @@ class ViewportReadback {
   private markDeviceLost() {
     if (this.deviceLost) return;
     this.deviceLost = true;
-    this.checkHealth();
+    this.onDeviceLost();
   }
 
   private checkCurrent(current?: () => boolean) {
@@ -403,13 +405,17 @@ const waitingHosts = new WeakMap<Document, Set<() => void>>();
 export class ForgeTerrainViewport {
   #web?: Forge3DRuntime;
   private readback?: ViewportReadback;
-  private waitingForReads?: Promise<void>;
+  private waitingForReads?: { idle: Promise<void>; redraw: boolean };
+  private surfaceRetries = 0;
+  private uploadsCurrent = false;
+  private incompleteSurface = false;
   private lights?: LightCollection;
   private holdsRuntimeSlot = false;
   private signalRelease?: () => void;
   private owner = 0;
   private mounted = true;
   private failure?: { reason: string; inputs?: string; strokes?: MapStrokeLayer[]; fills?: MapFillLayer[] };
+  private recovery?: string;
   private scope?: ProjectScope & { preference: RendererPreference };
   private currentFrame?: ViewportFrame;
   private uploaded?: UploadedTerrain;
@@ -474,6 +480,7 @@ export class ForgeTerrainViewport {
 
   constructor(private canvas: HTMLCanvasElement, private skyPixels: RgbeImage, private invalidate: () => void,
     private onStatus: (value: string, problem?: string) => void,
+    private onDeviceLost: () => void,
     private onAdmittedGrid: (source: ViewportTerrain, resolution: number, heights: Float32Array, owner: ViewportReadback) => void,
     private editorCoversMap: (pixel: Pixel, frame: ViewportFrame, depth?: number) => boolean,
     private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void) {}
@@ -491,31 +498,47 @@ export class ForgeTerrainViewport {
     this.canvas.hidden = true;
     this.hdri?.backdrop?.hide();
     this.submitted = undefined;
+    this.uploadsCurrent = false;
+    this.incompleteSurface = false;
   }
 
-  private waitForReads() {
+  private waitForReads(redraw = false) {
     const idle = this.readback?.idle;
     if (!idle) return false;
-    if (this.waitingForReads !== idle) {
-      this.waitingForReads = idle;
+    if (this.waitingForReads?.idle === idle) {
+      this.waitingForReads.redraw ||= redraw;
+    } else {
+      const waiting = { idle, redraw };
+      this.waitingForReads = waiting;
       void idle.then(() => {
-        if (this.waitingForReads !== idle) return;
+        if (this.waitingForReads !== waiting) return;
         this.waitingForReads = undefined;
         if (!this.mounted) return;
-        if (this.submitted) this.scheduleFrame();
-        else this.invalidate();
+        if (waiting.redraw || !this.submitted) this.invalidate();
+        else this.scheduleFrame();
       });
     }
     return true;
   }
 
+  private retrySkippedFrame() {
+    if (this.lost()) return;
+    if (this.incompleteSurface) this.hide();
+    if (!this.waitForReads(true) && this.surfaceRetries < maxSurfaceRetries) {
+      this.surfaceRetries++;
+      this.invalidate();
+    }
+  }
+
   private release() {
     this.owner++;
     this.hide();
-    const web = this.#web;
+    const web = this.#web, readback = this.readback;
     this.#web = undefined;
+    this.readback = undefined;
     this.waitingForReads = undefined;
-    if (this.readback) this.readback.overlay = this.readback.map = this.readback.grid = undefined;
+    this.surfaceRetries = 0;
+    if (readback) readback.overlay = readback.map = readback.grid = undefined;
     this.materialHelpers?.dispose();
     this.materialHelpers = undefined;
     this.mapPresentation?.dispose();
@@ -525,7 +548,6 @@ export class ForgeTerrainViewport {
     this.hdri?.backdrop?.dispose();
     this.hdri = this.sky = undefined;
     this.mapScratch = undefined;
-    this.readback = undefined;
     web?.dispose();
     this.signalRelease?.();
     this.signalRelease = undefined;
@@ -536,6 +558,8 @@ export class ForgeTerrainViewport {
     this.imports.clear();
     this.objects = this.icons = this.display = undefined;
     this.objectsKey = this.boxKey = undefined;
+    this.lastEye = undefined;
+    this.paletteSun = this.batchProjection = undefined;
     this.boxes.clear();
     this.lastSelection = undefined;
     this.mapStrokes = undefined;
@@ -600,12 +624,12 @@ export class ForgeTerrainViewport {
           this.invalidate();
         }, () => {
           const frame = this.submitted;
-          if (!frame || this.#web !== web || this.currentFrame !== frame.source) return false;
+          if (!frame || this.#web !== web || !this.submissionCurrent(frame)) return false;
           const ok = this.renderSubmitted(frame);
-          if (!ok) this.invalidate();
+          if (!ok) this.retrySkippedFrame();
           return ok;
         }, vectors => this.setVectors(web,vectors), this.canvas.getContext("webgpu")?.getConfiguration()?.device, () => {
-          if (this.#web === web) this.scheduleFrame();
+          if (this.#web === web) this.retireLostDevice("DEVICE_LOST");
         });
         const released = new Promise<void>(resolve => { this.signalRelease = resolve; });
         this.#web = web;
@@ -623,7 +647,10 @@ export class ForgeTerrainViewport {
       }
     };
     void run().catch(error => {
-      if (current()) this.failure = { reason: `WebGPU startup failed · ${viewportErrorReason(error)}` };
+      if (current()) {
+        this.failure = { reason: `WebGPU ${this.recovery ? "recovery" : "startup"} failed · ${viewportErrorReason(error)}` };
+        this.recovery = undefined;
+      }
     }).finally(() => {
       this.holdsRuntimeSlot = false;
       waitingHosts.delete(doc);
@@ -632,15 +659,36 @@ export class ForgeTerrainViewport {
     });
   }
 
-  // The device-loss signal wakes this check even when the viewport is idle.
+  private retireLostDevice(reason: string) {
+    if (!this.#web) return;
+    this.release();
+    this.onDeviceLost();
+    if (this.recovery) {
+      this.failure = { reason: `WebGPU recovery failed · ${reason}` };
+      this.recovery = undefined;
+    } else {
+      this.recovery = reason;
+      this.report(`Viewport forge3d-web · Recovering WebGPU · ${reason}`);
+    }
+    this.invalidate();
+  }
+
   lost(): boolean {
     if (!this.#web || this.failure) return false;
+    let reason: string;
     try {
       const state = this.#web.getCapabilities().deviceState;
       if (state === "ready" && !this.readback?.deviceLost) return false;
-      this.failure = { reason: state === "disposed" ? "RUNTIME_DISPOSED" : "DEVICE_LOST" };
-    } catch (error) { this.failure = { reason: viewportErrorReason(error) }; }
+      reason = state === "disposed" ? "RUNTIME_DISPOSED" : "DEVICE_LOST";
+    } catch (error) { reason = viewportErrorReason(error); }
+    this.retireLostDevice(reason);
     return true;
+  }
+
+  retryWebGpu() {
+    this.failure = undefined;
+    this.surfaceRetries = 0;
+    this.invalidate();
   }
 
   private prepareIbl(pixels: RgbeImage, label: string, owner: ViewportReadback, isCurrent: (entry: EnvironmentIbl) => boolean) {
@@ -764,17 +812,21 @@ export class ForgeTerrainViewport {
     if (projectChanged || this.scope?.preference !== preference) {
       this.scope = { projectId: frame.projectId, projectGeneration: frame.projectGeneration, preference };
       this.failure = undefined;
+      this.recovery = undefined;
       this.status = "";
       this.release();
     } else if (this.uploaded && !terrainRequestObject(frame, this.uploaded.terrain.request)) {
       // The pinned runtime retains the terrain even after setScene(empty).
       this.release();
     }
+    if (previous?.objects !== frame.objects || previous.dimensions !== frame.dimensions ||
+        previous.terrains !== frame.terrains) this.surfaceRetries = 0;
     const environment = view.environment;
     const activeEnvironment = environment && sameProject(frame, environment) &&
       environment.assetId === frame.settings.environmentAssetId && environment.assetRevision === frame.settings.environmentRevision
       ? environment : undefined;
     if (this.hdri?.source !== activeEnvironment) {
+      if (this.hdri?.backdrop && this.presentedAppearance?.backgroundIntensity) this.hide();
       this.hdri?.backdrop?.dispose();
       this.hdri = activeEnvironment && { source: activeEnvironment };
     }
@@ -821,6 +873,7 @@ export class ForgeTerrainViewport {
     this.sync(view);
     const choice = this.backend(view);
     if (choice.backend !== "forge3d-web") {
+      this.recovery = undefined;
       this.release();
     } else if (!this.holdsRuntimeSlot && frame.dimensions && frame.camera) {
       this.start(frame.dimensions.width, frame.dimensions.height);
@@ -1022,11 +1075,19 @@ export class ForgeTerrainViewport {
         web.setScatterBatches(scene.batches);
         // W11 sizes its actual HDR capture on the first draw with the new
         // batches. Resolve its temporary reservation before readmitting W12.
-        if (compactMap && !scene.solid && !web.render()) throw new Error("Material capture was declined");
+        if (compactMap && !scene.solid) this.settleMaterialCapture(web);
         this.paletteSun = sun.join(",");
       }
       this.batchProjection = projectionKey;
     }
+  }
+
+  private settleMaterialCapture(web: Forge3DRuntime) {
+    if (!web.render()) {
+      this.objectsKey = undefined;
+      throw skippedFrame;
+    }
+    this.incompleteSurface = true;
   }
 
   private setBoxes(selection: readonly string[], ground?: SubmittedFrame["terrain"], editorAvailable = false): SelectionFrame | undefined {
@@ -1080,7 +1141,7 @@ export class ForgeTerrainViewport {
         // change. Settle the actual capture before admitting the map again.
         if (!vectors || !hasMap || this.objects!.solid || !resourceLimit(error)) throw error;
         this.setVectors(web,null);
-        if (!web.render()) throw error;
+        this.settleMaterialCapture(web);
         this.setVectors(web,vectors);
       }
       if (vectors && hasMap) {
@@ -1137,30 +1198,40 @@ export class ForgeTerrainViewport {
   // Selection acknowledgements can arrive during another click. Repaint only
   // decorations, preserving the scene revision that owns the in-flight pick.
   refreshSelection(selection: readonly string[]) {
-    if (!this.submitted || !this.submissionCurrent(this.submitted) || this.waitForReads()) return;
+    const submitted = this.submitted;
+    if (!submitted || !this.submissionCurrent(submitted) || this.waitForReads()) return;
     if (selection === this.lastSelection) {
       if (this.problem?.startsWith(selectionWarningPrefix)) this.report(this.status);
       return;
     }
     const previous = this.display!, revision = this.vectorUploads;
     try {
-      const frame = this.setBoxes(selection, this.submitted.terrain);
-      if (frame && !this.renderSubmitted(this.submitted, frame.display))
-        throw new Error("Selection frame was declined");
+      const frame = this.setBoxes(selection, submitted.terrain);
+      if (frame && !this.renderSubmitted(submitted, frame.display)) throw skippedFrame;
+      if (!this.submissionCurrent(submitted)) return;
+      this.incompleteSurface = false;
       this.acceptSelection(selection, frame);
       if (this.problem?.startsWith(selectionWarningPrefix)) this.report(this.status);
     } catch (error) {
+      if (this.lost()) return;
       if (this.vectorUploads !== revision) {
         // A setter admitted the provisional packet. Restore native picking
         // and repaint even if the failed render had already presented colour.
         try {
           this.setVectors(this.#web!,previous.vectors);
-          if (!this.renderSubmitted(this.submitted)) throw error;
+          if (error !== skippedFrame) {
+            if (!this.renderSubmitted(submitted)) throw skippedFrame;
+            this.incompleteSurface = false;
+          }
         } catch {
           this.objectsKey = this.boxKey = undefined;
           this.hide();
-          this.invalidate();
+          this.retrySkippedFrame();
         }
+      }
+      if (error === skippedFrame) {
+        this.retrySkippedFrame();
+        return;
       }
       this.report(this.status, selectionWarningPrefix + viewportErrorReason(error));
       return false;
@@ -1227,7 +1298,7 @@ export class ForgeTerrainViewport {
     const { camera, dimensions, settings } = frame;
     const web = this.#web, owner = this.readback;
     if (!web || !owner || !this.owns(owner) || !camera || !dimensions) {
-      this.report("Viewport forge3d-web · Starting WebGPU", previewError);
+      if (!this.recovery) this.report("Viewport forge3d-web · Starting WebGPU", previewError);
       return { submitted: false };
     }
     if (previewError && this.uploaded) {
@@ -1237,14 +1308,16 @@ export class ForgeTerrainViewport {
       return { submitted: false };
     }
 
-    if (this.waitForReads()) {
+    if (this.waitForReads(true)) {
       // An upload queued inside the facade can fail after setTerrain returns.
       // Defer the entire draw so uploads, camera and render share one JS turn.
-      this.hide();
-      this.report("Viewport forge3d-web · Waiting for WebGPU frame", previewError);
+      if (!this.submitted && !this.recovery) this.report("Viewport forge3d-web · Waiting for WebGPU frame", previewError);
       return { submitted: false };
     }
 
+    // The visible submission can outlive a declined draw. Native picking and
+    // readback restores must wait until the new uploads have been presented.
+    this.uploadsCurrent = false;
     const material = settings.mode === "material";
     const hdri = this.hdri;
     const skyIntensity = terrain || objects.some(o => o.kind.type === "mesh") ? settings.iblIntensity : 0;
@@ -1259,6 +1332,7 @@ export class ForgeTerrainViewport {
       if (skyIntensity && ibl?.error) throw new Error(ibl.error);
       const { width: requestedWidth, height: requestedHeight } = dimensions;
       if (web.width !== requestedWidth || web.height !== requestedHeight) {
+        this.hide();
         // W12 checks the new depth target against the still-live old packet.
         // Release size-dependent vectors before replacing both at the new size.
         if (this.mapStrokes?.length || this.mapFills.length) {
@@ -1297,9 +1371,8 @@ export class ForgeTerrainViewport {
         ? `WebGPU available · ${terrain.preview.resolution} × ${terrain.preview.resolution} terrain (${terrain.admission.requestedResolution} × ${terrain.admission.requestedResolution} requested)`
         : "WebGPU available";
       const status = `Viewport forge3d-web · ${previewError ?? waiting ?? preparingAppearance ?? ready}`;
-      if ((waiting || previewError) && this.uploaded) {
-        this.hide();
-        this.report(status, previewError);
+      if (((waiting || previewError) && this.uploaded) || (waiting && this.recovery)) {
+        if (!this.submitted && !this.recovery) this.report(status, previewError);
         return { submitted: false };
       }
 
@@ -1355,7 +1428,7 @@ export class ForgeTerrainViewport {
             ramp?.strength !== uploaded.ramp?.strength || shade !== !!uploaded.hillshade) {
           const hillshade = shade ? uploaded.hillshade ?? hillshadePixels(terrain.preview) : undefined;
           web.setTerrainOverlays(terrainOverlays(terrain.preview, hillshade, appearance) ?? { enabled: false });
-          Object.assign(uploaded, { image, ramp, hillshade });
+          this.uploaded = { ...uploaded, image, ramp, hillshade };
           this.admittedRead = undefined;
           this.verifyUpload = true;
         }
@@ -1433,13 +1506,13 @@ export class ForgeTerrainViewport {
         previewError ??= selectionWarningPrefix + viewportErrorReason(error);
       }
       if (!this.render(frameCamera, presentedTerrain, grid, settings.exposure, transform.translation, selectionFrame?.display)) {
-        this.boxKey = undefined;
+        throw skippedFrame;
+      }
+      if (this.currentFrame !== frame || !this.owns(owner) || this.uploaded !== presentedTerrain?.upload) {
         this.hide();
-        this.report("Viewport forge3d-web · Waiting for WebGPU frame", previewError);
         this.invalidate();
         return { submitted: false };
       }
-      this.acceptSelection(selection, selectionFrame);
       // Check material and overlay support on the successfully submitted frame.
       if (this.verifyUpload) {
         if (!web.getTerrainMaterialReport().enabled) throw new Error("Material path unavailable");
@@ -1465,18 +1538,23 @@ export class ForgeTerrainViewport {
         this.cameraToWorld.compose(lens.position, lens.quaternion, lens.scale);
         this.clipToCamera.copy(lens.projectionMatrixInverse);
       }
+      const vectors = (selectionFrame?.display ?? this.display)?.vectors;
+      const packet = vectors ? this.mapPackets.get(vectors) : undefined;
+      const mixedMap = editor && packet?.mixedLayers ? {
+        device: this.canvas.getContext("webgpu")!.getConfiguration()!.device,
+        layers: packet.mixedLayers, projection: frameCamera.viewProjectionMatrix(width / height), stretchX, stretchY,
+      } : undefined;
+      this.acceptSelection(selection, selectionFrame);
       this.submitted = { owner, mapRevision: this.mapRevision, sequence: ++this.submissions, projectId: frame.projectId,
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
         ground, terrain: presentedTerrain, grid };
       this.canvas.hidden = false;
-      const vectors = this.display?.vectors;
-      const packet = vectors ? this.mapPackets.get(vectors) : undefined;
-      const mixedMap = editor && packet?.mixedLayers ? {
-        device: this.canvas.getContext("webgpu")!.getConfiguration()!.device,
-        layers: packet.mixedLayers, projection: frameCamera.viewProjectionMatrix(width / height), stretchX, stretchY,
-      } : undefined;
+      this.uploadsCurrent = true;
+      this.incompleteSurface = false;
+      this.surfaceRetries = 0;
+      this.recovery = undefined;
       if (presentedTerrain && drape && draped) drape.presented = draped;
       this.presentedAppearance = { skyIntensity: appliedSky, iblEnvironmentRevision: appliedSky ? source?.assetRevision : undefined,
         backgroundIntensity, backgroundEnvironmentRevision: backgroundIntensity ? source?.assetRevision : undefined,
@@ -1488,7 +1566,14 @@ export class ForgeTerrainViewport {
       this.report(status + strokeStatus, previewError ?? appearanceError ?? view.failedTerrains?.values().next().value);
       return { submitted: true, owner, width, height, editorMapStrokes, mixedMap, terrain: presentedTerrain?.upload.terrain, objectIds: displayed.map(o => o.id) };
     } catch (error) {
+      if (error === skippedFrame) {
+        this.boxKey = undefined;
+        this.retrySkippedFrame();
+        if (!this.submitted && this.#web && !this.recovery) this.report("Viewport forge3d-web · Waiting for WebGPU frame", previewError);
+        return { submitted: false };
+      }
       this.rejectDisplay(view, error);
+      return { submitted: false };
     }
   }
 
@@ -1496,9 +1581,16 @@ export class ForgeTerrainViewport {
     const reason = viewportErrorReason(error);
     const deviceFailure = error && typeof error === "object" && "code" in error &&
       (error.code === "DEVICE_LOST" || error.code === "RUNTIME_DISPOSED");
-    this.failure = { reason, inputs: deviceFailure ? undefined : drawInputs(view), strokes: view.mapStrokes, fills: view.mapFills };
+    if (deviceFailure && this.#web) {
+      this.retireLostDevice(reason);
+      return;
+    }
+    if (this.lost()) return;
+    this.failure = this.recovery ? { reason: `WebGPU recovery failed · ${reason}` }
+      : { reason, inputs: drawInputs(view), strokes: view.mapStrokes, fills: view.mapFills };
+    this.recovery = undefined;
     this.release();
-    this.fallback(view, reason);
+    if (view.editor || view.editorError) this.fallback(view, this.failure.reason);
     this.invalidate();
   }
 
@@ -1506,7 +1598,7 @@ export class ForgeTerrainViewport {
     const submitted = this.submitted;
     const record = submitted?.scene.records.get(id);
     const live = frame.objects.find(object => object.id === id);
-    if (!submitted || (!allowPreviousFrame && submitted.source !== frame) ||
+    if (!this.uploadsCurrent || !submitted || (!allowPreviousFrame && submitted.source !== frame) ||
         !sameProject(submitted, frame) || !this.owns(submitted.owner) || !record || !live?.visible ||
         live.meshRevision !== record.object.meshRevision || live.textureRevision !== record.object.textureRevision || this.canvas.hidden) return;
     const { parent, object, axis, center, bounds, world } = record;
@@ -1597,7 +1689,7 @@ export class ForgeTerrainViewport {
   }
 
   private submissionCurrent(submitted: SubmittedFrame) {
-    return this.submitted === submitted && this.currentFrame === submitted.source &&
+    return this.uploadsCurrent && this.submitted === submitted && this.currentFrame === submitted.source &&
       !this.canvas.hidden && this.owns(submitted.owner);
   }
 

@@ -9,6 +9,7 @@ import "./prepare-viewport-runtime.mjs";
 import { CUBE_ID, verifyProvenance } from "./vp01/fixture.mjs";
 import { observeContexts } from "./vp01/startup.mjs";
 import { desktop, until } from "./viewport-desktop.mjs";
+import { delta, gpuTrace, noWork } from "./vp28-trace.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const out = process.argv[2] ? resolve(process.argv[2]) : await mkdtemp(join(tmpdir(), "studio-vp28-"));
@@ -32,47 +33,6 @@ Object.assign(project.viewport, { mode: "material", gridVisible: false });
 Object.assign(project.render, { shadows: false, iblIntensity: 0 });
 const path = join(out, "marker.studio3d");
 await writeFile(path, JSON.stringify(project, null, 2));
-
-function gpuTrace() {
-  const trace = { submits: 0, resizes: [], creates: [], healthChecks: 0 };
-  const submit = GPUQueue.prototype.submit;
-  GPUQueue.prototype.submit = function (...args) {
-    if (this === trace.queue) trace.submits++;
-    return submit.apply(this, args);
-  };
-  trace.ready = import("/forge3d-web/index.js").then(({ Forge3DRuntime }) => {
-    const create = Forge3DRuntime.create;
-    Forge3DRuntime.create = async function (canvas, options) {
-      const runtime = await create.call(this, canvas, options);
-      if (canvas.classList?.contains("viewport-canvas--terrain")) {
-        trace.runtime = runtime;
-        trace.device = canvas.getContext("webgpu").getConfiguration().device;
-        trace.queue = trace.device.queue;
-        const { width, height, devicePixelRatio } = options;
-        trace.creates.push({ width, height, devicePixelRatio });
-      }
-      return runtime;
-    };
-    const resize = Forge3DRuntime.prototype.resize;
-    Forge3DRuntime.prototype.resize = function (size) {
-      if (this === trace.runtime) trace.resizes.push({ ...size });
-      return resize.call(this, size);
-    };
-    const getCapabilities = Forge3DRuntime.prototype.getCapabilities;
-    Forge3DRuntime.prototype.getCapabilities = function () {
-      if (this === trace.runtime) trace.healthChecks++;
-      return getCapabilities.call(this);
-    };
-  });
-  trace.counts = () => ({ submits: trace.submits, resizes: trace.resizes.length, healthChecks: trace.healthChecks });
-  trace.observe = async ticks => {
-    const before = trace.counts();
-    const start = performance.now();
-    for (let i = 0; i < ticks; i++) await new Promise(requestAnimationFrame);
-    return { ticks, elapsedMs: performance.now() - start, before, after: trace.counts() };
-  };
-  return trace;
-}
 
 function geometry() {
   const { terrainViewport, frame } = forge3dViewportDiagnostics();
@@ -123,8 +83,6 @@ const diagnostic = "forge3dViewportDiagnostics()";
 const submission = `${diagnostic}.terrainViewport.diagnosticSubmission`;
 const selected = `document.querySelector('[data-object-id="${CUBE_ID}"]')?.getAttribute("aria-selected") === "true"`;
 const badge = `document.querySelector("[data-viewport-backend]")?.textContent`;
-const delta = (before, after) => Object.fromEntries(Object.keys(before).map(key => [key, after[key] - before[key]]));
-const noWork = { submits: 0, resizes: 0, healthChecks: 0 };
 
 async function run(cdp) {
   const ev = expression => cdp.evaluate(expression);
@@ -155,9 +113,8 @@ async function run(cdp) {
   await wait(`${badge}?.includes("WebGPU available") && !${diagnostic}.runtime && ${submission}?.visibleIds.includes("${CUBE_ID}")`);
   report.contexts = await ev(`__vp01Contexts.filter(call => call.requested.includes("webgl") || call.result === "GPUCanvasContext")
     .map(({ requested, result, denied, canvas }) => ({ requested, result, denied, canvas }))`);
-  assert.ok(report.contexts.some(call => call.requested === "webgl2" && call.denied));
   assert.ok(report.contexts.some(call => call.result === "GPUCanvasContext"));
-  assert.ok(report.contexts.filter(call => call.requested.includes("webgl")).every(call => call.denied && call.result === null));
+  assert.equal(report.contexts.filter(call => call.requested.includes("webgl")).length, 0);
   let originalLayout;
   for (const dpr of scales) {
     const previous = await counts();
@@ -239,10 +196,16 @@ async function run(cdp) {
   report.healthCheck = delta(beforeHealth, await counts());
   assert.deepEqual(report.healthCheck, { ...noWork, healthChecks: 1 });
   const beforeLoss = await counts();
+  const instances = await ev("vp28.creates.length");
+  const beforeReplacement = await measure();
+  await ev("vp28.retired = vp28.runtime");
   await ev("vp28.device.destroy()");
-  await wait(`${badge}?.includes("DEVICE_LOST") && document.querySelector(".viewport-canvas--terrain").hidden`);
-  report.deviceLoss = { backend: await ev(badge), counts: delta(beforeLoss, await counts()) };
-  assert.equal(report.deviceLoss.counts.submits, 0);
+  await wait(`vp28.creates.length === ${instances + 1} && ${badge}?.includes("WebGPU available") &&
+    ${submission}?.sequence > ${beforeReplacement.sequence}`);
+  assert.ok(await ev("vp28.retired.disposed"));
+  await settle();
+  report.deviceLoss = { backend: await ev(badge), counts: delta(beforeLoss, await counts()), idle: await idle(24) };
+  assert.ok(report.deviceLoss.counts.submits > 0);
   assert.equal(report.deviceLoss.counts.resizes, 0);
 
   report.runtimeCalls = await ev("({ creates: vp28.creates, resizes: vp28.resizes })");
