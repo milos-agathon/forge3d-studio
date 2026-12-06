@@ -9,13 +9,25 @@ import { sharedPositionAssets, variant } from "../../scripts/vp13/transmission-c
 import { physicalAssets, reliefKinds } from "../../scripts/vp13/physical-cases.mjs";
 import { vp13RegressionFixtures } from "../../scripts/vp13/regression-fixtures.mjs";
 import { embeddedGltf } from "./gltfDocument.ts";
-import { clearAssetCaches, inspectGltf, loadAssetScene } from "./assets.ts";
+import { clearAssetCaches as clearScenes, inspectGltf, loadAssetScene as leaseScene } from "./assets.ts";
 import { importedPrimitives } from "./gltfPrimitives.ts";
 import { surfacePositionAtDepth } from "./viewportPicking.ts";
 import { buildObjects, objectMaskPass, submitObjectBatches, updateFaces, updateRasterPrimitives } from "./viewportObjects.ts";
 import { rasterizedPrimitive } from "./viewportRasterPrimitives.ts";
 
 const bytes = options => Uint8Array.from(gltfFixture(options)).buffer;
+const leases = [];
+async function loadAssetScene(path, read, node) {
+  const { root, release } = await leaseScene({
+    projectId: "test", projectGeneration: 0, assetId: path, path, assetRevision: path,
+  }, read, node);
+  leases.push(release);
+  return root;
+}
+function clearAssetCaches() {
+  for (const release of leases.splice(0)) release();
+  clearScenes();
+}
 
 test("diffuse roughness and bump retain independent UVs, red-channel maps and authored factors", async () => {
   const oldSelf = globalThis.self, oldBitmap = globalThis.createImageBitmap;

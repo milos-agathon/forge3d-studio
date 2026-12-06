@@ -95,8 +95,8 @@ export class SessionSnapshots {
     const gesture: SelectionGesture = { toggle };
     this.pendingSelections.push(gesture);
     try {
-      gesture.ids = Array.isArray(input) ? input : await input.pick;
-      if (!gesture.ids) return;
+      const ids = Array.isArray(input) ? input : await input.pick;
+      if (!ids) return;
       // A newer replacement can supersede this pick. If its native write
       // fails, the older gesture still belongs in the selection.
       for (;;) {
@@ -106,7 +106,8 @@ export class SessionSnapshots {
         if (!replacing?.request) break;
         await replacing.request.catch(() => {});
       }
-      if (!Array.isArray(input) && !input.isCurrent()) return;
+      if (!Array.isArray(input) && (this.snapshot?.revision !== revision || !input.isCurrent())) return;
+      gesture.ids = ids;
       const next = new Set(this.selectionBase);
       for (const intent of this.pendingSelections) applySelection(next, intent);
 
@@ -119,7 +120,7 @@ export class SessionSnapshots {
       await gesture.request;
     } catch (error) {
       gesture.write = undefined;
-      throw error;
+      if (this.owns(sessionId) && (Array.isArray(input) || (this.snapshot?.revision === revision && input.isCurrent()))) throw error;
     } finally {
       gesture.request = undefined;
       const index = this.pendingSelections.indexOf(gesture);

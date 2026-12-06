@@ -6,6 +6,8 @@ export { sceneObjectVisibility } from "./forge3dWebMapping.ts";
 import { sceneObjectVisibility, viewportPose, chooseViewportBackend, studioToRuntime, supportsTransform, terrainGroundSpan, terrainHeightOrigin, type BackendState, type RendererPreference, type Triple } from "./forge3dWebMapping.ts";
 import { sceneSun, type LightingSun } from "./lighting.ts";
 import { computeRenderView } from "./viewMath.ts";
+import { assetRevision, sameProject, type ProjectScope } from "./assetIdentity.ts";
+export { assetRevision } from "./assetIdentity.ts";
 
 export interface ViewportObject {
   id: string;
@@ -16,16 +18,18 @@ export interface ViewportObject {
   rotationDeg: Triple;
   scale: Triple;
   terrainRevision: string | null;
+  terrainAssetRevision?: string;
   meshRevision?: string;
+  textureRevision?: string;
 }
 
 export interface ViewportTerrainPreview extends Omit<TerrainPreview, "spanMetresPerUnit"> {
   spanMetresPerUnit: number | null;
 }
 
-export interface TerrainPreviewRequest {
-  projectGeneration: number;
+export interface TerrainPreviewRequest extends ProjectScope {
   objectId: string;
+  assetRevision: string;
   terrainRevision: string;
   resolution: number;
   zScale: number;
@@ -57,12 +61,11 @@ export interface ViewportDimensions {
   pixelRatio: number;
 }
 
-export interface ViewportFrame {
-  projectId: string | null;
-  projectGeneration: number;
+export interface ViewportFrame extends ProjectScope {
   terrainCompatibility?: TerrainCompatibilityReason;
   objects: readonly ViewportObject[];
   assets: readonly Asset[];
+  assetRevisions: ReadonlyMap<string, string>;
   settings: ViewportProjectSettings;
   terrains: ReadonlyMap<string, ViewportTerrain>;
   camera: ViewportCamera | null;
@@ -79,8 +82,9 @@ interface ViewportProjectSettings {
   terrainSunShadows: boolean;
   sunVisibilityDistance: number;
   sunVisibilitySteps: number;
-  imagery: { asset: Asset; revision: string } | null;
-  elevationRamp: { colormap: string; strength: number } | null;
+  imagery: { layerId: string; asset: Asset; revision: string } | null;
+  elevationRamp: { layerId: string; colormap: string; strength: number } | null;
+  environmentAssetId?: string;
   environmentRevision?: string;
   iblIntensity: number;
   environmentBackgroundIntensity: number;
@@ -89,19 +93,21 @@ interface ViewportProjectSettings {
 }
 
 function viewportProjectSettings(project: Project | null, objects: ViewportObject[] = [],
-  assetGenerations?: ReadonlyMap<string, number>, environmentRevision?: string): ViewportProjectSettings {
+  revisions: ReadonlyMap<string, string> = new Map()): ViewportProjectSettings {
   const imagery = topImagery(project);
   const asset = imagery && project?.assets.find(candidate => candidate.id === imagery.asset);
+  const revision = asset && revisions.get(asset.id);
   const ramp = topRamp(project);
+  const environmentAssetId = project?.render.environment ?? undefined;
   return { mode: project?.viewport.mode ?? "solid", gridVisible: project?.viewport.gridVisible ?? false,
     hillshade: project?.viewport.hillshade ?? true,
     sunShadows: project?.render.shadows ?? false,
     shadowTechnique: project?.render.shadowTechnique ?? "pcf", shadowResolution: project?.render.shadowResolution ?? 4096,
     terrainSunShadows: project?.render.sunVisibility ?? false,
     sunVisibilityDistance: project?.render.sunVisibilityDistance ?? 2000, sunVisibilitySteps: project?.render.sunVisibilitySteps ?? 32,
-    imagery: asset ? { asset, revision: assetRevision(asset, assetGenerations?.get(asset.id)) } : null,
-    elevationRamp: ramp?.colormap ? { colormap: ramp.colormap, strength: ramp.strength ?? 1 } : null,
-    environmentRevision,
+    imagery: imagery && asset && revision ? { layerId: imagery.id, asset, revision } : null,
+    elevationRamp: ramp?.colormap ? { layerId: ramp.id, colormap: ramp.colormap, strength: ramp.strength ?? 1 } : null,
+    environmentAssetId, environmentRevision: environmentAssetId ? revisions.get(environmentAssetId) : undefined,
     iblIntensity: project?.render.iblIntensity ?? 0,
     environmentBackgroundIntensity: project?.render.environmentBackgroundIntensity ?? 1,
     sun: sceneSun(objects), exposure: project?.render.exposure ?? 1.35 };
@@ -186,8 +192,7 @@ export function firstVisibleTerrain<T extends Pick<SceneObject, "visible" | "kin
 
 /** Playback rebuilds the scene snapshot even when the same DEMs occupy the same places. */
 export function sameCursorTerrain(a: ViewportFrame, b: ViewportFrame) {
-  if (a.projectGeneration !== b.projectGeneration || a.projectId !== b.projectId ||
-      a.terrains.size !== b.terrains.size) return false;
+  if (!sameProject(a, b) || a.terrains.size !== b.terrains.size) return false;
   if (a.terrains === b.terrains && a.objects === b.objects) return true;
   const next = new Map(b.objects.filter(o => b.terrains.has(o.id)).map(o => [o.id, o]));
   for (const before of a.objects) {
@@ -232,10 +237,6 @@ export function nativeRenderView(frame: ViewportFrame, preview?: TerrainPreview)
     zScale: terrain.zScale });
 }
 
-export function assetRevision(asset: Asset, generation = 0): string {
-  return JSON.stringify([asset.id, asset.path, asset.byteSize, generation]);
-}
-
 export function terrainSampleRevision(object: SceneObject, asset: Asset | undefined, generation?: number): string | null {
   if (object.kind.type !== "terrain" || !asset) return null;
   const { dimensions, worldOriginXz, worldSpanXz, elevationRange, spanMetresPerUnit } = object.kind;
@@ -243,12 +244,19 @@ export function terrainSampleRevision(object: SceneObject, asset: Asset | undefi
     ...(spanMetresPerUnit == null ? [] : [spanMetresPerUnit])]);
 }
 
+export function terrainRequestObject(frame: ViewportFrame, request: TerrainPreviewRequest) {
+  if (!sameProject(frame, request)) return;
+  return frame.objects.find(object => object.id === request.objectId && object.visible &&
+    object.terrainAssetRevision === request.assetRevision && object.terrainRevision === request.terrainRevision &&
+    object.kind.type === "terrain" && object.kind.zScale === request.zScale);
+}
+
 /** Project previews have their own lifetime. Camera updates share the same
  * object list and accepted grids. A request token can only be completed once
  * for the terrain revision and project generation that issued it. */
 export class ViewportModel {
   private requests = new Map<string, TerrainPreviewRequest>();
-  private frame: ViewportFrame = { projectId: null, projectGeneration: 0, objects: [], assets: [],
+  private frame: ViewportFrame = { projectId: null, projectGeneration: 0, objects: [], assets: [], assetRevisions: new Map(),
     settings: viewportProjectSettings(null), terrains: new Map(), camera: null, dimensions: null };
 
   constructor(project: Project | null = null, generation = 0) {
@@ -262,29 +270,27 @@ export class ViewportModel {
     const projectId = project?.id ?? null;
     const assets = project?.assets ?? [];
     const byId = new Map(assets.map(asset => [asset.id, asset]));
+    const assetRevisions = new Map(assets.map(asset => [asset.id, assetRevision(asset, assetGenerations?.get(asset.id))]));
     const viewCamera = cameraView ? viewportCameraObject(project?.scene)?.id : undefined;
     const objects = project?.scene.objects.map((object): ViewportObject => {
       const asset = object.kind.type === "terrain" ? byId.get(object.kind.asset) : undefined;
-      const mesh = object.kind.type === "mesh" && object.kind.source.type === "gltf" ? byId.get(object.kind.source.asset) : undefined;
+      const mesh = object.kind.type === "mesh" ? object.kind : undefined;
+      const texture = mesh?.source.type === "primitive" ? mesh.material.texture : undefined;
       return { id: object.id, parent: object.parent, kind: object.kind,
         visible: visibility.get(object.id) === true && object.id !== viewCamera,
         ...viewportPose(object),
-        meshRevision: mesh && assetRevision(mesh, assetGenerations?.get(mesh.id)),
+        meshRevision: mesh?.source.type === "gltf" ? assetRevisions.get(mesh.source.asset) : undefined,
+        textureRevision: texture ? assetRevisions.get(texture) : undefined,
+        terrainAssetRevision: asset && assetRevisions.get(asset.id),
         terrainRevision: terrainSampleRevision(object, asset, asset && assetGenerations?.get(asset.id)) };
     }) ?? [];
-    if (projectGeneration !== this.frame.projectGeneration || projectId !== this.frame.projectId) this.requests.clear();
-    const liveTerrains = new Map(objects.map(object => [object.id, object]));
+    const frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets, assetRevisions,
+      settings: viewportProjectSettings(project, objects, assetRevisions) };
     for (const [id, request] of this.requests) {
-      const object = liveTerrains.get(id);
-      if (!object?.visible || object.kind.type !== "terrain" || object.terrainRevision !== request.terrainRevision || object.kind.zScale !== request.zScale) {
-        this.requests.delete(id);
-      }
+      if (!terrainRequestObject(frame, request)) this.requests.delete(id);
     }
-    const terrains = new Map([...this.frame.terrains].filter(([id]) => this.requests.has(id)));
-    const environment = project?.render.environment && byId.get(project.render.environment);
-    const environmentRevision = environment ? assetRevision(environment, assetGenerations?.get(environment.id)) : undefined;
-    this.frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets,
-      settings: viewportProjectSettings(project, objects, assetGenerations, environmentRevision), terrains };
+    frame.terrains = new Map([...frame.terrains].filter(([id]) => this.requests.has(id)));
+    this.frame = frame;
   }
 
   setCamera(camera: ViewportCamera) {
@@ -297,8 +303,9 @@ export class ViewportModel {
 
   beginTerrain(objectId: string, resolution: number): TerrainPreviewRequest | undefined {
     const object = this.frame.objects.find(object => object.id === objectId);
-    if (!object?.visible || object.kind.type !== "terrain" || object.terrainRevision === null) return;
-    const request = { projectGeneration: this.frame.projectGeneration, objectId, terrainRevision: object.terrainRevision,
+    if (!object?.visible || object.kind.type !== "terrain" || !object.terrainRevision || !object.terrainAssetRevision) return;
+    const request = { projectId: this.frame.projectId, projectGeneration: this.frame.projectGeneration,
+      objectId, terrainRevision: object.terrainRevision, assetRevision: object.terrainAssetRevision,
       resolution, zScale: object.kind.zScale };
     this.discardTerrain(objectId);
     this.requests.set(objectId, request);
@@ -315,7 +322,7 @@ export class ViewportModel {
   }
 
   isCurrent(request: TerrainPreviewRequest): boolean {
-    return this.requests.get(request.objectId) === request;
+    return this.requests.get(request.objectId) === request && !!terrainRequestObject(this.frame, request);
   }
 
   /** Adopt the actual height texture without changing the project or its sampling preference. */

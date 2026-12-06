@@ -37,6 +37,15 @@ export interface ImportedPrimitive {
 const images = new WeakMap<THREE.Texture["source"], Promise<{ width: number; height: number; data: Uint8Array }>>();
 const materials = new WeakMap<THREE.Material, Promise<MaterialInput>>();
 
+// Keep the glTF lease until every decoder has finished using its shared images.
+async function settleDecodes<T>(pending: Promise<T>[]) {
+  const results = await Promise.allSettled(pending);
+  return results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+}
+
 function imagePixels(source: THREE.Texture, decodePng: DecodePng) {
   let result = images.get(source.source);
   if (!result) {
@@ -123,7 +132,7 @@ function authoredMaterial(material: GltfMaterial, decodePng: DecodePng) {
     const request = (async (): Promise<MaterialInput> => {
       const slots = textureSlots(material);
       const textures: TextureSetInput = {};
-      await Promise.all(slots.map(async ([slot, texture]) => {
+      await settleDecodes(slots.map(async ([slot, texture]) => {
         const srgb = slot === "baseColor" || slot === "emissive" || slot === "specularColor" || slot === "sheenColor";
         const image: TextureImageInput = { ...await imagePixels(texture, decodePng),
           format: srgb ? "rgba8unorm-srgb" : "rgba8unorm", colorSpace: srgb ? "srgb" : "linear",
@@ -343,5 +352,5 @@ export async function importedPrimitives(root: THREE.Object3D, decodePng: Decode
       }
     }
   });
-  return Promise.all(pending);
+  return settleDecodes(pending);
 }
