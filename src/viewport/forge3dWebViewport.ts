@@ -14,11 +14,12 @@ import { MapPresentation, uploadCompactMap, type MapLayers, type MapScratch } fr
 import { MODELLING_GRID_DIVISIONS, MODELLING_GRID_SIZE, nearMapEdges, terrainMapFrame } from "./mapGrid";
 import { terrainGridArtwork, ViewportGrid, type GridDraw, type TerrainGridArtwork } from "./viewportGrid";
 import * as THREE from "three";
-import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage } from "@forge3d/web";
+import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage, SunVisibilityOptions } from "@forge3d/web";
 import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, queryTerrainDataset, runtimeToStudio, terrainInput, terrainOverlays, terrainTransform,
   type RendererPreference, type TerrainTransform } from "./forge3dWebMapping";
 import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainOccludes, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
 import { hillshadePixels } from "./hillshade";
+import type { DrapeMipRequest } from "./drapeMip.worker";
 import { cameraTarget, modellingGridVisible, validateTerrainPreview, viewportTerrainBackend,
   type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
@@ -76,7 +77,6 @@ interface View {
   sampling: { terrainResolution: number; remoteRung: number };
   editor?: {
     objects: Map<string, THREE.Group>;
-    sunShadowsDisabled: boolean;
   };
   editorError?: string;
   readMesh: (path: string) => Promise<ArrayBuffer>;
@@ -87,6 +87,7 @@ interface UploadedTerrain {
   image?: TerrainMaterialImage;
   ramp?: { stops: RampStop[]; strength: number };
   hillshade?: Uint8Array;
+  sunVisibilityKey: string;
   dataset: TerrainDataset;
   heightRange: [number,number];
   mapGrid?: TerrainGridArtwork;
@@ -120,6 +121,14 @@ function samePlacement(transform: TerrainTransform, object: ViewportObject) {
     transform.translation.every((value, axis) => value === object.translation[axis]);
 }
 const defaultSun = { direction: new THREE.Vector3(-6, -9, -4).normalize().toArray(), color: [1, 1, 1] as [number, number, number], intensity: 3 };
+
+function terrainBounds({ upload, transform }: NonNullable<SubmittedFrame["terrain"]>) {
+  const [x, z] = transform.gridHalfSpanXz;
+  const grid = upload.dataset;
+  const y = (height: number) => (height - grid.domain[0]) * grid.exaggeration;
+  return new THREE.Box3(new THREE.Vector3(-x, y(grid.statistics.min), -z),
+    new THREE.Vector3(x, y(grid.statistics.max), z));
+}
 
 export function viewportErrorReason(error: unknown): string {
   const cause = error && typeof error === "object" && "message" in error ? String(error.message) : String(error);
@@ -165,6 +174,7 @@ class ViewportReadback {
   getCapabilities() { return this.#web.getCapabilities(); }
   getTerrainOverlayReport() { return this.#web.getTerrainOverlayReport(); }
   getTerrainGeometryReport() { return this.#web.getTerrainGeometryReport(); }
+  getShadowReport() { return this.#web.getShadowReport(); }
   getScatterStats() { return this.#web.getScatterStats(); }
   getMemoryReport() { return this.#web.getMemoryReport(); }
 
@@ -419,6 +429,7 @@ export class ForgeTerrainViewport {
   private down = new THREE.Vector3();
   private lightKey = "";
   private shadowFar?: number;
+  private shadowKey?: string;
   private maxDimension?: number;
   private depthAccounted = false;
   private status = "";
@@ -497,6 +508,7 @@ export class ForgeTerrainViewport {
     this.toneMapExposure = undefined;
     this.lightKey = "";
     this.shadowFar = undefined;
+    this.shadowKey = undefined;
   }
 
   dispose() {
@@ -601,8 +613,8 @@ export class ForgeTerrainViewport {
 
   private drapeLevel(camera: THREE.PerspectiveCamera, width: number, height: number,
     terrain: ViewportTerrain, placement: TerrainTransform, image: TerrainMaterialImage) {
-    // The overlay shader samples level zero. Estimate minification at the terrain
-    // centre and use a filtered source level, retaining full detail on zoom.
+    // Keep detail along the longest projected texel axis in the uploaded image.
+    // The GPU mip chain filters individual slopes and depths during rendering.
     camera.updateWorldMatrix(true, false);
     const relief = (terrain.preview.maxElevation - terrain.preview.minElevation) * terrain.zScale;
     const center = this.center.fromArray(placement.translation);
@@ -644,15 +656,21 @@ export class ForgeTerrainViewport {
   }
 
   private filterDrape(source: DrapeSource, full: TerrainMaterialImage, level: number) {
-    const { decodeOverlayImage } = this.module!;
     return this.loadDrapeLevel(source, level, async () => {
-      const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(full.data), full.width, full.height), {
-        resizeWidth: Math.max(1, Math.floor(full.width / 2 ** level)),
-        resizeHeight: Math.max(1, Math.floor(full.height / 2 ** level)),
-        resizeQuality: "high", colorSpaceConversion: "none", premultiplyAlpha: "none",
-      });
-      try { return this.drape === source ? await decodeOverlayImage(bitmap) : undefined; }
-      finally { bitmap.close(); }
+      const worker = new Worker(new URL("./drapeMip.worker.ts", import.meta.url), { type: "module" });
+      try {
+        const image = await new Promise<TerrainMaterialImage>((resolve, reject) => {
+          worker.onmessage = (event: MessageEvent<TerrainMaterialImage>) => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message || "Could not filter terrain imagery"));
+          worker.onmessageerror = () => reject(new Error("Could not read filtered terrain imagery"));
+          const data = full.data.slice();
+          const request: DrapeMipRequest = { kind: "drape-mip", image: { ...full, data }, level };
+          worker.postMessage(request, [data.buffer]);
+        });
+        return this.drape === source ? image : undefined;
+      } finally {
+        worker.terminate();
+      }
     });
   }
 
@@ -709,7 +727,6 @@ export class ForgeTerrainViewport {
       gpu: !!(navigator as Navigator & { gpu?: unknown }).gpu,
       failure: this.failure?.reason,
       failedTerrains: view.failedTerrains,
-      sunShadowsDisabled: view.editor?.sunShadowsDisabled,
       editorAvailable: !!view.editor,
     });
   }
@@ -750,11 +767,45 @@ export class ForgeTerrainViewport {
         scene.setShadows({ enabled: false }, { enabled: false, maxDistance });
         web.setShadows(scene.snapshot().shadows);
         this.shadowFar = maxDistance;
+        this.shadowKey = undefined;
       } finally {
         scene.dispose();
       }
     }
     web.setCamera(camera);
+  }
+
+  private setSunShadows(web: Forge3DRuntime, camera: Camera, settings: ViewportFrame["settings"],
+    scale: number, ground: SubmittedFrame["terrain"]) {
+    const enabled = settings.sunShadows;
+    // Three's receiver bias is 0.05 Studio units. Both the map fit and the
+    // receiver offset are expressed in the rebased runtime coordinates.
+    const normalBias = enabled ? 0.05 / scale : 0;
+    let depth = enabled ? 0 : 200;
+    if (enabled) {
+      const bounds = ground ? terrainBounds(ground) : new THREE.Box3();
+      for (const draw of this.objects!.drawn) {
+        if (draw.object.kind.type === "mesh") bounds.union(draw.bounds);
+      }
+      if (!bounds.isEmpty()) depth = camera.forward.reduce((sum, component, axis) =>
+        sum + component * ((component >= 0 ? bounds.max : bounds.min).getComponent(axis) - camera.position[axis]), 0);
+    }
+    // Keep the map allocation stable during small camera moves. One map
+    // covers the preview receivers, with the camera clipping the upper range.
+    const maxDistance = Math.fround(Math.min(camera.far,
+      2 ** Math.ceil(Math.log2(Math.max(camera.near * 2, depth + normalBias)))));
+    const mapSize = enabled ? settings.shadowResolution : undefined;
+    const key = [enabled, settings.shadowTechnique, mapSize, normalBias, maxDistance].join(",");
+    if (key === this.shadowKey) return;
+    const scene = this.module!.Forge3DScene.create();
+    try {
+      scene.setShadows({ enabled, filter: settings.shadowTechnique, mapSize, normalBias }, { enabled: false, maxDistance });
+      web.setShadows(scene.snapshot().shadows);
+      this.shadowFar = maxDistance;
+      this.shadowKey = key;
+    } finally {
+      scene.dispose();
+    }
   }
 
   private gridReady(web: Forge3DRuntime, source: ViewportTerrain) {
@@ -890,12 +941,7 @@ export class ForgeTerrainViewport {
     for (const id of selection) {
       const bounds = this.objects!.records.get(id)?.bounds;
       if (bounds) boxes.set(id,bounds);
-      else if (ground?.upload.terrain.request.objectId === id) {
-        const [x,z] = ground.transform.gridHalfSpanXz;
-        const grid = ground.upload.dataset;
-        const y = (h: number) => (h - grid.domain[0]) * grid.exaggeration;
-        boxes.set(id, new THREE.Box3(new THREE.Vector3(-x,y(grid.statistics.min),-z),new THREE.Vector3(x,y(grid.statistics.max),z)));
-      }
+      else if (ground?.upload.terrain.request.objectId === id) boxes.set(id, terrainBounds(ground));
     }
     const key = JSON.stringify([editorAvailable, ...boxes]);
     if (this.boxKey === key) return;
@@ -1172,9 +1218,10 @@ export class ForgeTerrainViewport {
         web.setIbl(appliedSky && snapshot ? { ...snapshot, intensity: appliedSky } : null);
         this.appliedIblKey = iblKey;
       }
-      // Apply the project's Material exposure after combining reflected and
+      // Apply the project's exposure after combining reflected and
       // emitted light. Emission textures then retain the authored linear range.
-      const toneMapExposure = material ? Math.log2(settings.exposure) : undefined;
+      const toneMapped = material || !!terrain;
+      const toneMapExposure = toneMapped ? Math.log2(settings.exposure) : undefined;
       if (toneMapExposure !== this.toneMapExposure) {
         web.setPostFx(toneMapExposure === undefined ? null :
           [{ kind: "tonemap", operator: "aces-fitted", exposure: toneMapExposure }]);
@@ -1182,23 +1229,33 @@ export class ForgeTerrainViewport {
       }
       // Rebase object-only frames near the camera before packing float transforms.
       const target = cameraTarget(camera);
+      const preview = view.objectPreview;
+      const sun = (preview || view.editor ? sceneSun(view.frame.objects.map(o =>
+        o.id === preview?.id ? { ...o, ...preview } : o), view.editor?.objects) : settings.sun) ?? defaultSun;
       let transform = objects.length && !terrain ? { scale: 1,
         translation: target.map(v => Math.round(v / 1024) * 1024) as typeof camera.eye } : emptyTransform;
       let presentedTerrain: SubmittedFrame["terrain"];
       if (terrain && placement && !waiting && !previewError) {
         const uploaded = this.uploaded;
         const appearance = { drape: image, ramp };
-        if (terrain !== uploaded?.terrain) {
+        const [dx, dy, dz] = sun.direction;
+        const sunVisibility: SunVisibilityOptions = settings.terrainSunShadows ? {
+          enabled: true, direction: [-dx, -dy, -dz], maxDistance: settings.sunVisibilityDistance,
+          steps: settings.sunVisibilitySteps,
+        } : { enabled: false };
+        const sunVisibilityKey = JSON.stringify(sunVisibility);
+        if (terrain !== uploaded?.terrain || sunVisibilityKey !== uploaded.sunVisibilityKey) {
           validateTerrainPreview(terrain.preview, this.maxDimension, terrain.request.resolution);
-          const hillshade = shade ? hillshadePixels(terrain.preview) : undefined;
+          const previousShade = uploaded?.terrain === terrain ? uploaded.hillshade : undefined;
+          const hillshade = shade ? previousShade ?? hillshadePixels(terrain.preview) : undefined;
           const { r, g, b } = view.clay;
           const input = terrainInput(terrain.preview, terrain.zScale, [r, g, b], hillshade, appearance, terrain.heightOrigin);
-          web.setTerrain(input);
+          web.setTerrain({ ...input, sunVisibility });
           this.admittedRead = undefined;
           const dataset = this.module!.TerrainDataset.fromArray(input);
           const heightRange = input.material!.clamp!.heightRange!;
           const mapFrame = terrainMapFrame(terrain.preview);
-          this.uploaded = { terrain, image, ramp, hillshade, dataset, heightRange,
+          this.uploaded = { terrain, image, ramp, hillshade, sunVisibilityKey, dataset, heightRange,
             mapGrid: mapFrame && terrainGridArtwork(mapFrame, dataset, heightRange, terrain.preview.spanMetresPerUnit ?? 1) };
           this.verifyUpload = true;
         } else if (image !== uploaded.image || ramp?.stops !== uploaded.ramp?.stops ||
@@ -1214,15 +1271,12 @@ export class ForgeTerrainViewport {
         presentedTerrain = { upload: this.uploaded!, transform: placement };
       }
 
-      const preview = view.objectPreview;
-      const sun = (preview || view.editor ? sceneSun(view.frame.objects.map(o =>
-        o.id === preview?.id ? { ...o, ...preview } : o), view.editor?.objects) : settings.sun) ?? defaultSun;
-      const lightExposure = material ? 1 : settings.exposure;
-      const key = [...sun.direction, ...sun.color, sun.intensity, lightExposure].join(",");
+      const lightExposure = toneMapped ? 1 : settings.exposure;
+      const key = [...sun.direction, ...sun.color, sun.intensity, lightExposure, settings.sunShadows].join(",");
       if (key !== this.lightKey) {
         const lights = this.lights!;
         lights.clear();
-        lights.add({ type: "directional", ...sun });
+        lights.add({ type: "directional", ...sun, castsShadow: settings.sunShadows });
         lights.setExposure(lightExposure);
         web.setLighting(lights.snapshot());
         this.lightKey = key;
@@ -1238,6 +1292,7 @@ export class ForgeTerrainViewport {
       const { ready: imports, error: importError } = this.prepareImports(view, objects);
       const displayed = objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
+      this.setSunShadows(web, frameCamera, settings, transform.scale, presentedTerrain);
       previewError ??= importError;
       const mapped = presentedTerrain && presentedTerrain.upload.terrain === view.mapTerrain;
       const strokes = mapped ? view.mapStrokes : undefined;

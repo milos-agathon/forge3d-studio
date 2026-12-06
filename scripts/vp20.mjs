@@ -29,6 +29,7 @@ console.log("VP-20 evidence", out);
 
 const j = JSON.stringify;
 const [width, height] = [794, 727];
+const overviewWidth = 1024;
 const eye = [9.5, 7, 11], aim = [0, 0.8, 0];
 const zoom = factor => eye.map((v, i) => aim[i] + (v - aim[i]) * factor);
 const imag = [["Imagery", "normal"]];
@@ -123,14 +124,15 @@ async function observeGpu() {
     }
     return submitted;
   };
-  const bitmap = window.createImageBitmap;
-  window.createImageBitmap = async function (image, options) {
+  const postMessage = Worker.prototype.postMessage;
+  Worker.prototype.postMessage = function (request, ...options) {
     const hold = vp20.holdMip;
-    if (hold && image instanceof ImageData && options?.resizeWidth === hold.width) {
+    if (hold && request?.kind === "drape-mip" && Math.floor(request.image.width / 2 ** request.level) === hold.width) {
       hold.started = true;
-      await hold.promise;
+      void hold.promise.then(() => postMessage.call(this, request, ...options));
+      return;
     }
-    return bitmap.apply(this, arguments);
+    return postMessage.call(this, request, ...options);
   };
 }
 
@@ -300,7 +302,7 @@ async function replay(cdp, role) {
   await pose(eye);
   const draped = `(${mesh})?.material.map === (${mesh})?.userData.drape && !!(${mesh})?.userData.drape`;
   const shaded = `(${mesh})?.material.map === (${mesh})?.userData.hillshade`;
-  await grab("imagery", imag, 512, draped);
+  await grab("imagery", imag, overviewWidth, draped);
   if (role === "editor") return;
   if (gpu) {
     await pose(zoom(0.16));
@@ -322,9 +324,9 @@ async function replay(cdp, role) {
     })()`);
     assert.equal(resolve(report.sourcePixels.path), imageryAsset.path);
     await pose(eye);
-    await grab("restored", imag, 512);
+    await grab("restored", imag, overviewWidth);
     report.mips = ["imagery", "close", "restored"].map(tag => report.frames["candidate-" + tag].overlays.width);
-    assert.deepEqual(report.mips, [512, 2048, 512]);
+    assert.deepEqual(report.mips, [overviewWidth, 2048, overviewWidth]);
 
     await ev(`vp20.normal = vp20.submitted;`);
     for (const axis of ["x", "y"]) {
@@ -341,24 +343,24 @@ async function replay(cdp, role) {
         vp20.runtime.setTerrainOverlays({ ...vp20.normal, layers: [{ ...layer, image: {width, height, data: flipped} }] });
       })()`);
       await pose(eye);
-      await grab("flip-" + axis, imag, 512);
+      await grab("flip-" + axis, imag, overviewWidth);
     }
     await ev("vp20.runtime.setTerrainOverlays(vp20.normal); delete vp20.normal");
     await pose(eye);
 
-    await ev(`{const {promise,resolve} = Promise.withResolvers(); vp20.holdMip = { width: 1024, promise, resolve };}`);
+    await ev(`{const {promise,resolve} = Promise.withResolvers(); vp20.holdMip = { width: 512, promise, resolve };}`);
     try {
-      await pose(zoom(0.5));
+      await pose(zoom(1.65));
       await wait(`vp20.holdMip.started && ${host}.diagnosticAppearance?.drape?.settled === false`);
       report.pendingMip = await ev(`${host}.diagnosticRuntime.getTerrainOverlayReport()`);
-      assert.equal(report.pendingMip.width, 512, "The previous mip must stay on the submitted terrain");
-    } finally { await ev("vp20.holdMip.resolve()"); }
-    await grab("filtered", imag, 1024);
+      assert.equal(report.pendingMip.width, overviewWidth, "The previous mip must stay on the submitted terrain");
+    } finally { await ev("vp20.holdMip.resolve(); delete vp20.holdMip"); }
+    await grab("filtered", imag, 512);
     await pose(eye);
 
     await edit({ cube: { id: CUBE_ID, visible: true } });
     await wait(`${submission}.visibleIds.includes(${j(CUBE_ID)})`);
-    await grab("cube", imag, 512);
+    await grab("cube", imag, overviewWidth);
     const before = captures.get("candidate-imagery"), after = captures.get("candidate-cube");
     report.cubePixels = 0;
     for (let i = 0; i < after.length; i += 4) {

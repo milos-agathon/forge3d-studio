@@ -10,7 +10,7 @@ async function getJson(url) {
   return response.json();
 }
 
-export async function connectStudio(address) {
+export async function connectStudio(address, { packaged = false } = {}) {
   let endpoint;
   try {
     endpoint = new URL(address);
@@ -29,9 +29,11 @@ export async function connectStudio(address) {
     const [page] = studios;
     const app = new URL(page.url);
     const websocket = new URL(page.webSocketDebuggerUrl);
-    if (app.protocol !== "http:" || !loopback.has(app.hostname) || websocket.protocol !== "ws:"
+    const localApp = packaged ? ["http://tauri.localhost", "https://tauri.localhost"].includes(app.origin)
+      : app.protocol === "http:" && loopback.has(app.hostname);
+    if (!localApp || websocket.protocol !== "ws:"
       || !loopback.has(websocket.hostname) || websocket.port !== endpoint.port) {
-      throw Error("Expected a local Studio dev page and a loopback page WebSocket on the supplied port");
+      throw Error("Expected a local Studio page and a loopback page WebSocket on the supplied port");
     }
     socket = new WebSocket(websocket);
     await new Promise((resolve, reject) => {

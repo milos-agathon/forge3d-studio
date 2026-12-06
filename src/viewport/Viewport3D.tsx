@@ -1351,8 +1351,7 @@ export function Viewport3D({ preference, onBackend }: {
         projectionCamera: camera, preference: preferenceRef.current, sampling: previewResolutionRef.current, clay: CLAY, readMesh,
         objectPreview: transformHandles.preview, selection: selection.current,
         background: frame.settings.mode === "solid" ? SOLID_BG : MATERIAL_BG,
-        editor: runtime ? { objects: runtime.objects,
-          sunShadowsDisabled: runtime.glStep >= GPU_STEP_WITHOUT_SUN_SHADOWS } : undefined,
+        editor: runtime ? { objects: runtime.objects } : undefined,
         editorError: editorErrorRef.current };
     };
 

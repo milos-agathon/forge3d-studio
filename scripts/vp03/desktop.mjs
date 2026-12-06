@@ -176,7 +176,7 @@ export async function gateStudio(origin, upstream) {
   };
 }
 
-export async function launchStudio({ shell, origin, endpoint, dir, root, blocked }) {
+export async function launchStudio({ shell, origin, endpoint, dir, root, blocked, packaged = false }) {
   await mkdir(dir);
   const nativeTemp = join(dir, "native-temp");
   await mkdir(nativeTemp);
@@ -186,6 +186,8 @@ export async function launchStudio({ shell, origin, endpoint, dir, root, blocked
   debugEndpoint.port = String(port);
   const flags = [`--remote-debugging-address=${address}`, `--remote-debugging-port=${port}`, "--force-device-scale-factor=1"];
   if (blocked) flags.push("--disable-webgl");
+  if (packaged) flags.push("--disable-background-networking", "--proxy-server=127.0.0.1:9",
+    "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows");
   const child = spawn(shell, [], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
     ...process.env, TEMP: nativeTemp, TMP: nativeTemp,
     WEBVIEW2_USER_DATA_FOLDER: join(dir, "webview"),
@@ -210,11 +212,11 @@ export async function launchStudio({ shell, origin, endpoint, dir, root, blocked
     let connectionError;
     while (!cdp && Date.now() < deadline) {
       if (spawnError || child.exitCode !== null) throw spawnError ?? Error(`Studio exited ${child.exitCode}`);
-      cdp = await connectStudio(debugEndpoint.href).catch(error => { connectionError = error; return null; });
+      cdp = await connectStudio(debugEndpoint.href, { packaged }).catch(error => { connectionError = error; return null; });
       if (!cdp) await delay(100);
     }
     if (!cdp) throw Error(`Timed out discovering Studio on ${debugEndpoint.origin}`, { cause: connectionError });
-    assert.ok(new URL(cdp.page.url).origin === origin.origin, "Studio must start on the gated development origin");
+    if (!packaged) assert.equal(new URL(cdp.page.url).origin, origin.origin, "Studio must start on the gated development origin");
     return { cdp, flags, pid: child.pid, close };
   } catch (error) {
     await close();

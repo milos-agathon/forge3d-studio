@@ -19,7 +19,7 @@
     "package": "tauri build"
   },
   "dependencies": {
-    "@forge3d/web": "file:vendor/forge3d-web/forge3d-web-d6459a26-vp15-polygons.tgz",
+    "@forge3d/web": "file:vendor/forge3d-web/forge3d-web-d0569a15-vp26-studio.tgz",
     "@tauri-apps/api": "^2.9.0",
     "@tauri-apps/plugin-dialog": "^2.4.0",
     "react": "^19.2.0",

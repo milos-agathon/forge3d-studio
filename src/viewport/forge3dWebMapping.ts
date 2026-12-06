@@ -25,7 +25,6 @@ export interface BackendState {
   gpu: boolean;
   terrainCount: number;
   transformSupported: boolean;
-  terrainShadows: boolean;
   failure?: string;
 }
 
@@ -36,7 +35,6 @@ export function chooseViewportBackend(s: BackendState) {
   if (!s.gpu) return three("WebGPU unavailable");
   if (s.terrainCount > 1) return three("Multiple visible terrains");
   if (s.terrainCount && !s.transformSupported) return three("Terrain transform");
-  if (s.terrainCount && s.terrainShadows) return three("Terrain shadows");
   if (s.failure) return three(s.failure);
   return { backend: "forge3d-web" as const, reason: "WebGPU available" };
 }
@@ -322,17 +320,21 @@ interface TerrainAppearance {
 }
 
 // Columns of the projected texture-to-screen Jacobian, in pixels per source texel.
-// Its inverse gives texels per screen pixel, the usual texture LOD calculation.
+// Keep detail along the longest projected texel axis. The GPU mip chain
+// filters each slope and depth independently after upload.
 export function imageryMipLevel(dxX: number, dxY: number, dyX: number, dyY: number, maxDimension: number) {
   const area = Math.abs(dxX * dyY - dxY * dyX);
   if (!area || !Number.isFinite(area)) return 0;
-  const density = Math.max(Math.hypot(dxY, dyY), Math.hypot(dxX, dyX)) / area;
-  return Math.max(0, Math.min(Math.floor(Math.log2(density)), Math.floor(Math.log2(maxDimension))));
+  const acrossSquared = dxX * dxX + dxY * dxY;
+  const downSquared = dyX * dyX + dyY * dyY;
+  const dot = dxX * dyX + dxY * dyY;
+  const longestAxis = Math.sqrt((acrossSquared + downSquared + Math.hypot(acrossSquared - downSquared, 2 * dot)) / 2);
+  return Math.max(0, Math.min(Math.floor(Math.log2(1 / longestAxis)), Math.floor(Math.log2(maxDimension))));
 }
 
 export function terrainOverlays(preview: TerrainPreview, hillshade?: Uint8Array,
   { drape, ramp }: TerrainAppearance = {}): TerrainOverlaysInput | undefined {
-  if (drape) return { outputSize: [drape.width, drape.height],
+  if (drape) return { outputSize: [drape.width, drape.height], mipmaps: true,
     layers: [{ name: "Imagery", image: drape, extent: [0, 0, 1, 1], blendMode: "normal" }] };
   const { resolution, heights, minElevation, maxElevation } = preview;
   const layers: TerrainOverlayLayerInput[] = [];
@@ -376,6 +378,11 @@ export function terrainInput(preview: TerrainPreview, zScale: number, clay: Trip
     renderMode: "perspective",
     material: {
       clamp: { heightRange },
+      useDirectionalLightColor: true,
+      smoothPerspectiveShading: true,
+      useLambertianLighting: true,
+      useMultisampleCoverage: true,
+      sunVisibilityDirectOnly: true,
       albedoMode: "material", materialSet: [{ baseColor: [linearToSrgb(clay[0]), linearToSrgb(clay[1]), linearToSrgb(clay[2])], roughness: 0.95, metallic: 0 }],
       hueVariation: 0, pom: { enabled: false }, detail: { enabled: false },
     },

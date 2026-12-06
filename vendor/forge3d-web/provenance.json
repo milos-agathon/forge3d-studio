@@ -1,16 +1,32 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "d6459a26f04c637909360a0351c7ed98d6e0b84a",
-  "tree": "1d8209975d7da1c9bedaaef6de52bf12b0e68c7c",
-  "upstreamArchiveSha256": "abafa69a5eeeb219cb8d7f8ff67b3c49c1263512ddbca2abd0ec1ca64b0d5850",
-  "sha256": "d00c78da6350185b8f9beef7407664c48ff885919484d50887a86e97129a52ee",
+  "pullRequest": 81,
+  "commit": "d0569a1559b804ae1775ae27a44487d61f7d7b30",
+  "tree": "9c4467f06ea241d8ee4507d019402af6f2fc21a4",
+  "package": "forge3d-web-d0569a15-vp26-studio.tgz",
+  "patch": "vp26-runtime.patch",
+  "patchSha256": "c03bcad1ce9a578725b3977dc4f41ff8fb8de49120f33fe10414c7301de97518",
+  "portedPatches": {
+    "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
+    "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9"
+  },
+  "sha256": "4e431f6059104c27786d54c9f752dc5fa7dd397adb6b26f8785b8f5eef227e14",
+  "integrity": "sha512-aW0Jjd2iuVksbRiZCA1vSMlyHaKhR2m0FvxrkdNvxdvy365hzinCmsUVDZsDqS5Im7du/Xto+Nv1QYyuzGjM5A==",
+  "artifacts": {
+    "dist/index.js": "0a6241ed62dd31a5f6e38a9ed65bc8d2f50c5b2c0a7c7db3df54e3b11854b276",
+    "dist/forge3d_web.js": "84845357486be87435210ca0261b650da6b2028d42ab21fa920c3be33331c4eb",
+    "dist/forge3d_web_bg.wasm": "4d64e3a608ecc25fab4663c4cc70ca1c104acc5d73afd5083309d2eaa886c9bf",
+    "types/index.d.ts": "dd105f2ae95e50d15284dfff4845480d589a5cd2853c8f78100f5fc3b8101c74",
+    "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
+    "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
+  },
   "archiveIncludes": [
     "package.json",
     "README.md",
     "LICENSE",
     "LICENSE-APACHE",
-    "dist/**",
-    "types/**",
+    "dist/**/*",
+    "types/**/*",
     "assets/**/*LICENSE*",
     "assets/**/*COPYING*",
     "assets/**/OFL.txt"
@@ -18,22 +34,17 @@
   "toolchain": {
     "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
     "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "rustTarget": "wasm32-unknown-unknown",
     "node": "v24.4.0",
-    "wasmPack": "0.15.0",
-    "typescript": "6.0.3"
-  },
-  "baseStudioArchiveSha256": "523493d8e22434def1091d68a7b427e55aac18588861b0932ea99fcf41b83eaa",
-  "patchSha256": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
-  "wasmSha256": "d31abb2c20fc3d23b51733431cb44e154ab49ee18e116913af66f78d1bd641fc",
-  "sourceCheckout": {
-    "coreAutocrlf": true
-  },
-  "vp15": {
-    "baseArchiveSha256": "dbd09a86356ee93b86542ba30ccf2bfbc37e15d2c1752f2ed97085b91ae2b4d2",
-    "baseWasmSha256": "7e009533f012c70c44da653ddfb759f13d77bd7c79edcd1a372804b0a9adc2fd",
-    "patchSha256": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
-    "typescript": "5.9.3",
-    "build": "python scripts/vp15/vendor_runtime.py <forge3d-web checkout> <output.tgz>",
-    "earcut": "3.0.2 (three 0.187.0)"
+    "npm": "11.6.2",
+    "typescript": "Version 6.0.3",
+    "wasmPack": "wasm-pack 0.15.0",
+    "wasmBindgen": "wasm-bindgen 0.2.122",
+    "wasmOpt": "wasm-opt version 117 (version_117)",
+    "wasmOptFlags": [
+      "-O"
+    ],
+    "cargoLockSha256": "f1c883fdff768e5dd5a98a8449912e807cc3e503f0d6717c37b77d5198307fc2",
+    "npmLockSha256": "173c995bf187b2df57ec23c76413b7982b12e92de008098e19f745b277f7fefd"
   }
 }
