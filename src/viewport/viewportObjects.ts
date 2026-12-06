@@ -256,7 +256,7 @@ const white: [number,number,number,number] = [1,1,1,1];
 // Concatenate in scene order. Equal-depth fragments must resolve identically
 // in the display, mask and depth passes, including across material changes.
 function joinedBatch(module: WebModule, records: DisplayedDraw[], materialIndex: number,
-  palette?: { width:number; height:number; sun:Triple; first:number }) {
+  palette?: { width:number; height:number; sun:Triple; first:number }, castsShadow = false) {
   const vertices = records.reduce((sum,r) => sum+r.surface!.geometry.attributes.position.count,0);
   const elements = records.reduce((sum,r) => sum+r.surface!.geometry.index!.count,0);
   const positions = new Float32Array(vertices*3), normals = new Float32Array(vertices*3);
@@ -311,10 +311,10 @@ function joinedBatch(module: WebModule, records: DisplayedDraw[], materialIndex:
     for (const idx of geometry.index!.array) indices[element++] = vertex+idx;
     vertex = next;
   }
-  if (colors || textureUvs) return new module.TerrainScatterBatch({ materialIndex, color: white,
+  if (colors || textureUvs) return new module.TerrainScatterBatch({ materialIndex, color: white, castsShadow,
     levels: [{ mesh: { positions, normals, indices, uvs, textureUvs, tangents, colors } }],
     transforms: new Float32Array(new THREE.Matrix4().elements) }).snapshot();
-  const layer = new module.MeshLayer({positions,normals,indices,uvs,tangents},{materialIndex,color:white});
+  const layer = new module.MeshLayer({positions,normals,indices,uvs,tangents},{materialIndex,color:white,castsShadow});
   const batch = layer.toBatch().snapshot();
   layer.dispose();
   return batch;
@@ -379,6 +379,7 @@ export function vectorDisplayColor(color: THREE.Color, exposure: number): Triple
  * Each object's material is independent of its neighbours and their values. */
 export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws: DisplayedDraw[],
   sun: Triple) {
+  const castsShadow = (draw: DisplayedDraw) => draw.object.kind.type === "mesh" && !draw.imported?.thin;
   scene.drawn = draws;
   scene.drawSlots.clear();
   const records = draws.filter(draw => !draw.imported);
@@ -425,9 +426,13 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
   }
   if (palette && draws.length === records.length) {
     for (const draw of records) scene.drawSlots.set(draw, 1);
-    scene.batches = records.length <= 256
-      ? records.map((record,first) => joinedBatch(module,[record],1,{...palette!,first}))
-      : [joinedBatch(module,records,1,palette)];
+    for (let first = 0; first < records.length;) {
+      const caster = castsShadow(records[first]);
+      let end = first + 1;
+      while (records.length > 256 && end < records.length && castsShadow(records[end]) === caster) end++;
+      scene.batches.push(joinedBatch(module, records.slice(first, end), 1, { ...palette, first }, caster));
+      first = end;
+    }
   } else {
     const slots = new Map<MaterialInput, number>();
     let first = 0;
@@ -435,7 +440,7 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
     for (const draw of draws) {
       if (!draw.imported) {
         scene.drawSlots.set(draw, 1);
-        scene.batches.push(joinedBatch(module, [draw], 1, { ...palette!, first: first++ }));
+        scene.batches.push(joinedBatch(module, [draw], 1, { ...palette!, first: first++ }, castsShadow(draw)));
         continue;
       }
       const material = draw.scatter.material;
@@ -447,7 +452,7 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
         slots.set(material, slot);
       }
       scene.drawSlots.set(draw, slot);
-      scene.batches.push(joinedBatch(module, [draw], slot));
+      scene.batches.push(joinedBatch(module, [draw], slot, undefined, castsShadow(draw)));
     }
   }
   scene.materials = materials.snapshot();

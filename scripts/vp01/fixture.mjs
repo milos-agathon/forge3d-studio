@@ -42,6 +42,15 @@ export async function verifyProvenance({ historical = false } = {}) {
   }
   const provenance = await readJson(join(root, "vendor", "forge3d-web", "provenance.json"));
   const archive = await runtimeArchivePath();
+  if (provenance.patch === "vp26-runtime.patch") {
+    const patch = await readFile(join(root, "vendor", "forge3d-web", provenance.patch));
+    if (provenance.commit !== "d0569a1559b804ae1775ae27a44487d61f7d7b30" ||
+        provenance.tree !== "9c4467f06ea241d8ee4507d019402af6f2fc21a4" ||
+        sha256(patch) !== provenance.patchSha256 || sha256(await readFile(archive)) !== provenance.sha256) {
+      throw new Error("PROVENANCE_MISMATCH: the VP-26 runtime source patch or archive checksum differs");
+    }
+    return provenance;
+  }
   if (provenance.patchSha256) {
     const patch = await readFile(join(root, "vendor", "forge3d-web", "vp13-materials.patch"));
     if (provenance.commit !== WEB_REVISION || provenance.tree !== WEB_TREE || provenance.baseStudioArchiveSha256 !== WEB_STUDIO_SHA256 ||

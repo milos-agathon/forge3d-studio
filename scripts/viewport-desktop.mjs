@@ -80,6 +80,9 @@ export async function desktop({ root, field, out, values, report, role, port, me
       assert.equal(info.nativeSourceSha256, await nativeSourceHash(root), "Rebuild the candidate shell for this checkout");
       const provenance = await verifyProvenance();
       const assets = await verifyRuntimeAssets(upstream);
+      for (const name of ["index.js", "forge3d_web.js", "forge3d_web_bg.wasm"]) {
+        if (provenance.artifacts) assert.equal(assets[`/forge3d-web/${name}`], provenance.artifacts[`dist/${name}`]);
+      }
       if (provenance.patchSha256) {
         report[role + "Runtime"] = { archiveSha256: provenance.sha256, patchSha256: provenance.patchSha256,
           vectorLayers: assets["/forge3d-web/vector-layers.js"], vectorGeometry: assets["/forge3d-web/vector-geometry.js"],

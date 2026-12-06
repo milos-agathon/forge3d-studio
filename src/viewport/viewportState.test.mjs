@@ -232,9 +232,13 @@ test("backend eligibility follows the headless project's mode, environment and s
   assert.equal(choose().backend, "forge3d-web");
   model.acceptTerrain(model.beginTerrain(terrainObject.id, 2), brycePreview());
   assert.equal(choose({ gpu: false }).reason, "WebGPU unavailable");
-  for (const [delta, reason] of [[{ shadows: true }, "Terrain shadows"], [{ sunVisibility: true }, "Terrain shadows"]]) {
-    model.setProject({ ...project, render: { ...project.render, ...delta } }, 1, false);
-    assert.equal(choose().reason, reason);
+  for (const mode of ["solid", "material"]) for (const shadows of [false, true]) for (const sunVisibility of [false, true]) {
+    model.setProject({ ...project, viewport: { ...project.viewport, mode }, render: { ...project.render, shadows, sunVisibility,
+      shadowTechnique: "pcss", shadowResolution: 1024, sunVisibilityDistance: 4800, sunVisibilitySteps: 48 } }, 1, false);
+    assert.equal(choose().backend, "forge3d-web");
+    const s = model.current.settings;
+    assert.deepEqual([s.sunShadows, s.shadowTechnique, s.shadowResolution, s.terrainSunShadows, s.sunVisibilityDistance,
+      s.sunVisibilitySteps], [shadows, "pcss", 1024, sunVisibility, 4800, 48]);
   }
   const hdr = { id: "project-hdri", kind: "hdr", path: "environment.hdr", byteSize: 64 };
   const environment = { ...project, assets: [...project.assets, hdr],
@@ -246,10 +250,8 @@ test("backend eligibility follows the headless project's mode, environment and s
     assert.equal(choose().backend, "forge3d-web");
     assert.equal(viewportTerrainBackend(model.current, "three", { gpu: true }).backend, "three");
   }
-  model.setProject({ ...project, render: { ...project.render, shadows: true } }, 1, false);
-  assert.equal(choose({ gpu: true, sunShadowsDisabled: true }).backend, "forge3d-web");
-  model.setProject({ ...project, render: { ...project.render, shadows: true, sunVisibility: true } }, 1, false);
-  assert.equal(choose({ gpu: true, sunShadowsDisabled: true }).reason, "Terrain shadows");
+  model.setProject({ ...project, render: { ...project.render, shadows: true, shadowResolution: 8192 } }, 1, false);
+  assert.equal(choose().reason, "Shadow map size requires three.js");
   model.setProject({ ...project, viewport: { ...project.viewport, mode: "rendered" } }, 1, false);
   assert.equal(choose().backend, "native");
 });

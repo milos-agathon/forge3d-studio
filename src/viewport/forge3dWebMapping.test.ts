@@ -92,8 +92,9 @@ assert.deepEqual(draped[0].image, drape);
 assert.deepEqual(draped[0].extent, [0, 0, 1, 1]);
 assert.equal(imageryMipLevel(1, 0, 0, 1, 2048), 0);
 assert.equal(imageryMipLevel(2, 0, 0, 4, 2048), 0);
-assert.equal(imageryMipLevel(0.25, 0, 0, 0.125, 2048), 3);
-assert.equal(imageryMipLevel(0, 0.125, -0.25, 0, 2048), 3);
+assert.equal(imageryMipLevel(0.25, 0, 0, 0.125, 2048), 2);
+assert.equal(imageryMipLevel(0, 0.125, -0.25, 0, 2048), 2);
+assert.equal(imageryMipLevel(0.25, -0.08, -0.20, -0.09, 2048), 1);
 assert.equal(imageryMipLevel(0.01, 0, 0, 0.01, 4), 2);
 assert.equal(mapped.renderMode, "perspective");
 assert.equal(mapped.material?.albedoMode, "material");
@@ -105,17 +106,14 @@ assert.ok(!supportsTransform([0, 5, 0], [1, 1, 1]));
 assert.ok(!supportsTransform([0, 0, 0], [1, 1, 2]));
 assert.ok(!supportsTransform([0, 0, 0], [-1, -1, -1]));
 const base: BackendState = { preference: "auto", mode: "solid", gpu: true,
-  terrainCount: 1, transformSupported: true, terrainShadows: false };
+  terrainCount: 1, transformSupported: true };
 const cases: [Partial<BackendState>, string, string][] = [
   [{}, "forge3d-web", "WebGPU available"], [{ preference: "forge3d-web" }, "forge3d-web", "WebGPU available"],
   [{ mode: "rendered" }, "native", "Rendered mode"], [{ preference: "three" }, "three", "View menu override"],
   [{ gpu: false, preference: "forge3d-web" }, "three", "WebGPU unavailable"],
   [{ mode: "material" }, "forge3d-web", "WebGPU available"],
-  [{ mode: "material", terrainShadows: true }, "three", "Terrain shadows"],
   [{ terrainCount: 0 }, "forge3d-web", "WebGPU available"], [{ terrainCount: 2 }, "three", "Multiple visible terrains"],
   [{ transformSupported: false }, "three", "Terrain transform"],
-  [{ terrainShadows: true }, "three", "Terrain shadows"],
-  [{ terrainShadows: true, preference: "forge3d-web" }, "three", "Terrain shadows"],
   ...["DEVICE_REQUEST_FAILED", "DEVICE_LOST", "SURFACE_LOST", "OUT_OF_MEMORY", "RUNTIME_DISPOSED", "Material path unavailable"]
     .map(reason => [{ failure: reason }, "three", reason] as [Partial<BackendState>, string, string]),
 ];

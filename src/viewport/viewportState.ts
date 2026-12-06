@@ -1,4 +1,4 @@
-import type { Asset, Project, SceneObject, TerrainCompatibilityReason, TerrainPreview, ViewportMode } from "../bridge/types";
+import type { Asset, Project, SceneObject, ShadowTechnique, TerrainCompatibilityReason, TerrainPreview, ViewportMode } from "../bridge/types";
 import { topImagery, topRamp } from "../state/cartography.ts";
 import { terrainCompatibilityMessages } from "../state/terrainCompatibility.ts";
 import { isRemoteDemPath } from "../state/terrainLadder.ts";
@@ -74,7 +74,11 @@ interface ViewportProjectSettings {
   gridVisible: boolean;
   hillshade: boolean;
   sunShadows: boolean;
+  shadowTechnique: ShadowTechnique;
+  shadowResolution: number;
   terrainSunShadows: boolean;
+  sunVisibilityDistance: number;
+  sunVisibilitySteps: number;
   imagery: { asset: Asset; revision: string } | null;
   elevationRamp: { colormap: string; strength: number } | null;
   environmentRevision?: string;
@@ -91,7 +95,10 @@ function viewportProjectSettings(project: Project | null, objects: ViewportObjec
   const ramp = topRamp(project);
   return { mode: project?.viewport.mode ?? "solid", gridVisible: project?.viewport.gridVisible ?? false,
     hillshade: project?.viewport.hillshade ?? true,
-    sunShadows: project?.render.shadows ?? false, terrainSunShadows: project?.render.sunVisibility ?? false,
+    sunShadows: project?.render.shadows ?? false,
+    shadowTechnique: project?.render.shadowTechnique ?? "pcf", shadowResolution: project?.render.shadowResolution ?? 4096,
+    terrainSunShadows: project?.render.sunVisibility ?? false,
+    sunVisibilityDistance: project?.render.sunVisibilityDistance ?? 2000, sunVisibilitySteps: project?.render.sunVisibilitySteps ?? 32,
     imagery: asset ? { asset, revision: assetRevision(asset, assetGenerations?.get(asset.id)) } : null,
     elevationRamp: ramp?.colormap ? { colormap: ramp.colormap, strength: ramp.strength ?? 1 } : null,
     environmentRevision,
@@ -105,29 +112,31 @@ export function modellingGridVisible({ settings, objects }: ViewportFrame) {
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,
-  device: Pick<BackendState, "gpu" | "failure"> & { sunShadowsDisabled?: boolean; editorAvailable?: boolean;
+  device: Pick<BackendState, "gpu" | "failure"> & { editorAvailable?: boolean;
     failedTerrains?: ReadonlyMap<string, string> }) {
-  const { sunShadowsDisabled, editorAvailable, failedTerrains, ...capabilities } = device;
+  const { editorAvailable, failedTerrains, ...capabilities } = device;
   const visible = frame.objects.filter(object => object.visible && object.kind.type === "terrain");
   const terrains = visible.filter(object => !failedTerrains?.has(object.id));
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
-  const { mode, sunShadows, terrainSunShadows } = frame.settings;
+  const { mode, sunShadows, shadowResolution } = frame.settings;
   if (frame.terrainCompatibility && mode !== "rendered") {
     return { backend: "three" as const, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
       object, terrain, objects: [] };
   }
   const choice = chooseViewportBackend({ ...capabilities, preference, mode,
     terrainCount: terrains.length,
-    transformSupported: !object || supportsTransform(object.rotationDeg, object.scale),
-    terrainShadows: terrainSunShadows || (sunShadows && !sunShadowsDisabled) });
+    transformSupported: !object || supportsTransform(object.rotationDeg, object.scale) });
+  if (choice.backend !== "forge3d-web") return { ...choice, object, terrain, objects: [] as ViewportObject[] };
+  if (sunShadows && (shadowResolution < 256 || shadowResolution > 4096 || (shadowResolution & (shadowResolution - 1)))) {
+    return { backend: "three" as const, reason: "Shadow map size requires three.js", object, terrain, objects: [] as ViewportObject[] };
+  }
   const meshes = frame.objects.filter(item => item.visible && item.kind.type === "mesh");
-  const gpuMeshes = choice.backend === "forge3d-web" && !(editorAvailable && sunShadows && !sunShadowsDisabled)
-    ? meshes.filter(({ kind }) => kind.type === "mesh" &&
-        (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture))) : [];
-  const helpers = choice.backend === "forge3d-web" && !editorAvailable
+  const gpuMeshes = meshes.filter(({ kind }) => kind.type === "mesh" &&
+    (kind.source.type === "gltf" || !(mode === "material" && kind.material.texture)));
+  const helpers = !editorAvailable
     ? frame.objects.filter(o => o.visible && (o.kind.type === "camera" || o.kind.type === "light")) : [];
-  if (choice.backend === "forge3d-web" && editorAvailable === false && meshes.length > gpuMeshes.length) {
+  if ((editorAvailable === false || sunShadows) && meshes.length > gpuMeshes.length) {
     return { backend: "three" as const, reason: "Mesh objects require three.js", object, terrain, objects: [] as ViewportObject[] };
   }
   return { ...choice, object, terrain, objects: [...gpuMeshes, ...helpers] };
