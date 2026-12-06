@@ -25,7 +25,7 @@ import { cameraTarget, modellingGridVisible, terrainRequestObject, validateTerra
   type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
 export type TerrainPresentation = { submitted: false } | { submitted: true; owner: ViewportReadback; terrain?: ViewportTerrain; objectIds: string[]; editorMapStrokes: boolean;
-  mixedMap?: MixedMapFrame };
+  width: number; height: number; mixedMap?: MixedMapFrame };
 interface DrapeLevel { image?: TerrainMaterialImage; error?: string }
 interface DrapeSource extends ProjectScope {
   owner: ViewportReadback;
@@ -165,8 +165,10 @@ class ViewportReadback {
   grid?: ViewportGrid;
   constructor(web: Forge3DRuntime, private encodePng: WebModule["encodePng"],
     private invalidateUploads: () => void, private presentDisplay: () => boolean,
-    private setVectors = (vectors: DisplayVectors["vectors"]) => web.setVectorLayers(vectors), private device?: GPUDevice) {
+    private setVectors: (vectors: DisplayVectors["vectors"]) => void, private device: GPUDevice | undefined,
+    private checkHealth: () => void) {
     this.#web = web;
+    void this.device?.lost.then(() => this.markDeviceLost());
   }
   get width() { return this.#web.width; }
   get height() { return this.#web.height; }
@@ -179,6 +181,12 @@ class ViewportReadback {
   getShadowReport() { return this.#web.getShadowReport(); }
   getScatterStats() { return this.#web.getScatterStats(); }
   getMemoryReport() { return this.#web.getMemoryReport(); }
+
+  private markDeviceLost() {
+    if (this.deviceLost) return;
+    this.deviceLost = true;
+    this.checkHealth();
+  }
 
   private checkCurrent(current?: () => boolean) {
     if (!this.live || current?.() === false) throw new DOMException("The readback owner was retired", "AbortError");
@@ -205,7 +213,7 @@ class ViewportReadback {
       // Let the queue report its state before attempting any restore setters.
       if (this.device && !this.#web.disposed) {
         try { await this.device.queue.onSubmittedWorkDone(); }
-        catch { this.deviceLost = true; }
+        catch { this.markDeviceLost(); }
       }
       throw error;
     }
@@ -468,7 +476,7 @@ export class ForgeTerrainViewport {
     private onStatus: (value: string, problem?: string) => void,
     private onAdmittedGrid: (source: ViewportTerrain, resolution: number, heights: Float32Array, owner: ViewportReadback) => void,
     private editorCoversMap: (pixel: Pixel, frame: ViewportFrame, depth?: number) => boolean,
-    private loadColormapStops: (colormap: string) => Promise<RampStop[]>) {}
+    private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void) {}
 
   private report(value: string, problem?: string) {
     if (!this.mounted) return;
@@ -493,7 +501,9 @@ export class ForgeTerrainViewport {
       void idle.then(() => {
         if (this.waitingForReads !== idle) return;
         this.waitingForReads = undefined;
-        if (this.mounted) this.invalidate();
+        if (!this.mounted) return;
+        if (this.submitted) this.scheduleFrame();
+        else this.invalidate();
       });
     }
     return true;
@@ -594,7 +604,9 @@ export class ForgeTerrainViewport {
           const ok = this.renderSubmitted(frame);
           if (!ok) this.invalidate();
           return ok;
-        }, vectors => this.setVectors(web,vectors), this.canvas.getContext("webgpu")?.getConfiguration()?.device);
+        }, vectors => this.setVectors(web,vectors), this.canvas.getContext("webgpu")?.getConfiguration()?.device, () => {
+          if (this.#web === web) this.scheduleFrame();
+        });
         const released = new Promise<void>(resolve => { this.signalRelease = resolve; });
         this.#web = web;
         this.readback = readback;
@@ -620,8 +632,7 @@ export class ForgeTerrainViewport {
     });
   }
 
-  // Check health on idle frames too. Device loss must restore colour even
-  // when the user has stopped moving the camera.
+  // The device-loss signal wakes this check even when the viewport is idle.
   lost(): boolean {
     if (!this.#web || this.failure) return false;
     try {
@@ -1094,7 +1105,9 @@ export class ForgeTerrainViewport {
         const mixedBytes = packet.mixedLayers
           ? 8 * pixels + 80 + Math.max(48, mapSegments * 48 + fillVertices * 28) + occlusionBytes + secondDepthBytes : 0;
         packet.mixedBytes = mixedBytes;
-        if (resolveBytes + mixedBytes > budgetBytes-currentBytes) {
+        // The vendored runtime first records the existing depth texture on resize.
+        const unaccountedDepthBytes = this.depthAccounted ? 0 : 4 * pixels;
+        if (resolveBytes + mixedBytes + unaccountedDepthBytes > budgetBytes-currentBytes) {
           if (editorAvailable) throw new this.module!.Forge3DError("RESOURCE_LIMIT_EXCEEDED","Map display exceeds GPU memory budget");
           vectors.setCulling("cpu");
           this.compactMaps.add(vectors);
@@ -1124,7 +1137,7 @@ export class ForgeTerrainViewport {
   // Selection acknowledgements can arrive during another click. Repaint only
   // decorations, preserving the scene revision that owns the in-flight pick.
   refreshSelection(selection: readonly string[]) {
-    if (!this.submitted || this.readback?.idle || !this.submissionCurrent(this.submitted)) return;
+    if (!this.submitted || !this.submissionCurrent(this.submitted) || this.waitForReads()) return;
     if (selection === this.lastSelection) {
       if (this.problem?.startsWith(selectionWarningPrefix)) this.report(this.status);
       return;
@@ -1244,13 +1257,8 @@ export class ForgeTerrainViewport {
       }
       const ibl = hdri ? hdri.ibl : this.sky;
       if (skyIntensity && ibl?.error) throw new Error(ibl.error);
-      const { width, height } = dimensions;
-      const { stretchX, stretchY, fovYDegrees } = framebufferProjection(dimensions, camera.fovYDegrees);
-      // The pinned runtime creates its initial depth texture, but first
-      // charges it to the memory ledger on resize. Account for it before
-      // admitting fills or compositing strokes over the editor at the initial size.
-      const needsMapDepth = view.mapFills?.length || (editor && view.mapStrokes?.length);
-      if (web.width !== width || web.height !== height || (!this.depthAccounted && needsMapDepth)) {
+      const { width: requestedWidth, height: requestedHeight } = dimensions;
+      if (web.width !== requestedWidth || web.height !== requestedHeight) {
         // W12 checks the new depth target against the still-live old packet.
         // Release size-dependent vectors before replacing both at the new size.
         if (this.mapStrokes?.length || this.mapFills.length) {
@@ -1259,9 +1267,11 @@ export class ForgeTerrainViewport {
           this.mapPresentation?.dispose();
           this.mapPresentation = this.readback!.map = undefined;
         }
-        web.resize({ width, height, devicePixelRatio: 1 });
+        web.resize({ width: requestedWidth, height: requestedHeight, devicePixelRatio: 1 });
         this.depthAccounted = true;
       }
+      const { width, height } = web;
+      const { stretchX, stretchY, fovYDegrees } = framebufferProjection({ ...dimensions, width, height }, camera.fovYDegrees);
       const previous = this.submitted?.terrain;
       const placement = terrain && (previous?.upload.terrain === terrain && samePlacement(previous.transform, object)
         ? previous.transform : terrainTransform(terrain.preview, object.translation, object.scale[0]));
@@ -1476,7 +1486,7 @@ export class ForgeTerrainViewport {
       const editorMapStrokes = this.editorMapStrokes;
       const strokeStatus = editorMapStrokes ? " · Editor map strokes (GPU memory limit)" : "";
       this.report(status + strokeStatus, previewError ?? appearanceError ?? view.failedTerrains?.values().next().value);
-      return { submitted: true, owner, editorMapStrokes, mixedMap, terrain: presentedTerrain?.upload.terrain, objectIds: displayed.map(o => o.id) };
+      return { submitted: true, owner, width, height, editorMapStrokes, mixedMap, terrain: presentedTerrain?.upload.terrain, objectIds: displayed.map(o => o.id) };
     } catch (error) {
       this.rejectDisplay(view, error);
     }
@@ -1514,44 +1524,39 @@ export class ForgeTerrainViewport {
     return terrain;
   }
 
-  mapGridView() {
+  mapGridView(layout: DOMRectReadOnly) {
     const submitted = this.submitted;
     const map = submitted?.terrain?.upload.mapGrid;
     if (!submitted || !map || this.canvas.hidden) return;
-    const { grid, camera, width, height, source, placement } = submitted;
-    const dimensions = source.dimensions!;
-    const { cssWidth, cssHeight } = dimensions;
-    const { stretchX, stretchY } = framebufferProjection(dimensions, source.camera!.fovYDegrees);
+    const { grid, camera, width, height, placement } = submitted;
+    const rect = this.canvas.getBoundingClientRect();
     const { position, forward } = camera;
     const project = (anchor: [number, number, number]): [number, number] | undefined => {
       const distance = (anchor[0] - position[0]) * forward[0] + (anchor[1] - position[1]) * forward[1] +
         (anchor[2] - position[2]) * forward[2];
       if (distance * placement.scale <= 0.05) return;
       const point = camera.worldToScreen(anchor, submitted);
-      if (point) return [(0.5 + (point.x / width - 0.5) * stretchX) * cssWidth,
-        (0.5 + (point.y / height - 0.5) * stretchY) * cssHeight];
+      if (point) return [rect.left - layout.left + point.x / width * rect.width,
+        rect.top - layout.top + point.y / height * rect.height];
     };
     return { rulers: map.rulers, interval: map.layout.interval, edges: grid?.kind === "map" ? grid.edges : undefined,
-      cssWidth, cssHeight, project };
+      cssWidth: layout.width, cssHeight: layout.height, project };
   }
 
   labelView(terrain: ViewportTerrain) {
     const submitted = this.submitted;
     if (!submitted?.ground || submitted.terrain?.upload.terrain !== terrain || this.canvas.hidden) return;
-    const { camera, width, height, ground, source } = submitted;
+    const { camera, width, height, ground } = submitted;
     const { transform } = submitted.terrain;
-    const dimensions = source.dimensions!;
-    const { stretchX, stretchY } = framebufferProjection(dimensions, source.camera!.fovYDegrees);
     // The camera is already relative to the terrain's translation. Convert
     // the local anchor (including its lift) and the segment offset to ground units.
     const localScale = transform.objectScale / transform.scale;
     const eye = new THREE.Vector3(...camera.position);
     return {
-      cssWidth: dimensions.cssWidth, cssHeight: dimensions.cssHeight,
+      rect: this.canvas.getBoundingClientRect(),
       localToWorld: new THREE.Matrix4().makeScale(localScale, localScale, localScale),
       viewMatrix: new THREE.Matrix4().fromArray(camera.viewMatrix()),
-      projectionMatrix: new THREE.Matrix4().fromArray(camera.projectionMatrix(width / height))
-        .premultiply(new THREE.Matrix4().makeScale(stretchX, stretchY, 1)),
+      projectionMatrix: new THREE.Matrix4().fromArray(camera.projectionMatrix(width / height)),
       studioUnitsPerUnit: transform.scale,
       occludes: (anchor: THREE.Vector3, endOffset: number) => terrainOccludes(ground.grid, eye, anchor, endOffset / transform.scale),
     };

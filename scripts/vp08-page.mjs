@@ -63,7 +63,7 @@ export async function installReplay(field, timed = false) {
       updates++;
       time += milliseconds;
       const pending = [...callbacks.keys()];
-      if (!pending.length) throw Error("No viewport animation callback scheduled");
+      if (field && !pending.length) throw Error("No Field animation callback scheduled");
       for (const handle of pending) {
         const callback = callbacks.get(handle);
         callbacks.delete(handle);

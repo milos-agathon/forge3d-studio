@@ -125,6 +125,7 @@ async function replay(cdp, field) {
   const role = field ? "field" : "candidate";
   const results = report.readings[role] = {};
   const canvas = field ? "__vp01FieldDiagnostics().runtime.renderer.domElement" : 'document.querySelector(".viewport-canvas--terrain")';
+  let viewportHeight = 794;
   async function open(name) {
     await ev(`localStorage.setItem("studio.viewport.mapGrid","0");__TAURI_INTERNALS__.invoke("open_project",{path:${json(projects[name].path)}})`);
     await ev("window.leaving=true");
@@ -132,7 +133,11 @@ async function replay(cdp, field) {
     await wait("!window.leaving && "+(field
       ? '!!window.__vp01FieldDiagnostics?.().runtime.objects.values().find(g=>g.children.some(c=>c.userData.elevation))'
       : '!!window.forge3dViewportDiagnostics?.().terrainViewport.diagnosticSubmission?.terrain'));
-    await ev(`document.querySelector('.recovery button[aria-label="Dismiss"]')?.click(); (${instrument})(); (${observeSamples})(${field})`);
+    await ev(`document.querySelector('.recovery button[aria-label="Dismiss"]')?.click();
+      Object.assign(document.querySelector(".viewport").style, {boxSizing:"content-box",flex:"none",width:"794px",height:"${viewportHeight}px"})`);
+    await wait(`${canvas}.width === Math.floor(794 * devicePixelRatio) &&
+      ${canvas}.height === Math.floor(${viewportHeight} * devicePixelRatio)`);
+    await ev(`(${instrument})(); (${observeSamples})(${field})`);
     if (!field) assert.equal(await ev(D+".runtime === null"),true);
   }
   async function record(name, expected) {
@@ -271,6 +276,7 @@ async function replay(cdp, field) {
     await pose([x,5,.001],[x,0,0]); await move(label,await centre(),expected);
   }
   await pose([0,5,0],[0,8,-3]); await move("sky",await centre(),"—");
+  viewportHeight = 727;
   await cdp.send("Emulation.setDeviceMetricsOverride",{width:1440,height:833,deviceScaleFactor:1,mobile:false});
   for (const dpr of [1,1.25]) {
     await cdp.send("Emulation.setDeviceMetricsOverride",{width:1440,height:833,deviceScaleFactor:dpr,mobile:false});
@@ -381,8 +387,16 @@ async function replay(cdp, field) {
       const capture=await ev(`(async()=>{const s=${S}, rgba=await ${D}.terrainViewport.diagnosticRuntime.readRgba();
         const {x,y,width,height}=${canvas}.getBoundingClientRect();
         return {sequence:s.sequence,camera:s.camera,placement:s.placement,size:[s.width,s.height],surface:{x,y,width,height},alpha:[899,900,901].map(col=>rgba[4*(${row}*s.width+col)+3])}})()`);
-      assert.deepEqual(capture.alpha,[255,0,0],"captured terrain silhouette");
+      assert.ok(capture.alpha[0] > 0 && capture.alpha[1] < 255 && capture.alpha[2] === 0, "captured terrain silhouette");
+      const lens = new Camera(capture.camera);
+      const [width, heightPx] = capture.size;
+      const groundXAt = (x, y) => {
+        const ray = lens.screenRay(x, y, { width, height: heightPx });
+        const { translation, scale } = capture.placement;
+        return translation[0] + scale * (ray.origin[0] - ray.origin[1] * ray.direction[0] / ray.direction[1]);
+      };
       const points=[];
+      report.framebufferEdges.push({height,...capture,points});
       for (const [i,col] of [899,900,901].entries()) {
         const rect=capture.surface, [w,h]=capture.size;
         const x=rect.x+(col+.5)*rect.width/w, y=rect.y+(row+.5)*rect.height/h;
@@ -398,13 +412,16 @@ async function replay(cdp, field) {
         if (i===0) assert.ok(hit.metres!==null && Math.abs(hit.metres-10)<1e-9);
         else assert.equal(hit.metres,null);
         const bufferPoint=[(hit.client[0]-rect.x)*w/rect.width,(hit.client[1]-rect.y)*h/rect.height];
-        const ray=new Camera(capture.camera).screenRay(...bufferPoint,{width:w,height:h});
-        const groundX=capture.placement.translation[0]+capture.placement.scale*
-          (ray.origin[0]-ray.origin[1]*ray.direction[0]/ray.direction[1]);
-        assert.equal(groundX<=6,capture.alpha[i]!==0,"submitted ray and framebuffer coverage");
-        points.push({pixel:[col,row],bufferPoint,groundX,...hit});
+        const groundX = groundXAt(...bufferPoint);
+        assert.equal(groundX <= 6, i === 0, "submitted pixel-centre ray");
+        // The vendored runtime resolves multisample coverage across the pixel footprint.
+        const corners = [col, col + 1].flatMap(x => [row, row + 1].map(y => groundXAt(x, y)));
+        const groundSpan = [Math.min(...corners), Math.max(...corners)];
+        const alpha = capture.alpha[i];
+        assert.ok(alpha === 0 || groundSpan[0] <= 6, "covered samples over the terrain");
+        assert.ok(alpha === 255 || groundSpan[1] > 6, "uncovered samples beyond the terrain");
+        points.push({pixel:[col,row],bufferPoint,groundX,groundSpan,...hit});
       }
-      report.framebufferEdges.push({height,...capture,points});
     }
   }
   await cdp.send("Emulation.setDeviceMetricsOverride",{width:1440,height:833,deviceScaleFactor:1,mobile:false});
@@ -481,8 +498,10 @@ async function checkHybridOrbit(cdp) {
 try {
   const field = fieldCheckout(root);
   for (const role of ["field","candidate"]) {
-    const isField = role === "field", port = isField ? 1432 : 1436;
-    const shell = buildShell(isField ? field : root, "vp11-"+role, new URL("http://localhost:"+port));
+    const isField = role === "field";
+    const port = process.env[isField ? "FORGE3D_STUDIO_REPLAY_FIELD_PORT" : "FORGE3D_STUDIO_REPLAY_PORT"] ?? (isField ? 1432 : 1436);
+    const shell = process.env[isField ? "FORGE3D_STUDIO_REPLAY_FIELD_SHELL" : "FORGE3D_STUDIO_REPLAY_SHELL"] ??
+      buildShell(isField ? field : root, "vp11-"+role, new URL("http://localhost:"+port));
     const config = {root,field,out,values:{[isField ? "field-shell" : "shell"]:shell},report,role,port};
     await desktop(config,cdp=>replay(cdp,isField));
     if (!isField) await desktop({...config,role:"editor"},checkHybridOrbit);

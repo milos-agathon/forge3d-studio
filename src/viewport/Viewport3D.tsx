@@ -135,7 +135,7 @@ interface Runtime {
   glStep: number;
   /** False until the probe has seen a clean frame after the last downgrade. */
   glProbed: boolean;
-  /** Set by anything that changes the picture; the loop renders and clears it. */
+  /** Editor changes wake the host frame. The host clears this before drawing. */
   needsRender: boolean;
   selectionNeedsRender: boolean;
 }
@@ -715,8 +715,7 @@ function addEditorStrokes(runtime: Runtime, container: HTMLElement, layer: MapSt
 }
 
 interface LabelView {
-  cssWidth: number;
-  cssHeight: number;
+  rect: DOMRectReadOnly;
   localToWorld: THREE.Matrix4;
   viewMatrix: THREE.Matrix4;
   projectionMatrix: THREE.Matrix4;
@@ -725,13 +724,13 @@ interface LabelView {
 }
 
 function editorLabelView(runtime: Runtime, terrain: ViewportTerrain, camera: THREE.PerspectiveCamera,
-  { clientWidth, clientHeight }: HTMLElement): LabelView | undefined {
+  rect: DOMRectReadOnly): LabelView | undefined {
   const group = runtime.objects.get(terrain.request.objectId);
   const mesh = group?.children.find(child => child.userData.forgeTerrain === terrain);
   if (!group?.visible || !mesh) return;
   const ray = new THREE.Raycaster(), direction = new THREE.Vector3();
   return {
-    cssWidth: clientWidth, cssHeight: clientHeight, localToWorld: group.matrixWorld,
+    rect, localToWorld: group.matrixWorld,
     viewMatrix: camera.matrixWorldInverse, projectionMatrix: camera.projectionMatrix,
     studioUnitsPerUnit: 1,
     occludes(anchor, endOffset) {
@@ -744,8 +743,8 @@ function editorLabelView(runtime: Runtime, terrain: ViewportTerrain, camera: THR
   };
 }
 
-function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, view: LabelView) {
-  const { cssWidth: width, cssHeight: height } = view;
+function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivElement>, view: LabelView, layout: DOMRectReadOnly) {
+  const { rect } = view;
   const world = new THREE.Vector3();
   const screen = new THREE.Vector3();
   for (const anchor of anchors) {
@@ -758,9 +757,9 @@ function projectLabels(anchors: CartographyAnchor[], divs: Map<string, HTMLDivEl
       continue;
     }
     screen.applyMatrix4(view.projectionMatrix);
-    const x = (screen.x * 0.5 + 0.5) * width;
-    const y = (-screen.y * 0.5 + 0.5) * height;
-    if (x < -80 || y < -40 || x > width + 80 || y > height + 40 || view.occludes(world, 0.05)) {
+    const x = rect.left - layout.left + (screen.x * 0.5 + 0.5) * rect.width;
+    const y = rect.top - layout.top + (-screen.y * 0.5 + 0.5) * rect.height;
+    if (x < -80 || y < -40 || x > layout.width + 80 || y > layout.height + 40 || view.occludes(world, 0.05)) {
       div.style.display = "none";
       continue;
     }
@@ -1026,6 +1025,7 @@ export function Viewport3D({ preference, onBackend }: {
   const editorRef = useRef<EditorViewport | null>(null);
   const editorErrorRef = useRef<string>(undefined);
   const hostSyncRef = useRef<() => void>(null);
+  const scheduleFrameRef = useRef<() => void>(null);
   const [viewport] = useState(() => new ViewportModel());
   const [previewVersion, previewsChanged] = useState(0);
   const previewResolutionRef = useRef({ terrainResolution, remoteRung });
@@ -1262,7 +1262,15 @@ export function Viewport3D({ preference, onBackend }: {
     container.insertBefore(terrainSurface, canvas);
     let dirty = true;
     let mounted = true;
-    const invalidate = () => { dirty = true; };
+    let animation: number | undefined;
+    const scheduleFrame = () => {
+      if (mounted && animation === undefined) animation = requestAnimationFrame(tick);
+    };
+    const invalidate = () => {
+      dirty = true;
+      scheduleFrame();
+    };
+    scheduleFrameRef.current = scheduleFrame;
     let owner: "orbit" | "fly" | "camera" = "orbit";
     const cameraAxis = new THREE.Vector3();
     const readCamera = () => {
@@ -1318,8 +1326,8 @@ export function Viewport3D({ preference, onBackend }: {
       if (!editor || !runtime) return false;
       if (!displayed?.gpu || displayed.frame !== frame || viewport.current !== frame || !lastTerrain?.submitted) return true;
       const rect = terrainCanvas.getBoundingClientRect();
-      const x = rect.left + (pixel[0] + .5) * rect.width / terrainCanvas.width;
-      const y = rect.top + (pixel[1] + .5) * rect.height / terrainCanvas.height;
+      const x = rect.left + (pixel[0] + .5) * rect.width / lastTerrain.width;
+      const y = rect.top + (pixel[1] + .5) * rect.height / lastTerrain.height;
       const gl = runtime.renderer.getContext();
       const editorPixel = canvasPixel(x, y, canvas.getBoundingClientRect(),
         {width: gl.drawingBufferWidth, height: gl.drawingBufferHeight});
@@ -1332,7 +1340,7 @@ export function Viewport3D({ preference, onBackend }: {
       } finally {
         if (depth !== undefined) editor.present(lastTerrain, lastPreviewError, displayedCamera);
       }
-    }, loadColormapStops);
+    }, loadColormapStops, scheduleFrame);
     const transformHandles = new ViewportTransform(grip, terrainCanvas, () => {
       const selected = transformTargetRef.current;
       const snapshot = stateRef.current;
@@ -1447,16 +1455,30 @@ export function Viewport3D({ preference, onBackend }: {
       return error;
     };
 
-    let animation = 0;
     let resizePending = true;
     let observedDpr: number | undefined;
     let lastDimensions: ViewportDimensions | undefined;
     let layoutBounds: DOMRectReadOnly | undefined;
-    const observer = new ResizeObserver(() => { resizePending = true; });
+    const layoutChanged = () => {
+      resizePending = true;
+      scheduleFrame();
+    };
+    const observer = new ResizeObserver(layoutChanged);
     observer.observe(container);
+    window.addEventListener("resize", layoutChanged);
+    let resolution: MediaQueryList | undefined;
+    // WebView2 can change DPR without dispatching a resolution or resize event.
+    const dprMonitor = window.setInterval(() => {
+      if (window.devicePixelRatio !== observedDpr) scheduleFrame();
+    }, 250);
     const resize = (dpr: number) => {
       resizePending = false;
-      observedDpr = dpr;
+      if (observedDpr !== dpr) {
+        observedDpr = dpr;
+        resolution?.removeEventListener("change", scheduleFrame);
+        resolution = window.matchMedia(`(resolution: ${dpr || 1}dppx)`);
+        resolution.addEventListener("change", scheduleFrame);
+      }
       const bounds = terrainSurface.getBoundingClientRect();
       const layoutChanged = bounds.width !== layoutBounds?.width || bounds.height !== layoutBounds?.height ||
         bounds.left !== layoutBounds?.left || bounds.top !== layoutBounds?.top;
@@ -1465,22 +1487,25 @@ export function Viewport3D({ preference, onBackend }: {
       const height = container.clientHeight;
       if (!width || !height) return layoutChanged;
       const dimensions = viewportDimensions(width, height, dpr);
-      if (lastDimensions?.cssWidth === width && lastDimensions.cssHeight === height &&
-          lastDimensions.pixelRatio === dimensions.pixelRatio) return layoutChanged;
+      const cssChanged = lastDimensions?.cssWidth !== width || lastDimensions.cssHeight !== height;
+      if (!cssChanged && lastDimensions?.pixelRatio === dimensions.pixelRatio) return layoutChanged;
       lastDimensions = dimensions;
       viewport.setDimensions(dimensions);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      if (cssChanged) {
+        camera.aspect = width / height;
+        camera.updateProjectionMatrix();
+        setSize({ width, height });
+      }
       editorRef.current?.resize(dimensions);
-      setSize({ width, height });
-      invalidate();
+      dirty = true;
       return layoutChanged;
     };
 
     // Orbit damping can move the live camera below its redraw threshold.
     // Both pickers must use the pose that produced the displayed pixels.
     const displayedCamera = new THREE.PerspectiveCamera();
-    let displayed: { frame: ViewportFrame; orientation: THREE.QuaternionTuple; gpu: boolean; preference: RendererPreference; revision: number } | undefined;
+    let displayed: { frame: ViewportFrame; orientation: THREE.QuaternionTuple; gpu: boolean; preference: RendererPreference; revision: number;
+      size: { width: number; height: number } } | undefined;
     let lastPick: (ProjectScope & { pixel: [number, number]; hit: StudioHit | null }) | undefined;
     let revision = 0;
     let lastTerrain: TerrainPresentation | undefined;
@@ -1546,7 +1571,9 @@ export function Viewport3D({ preference, onBackend }: {
       if (event.type === "keyup") {
         if (flyKeys.delete(key)) finishCameraMove();
       } else if (flyModeRef.current && !isEditable(event.target) && FLY_KEYS.has(key)) {
+        if (!flyKeys.size) lastTick = performance.now();
         flyKeys.add(key);
+        scheduleFrame();
         event.preventDefault();
       }
     };
@@ -1575,6 +1602,7 @@ export function Viewport3D({ preference, onBackend }: {
       const pinch = event.ctrlKey && !controlHeld ? 10 : 1;
       if (freeCamera.dolly(event.deltaY * unit * pinch)) {
         navigationChanged = true;
+        scheduleFrame();
         finishCameraMove();
       }
     };
@@ -1660,6 +1688,7 @@ export function Viewport3D({ preference, onBackend }: {
       const overViewport = inputSurface(event);
       updateHover(event, overViewport);
       if (transformHandles.active) { transformHandles.move(event); return; }
+      if (orbitPointers.has(event.pointerId)) scheduleFrame();
       if (!drag && !event.buttons) transformHandles.hover(overViewport ? event : undefined);
       const press = pressRef.current;
       if (press?.id === event.pointerId &&
@@ -1672,8 +1701,10 @@ export function Viewport3D({ preference, onBackend }: {
           flyAngles.y -= dx * 0.0032;
           flyAngles.x = THREE.MathUtils.clamp(flyAngles.x - dy * 0.0032, -1.55, 1.55);
           lookPending = true;
-        } else if (drag.kind !== "look" && hostNavigates() && freeCamera.drag(drag.kind, dx, dy, container.clientHeight)) {
-          navigationChanged = true;
+          scheduleFrame();
+        } else if (drag.kind !== "look" && hostNavigates()) {
+          if (freeCamera.drag(drag.kind, dx, dy, container.clientHeight)) navigationChanged = true;
+          if (navigationChanged || freeCamera.damping) scheduleFrame();
         }
         drag.x = event.clientX;
         drag.y = event.clientY;
@@ -1701,7 +1732,7 @@ export function Viewport3D({ preference, onBackend }: {
       if (!presentation || !frame || !dimensions) return;
       const surface = presentation.gpu ? terrainCanvas : canvas;
       const rect = surface.getBoundingClientRect();
-      const pixel = canvasPixel(event.clientX, event.clientY, rect, dimensions);
+      const pixel = canvasPixel(event.clientX, event.clientY, rect, presentation.size);
       const runtime = runtimeRef.current;
       const gpuOwner = lastTerrain?.submitted ? lastTerrain.owner : undefined;
       const current = () => {
@@ -1716,20 +1747,22 @@ export function Viewport3D({ preference, onBackend }: {
       if (!pixel || !current()) return;
 
       const pick = presentation.gpu ? terrainViewport.pick(frame, pixel) : undefined;
-      const editorPixel = runtimeRef.current && canvasPixel(event.clientX, event.clientY, canvas.getBoundingClientRect(), dimensions);
+      const gl = runtime?.renderer.getContext();
+      const editorSize = gl && { ...dimensions, width: gl.drawingBufferWidth, height: gl.drawingBufferHeight };
+      const editorPixel = editorSize && canvasPixel(event.clientX, event.clientY, canvas.getBoundingClientRect(), editorSize);
       const additive = event.shiftKey || event.ctrlKey || event.metaKey;
       const selectedIds = async () => {
         const gpu = await pick;
         if (!current() || (presentation.gpu && !gpu)) return;
         const owned = gpu?.visibleIds ?? [];
-        const hit = runtime && editorPixel ? pickEditor(displayedCamera, dimensions, editorPixel, frame.objects, runtime.objects,
+        const hit = runtime && editorSize && editorPixel ? pickEditor(displayedCamera, editorSize, editorPixel, frame.objects, runtime.objects,
           owned, gpu?.revision ?? presentation.revision, {
             pointSizeRange: runtime.pointSizeRange, maxLineWidth: runtime.maxLineWidth,
             gpuHit: gpu?.hit,
-            rasterDepths: candidates => editorRasterDepths(runtime, displayedCamera, dimensions, editorPixel, candidates),
+            rasterDepths: candidates => editorRasterDepths(runtime, displayedCamera, editorSize, editorPixel, candidates),
             primitiveVisible: (object, offset, instanceId) => editorPrimitiveVisible(runtime.renderer, runtime.depthBits, displayedCamera,
-              dimensions, editorPixel, object, offset, instanceId),
-            resolveDepth: candidates => editorDepthWinner(runtime, displayedCamera, dimensions, editorPixel, candidates, owned),
+              editorSize, editorPixel, object, offset, instanceId),
+            resolveDepth: candidates => editorDepthWinner(runtime, displayedCamera, editorSize, editorPixel, candidates, owned),
           })
           : gpu?.hit ?? null;
         if (import.meta.env.DEV) lastPick = { pixel, hit, projectId: frame.projectId, projectGeneration: frame.projectGeneration };
@@ -1755,6 +1788,32 @@ export function Viewport3D({ preference, onBackend }: {
     grip.addEventListener("lostpointercapture", captureLost);
     window.addEventListener("keydown", cancelOnEscape, true);
 
+    const updateAnchors = (presented: TerrainPresentation | undefined, drawCamera: THREE.PerspectiveCamera) => {
+      transformHandles.refresh();
+      const mapGrid = presented?.submitted ? terrainViewport.mapGridView(terrainSurface.getBoundingClientRect()) : undefined;
+      if (mapGrid?.rulers !== rulerSource) {
+        gridLabels?.dispose();
+        rulerSource = mapGrid?.rulers;
+        gridLabels = rulerSource && new MapGridLabels(container, rulerSource);
+      }
+      if (mapGrid?.edges) gridLabels?.update(mapGrid.edges, mapGrid.cssWidth, mapGrid.cssHeight, mapGrid.project);
+      else gridLabels?.hide();
+      setMapGridInterval(presented ? mapGrid?.interval ?? null : mapGridRef.current?.interval ?? null);
+      const labelLayer = labelLayerRef.current;
+      if (!labelLayer) return;
+      const terrain = mapRef.current?.terrain;
+      const anchors = anchorsRef.current;
+      let labelView: LabelView | undefined;
+      if (viewport.current.settings.mode !== "rendered" && anchors.length && terrain &&
+          viewport.current.terrains.get(terrain.request.objectId) === terrain) {
+        const runtime = runtimeRef.current;
+        labelView = terrainViewport.labelView(terrain);
+        if (!labelView && !presented && runtime) labelView = editorLabelView(runtime, terrain, drawCamera, canvas.getBoundingClientRect());
+      }
+      labelLayer.style.display = labelView ? "" : "none";
+      if (labelView) projectLabels(anchors, labelDivsRef.current, labelView, labelLayer.getBoundingClientRect());
+    };
+
     const drawFrame = () => {
       // A display scale change can leave the CSS box unchanged.
       const dpr = window.devicePixelRatio;
@@ -1779,7 +1838,10 @@ export function Viewport3D({ preference, onBackend }: {
         }
         if (redrawSelection && displayed) editor?.present(lastTerrain, lastPreviewError, displayedCamera);
         // CSS can remap the existing pixels without resizing or submitting a new buffer.
-        if (layoutChanged && pointer && hoverTimer === undefined) sampleHover();
+        if (layoutChanged && displayed) {
+          updateAnchors(lastTerrain, displayedCamera);
+          if (pointer && hoverTimer === undefined) sampleHover();
+        }
         return;
       }
       dirty = false;
@@ -1801,7 +1863,6 @@ export function Viewport3D({ preference, onBackend }: {
       // The standalone renderer consumes pose arrays. Refresh the pan basis
       // on submission, as three.js does when it renders the Field camera.
       if (!editor && presented?.submitted) camera.updateMatrix();
-      transformHandles.refresh();
       try {
         editor?.present(presented, previewError);
       } catch (error) {
@@ -1812,34 +1873,16 @@ export function Viewport3D({ preference, onBackend }: {
       }
       lastTerrain = presented;
       lastPreviewError = previewError;
-      const mapGrid = presented?.submitted ? terrainViewport.mapGridView() : undefined;
-      if (mapGrid?.rulers !== rulerSource) {
-        gridLabels?.dispose();
-        rulerSource = mapGrid?.rulers;
-        gridLabels = rulerSource && new MapGridLabels(container, rulerSource);
-      }
-      if (mapGrid?.edges) gridLabels?.update(mapGrid.edges, mapGrid.cssWidth, mapGrid.cssHeight, mapGrid.project);
-      else gridLabels?.hide();
-      setMapGridInterval(presented ? mapGrid?.interval ?? null : mapGridRef.current?.interval ?? null);
-      const labelLayer = labelLayerRef.current;
-      if (labelLayer) {
-        const terrain = mapRef.current?.terrain;
-        const anchors = anchorsRef.current;
-        let labelView: LabelView | undefined;
-        if (viewport.current.settings.mode !== "rendered" && anchors.length && terrain &&
-            viewport.current.terrains.get(terrain.request.objectId) === terrain) {
-          labelView = terrainViewport.labelView(terrain);
-          if (!labelView && !presented && runtime) labelView = editorLabelView(runtime, terrain, camera, container);
-        }
-        labelLayer.style.display = labelView ? "" : "none";
-        if (labelView) projectLabels(anchors, labelDivsRef.current, labelView);
-      }
+      updateAnchors(presented, camera);
       if (pointer && (displayed?.gpu !== !!presented?.submitted || !hoverFrameCurrent())) clearHover();
       const viewChanged = pointer && (layoutChanged || displayed?.frame.dimensions !== viewport.current.dimensions ||
         !displayedCamera.position.equals(camera.position) || !displayedCamera.quaternion.equals(camera.quaternion) ||
         !displayedCamera.projectionMatrix.equals(camera.projectionMatrix));
-      displayed = presented?.submitted || editor
-        ? { frame: viewport.current, orientation: quaternion, gpu: !!presented?.submitted, preference: preferenceRef.current, revision: ++revision } : undefined;
+      const gl = runtime?.renderer.getContext();
+      const size = presented?.submitted ? { width: presented.width, height: presented.height }
+        : gl && { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight };
+      displayed = size ? { frame: viewport.current, orientation: quaternion, gpu: !!presented?.submitted,
+        preference: preferenceRef.current, revision: ++revision, size } : undefined;
       if (displayed) {
         displayedCamera.copy(camera, false);
         // A stationary pointer sees the newly presented view. A pending sample
@@ -1960,12 +2003,13 @@ export function Viewport3D({ preference, onBackend }: {
         camera.up.set(0, 1, 0);
         if (runtimeRef.current) runtimeRef.current.orbit.enabled = true;
         navigationChanged = true;
+        scheduleFrame();
         finishCameraMove();
       },
     };
     let lastTick = performance.now();
     const tick = (now: number) => {
-      animation = requestAnimationFrame(tick);
+      animation = undefined;
       const dt = THREE.MathUtils.clamp((now - lastTick) / 1000, 0, 0.1);
       lastTick = now;
       if (hostNavigates() && freeCamera.update()) navigationChanged = true;
@@ -1989,6 +2033,7 @@ export function Viewport3D({ preference, onBackend }: {
       if (takeLens && navigationChanged) applyLens(takeLens);
       drawFrame();
       if (finishLook) finishCameraMove();
+      if ((hostNavigates() && freeCamera.damping) || (owner === "fly" && flyKeys.size)) scheduleFrame();
     };
     if (import.meta.env.DEV) {
       Object.assign(window, { forge3dViewportDiagnostics: () => ({ terrainViewport, transformRig: transformHandles.diagnosticRig, runtime: runtimeRef.current,
@@ -2005,7 +2050,7 @@ export function Viewport3D({ preference, onBackend }: {
         },
         queryTerrain: (x: number, z: number) => terrainViewport.queryTerrain(viewport.current, x, z) }) });
     }
-    animation = requestAnimationFrame(tick);
+    scheduleFrame();
     return () => {
       mounted = false;
       endDrag();
@@ -2030,10 +2075,14 @@ export function Viewport3D({ preference, onBackend }: {
       container.ownerDocument.removeEventListener("pointermove", pointerMove, true);
       container.removeEventListener("pointerup", pointerUp);
       container.removeEventListener("pointercancel", pointerCancel);
-      cancelAnimationFrame(animation);
+      if (animation !== undefined) cancelAnimationFrame(animation);
       observer.disconnect();
+      window.removeEventListener("resize", layoutChanged);
+      resolution?.removeEventListener("change", scheduleFrame);
+      window.clearInterval(dprMonitor);
       navigationRef.current = null;
       hostSyncRef.current = null;
+      scheduleFrameRef.current = null;
       cameraRef.current = null;
       viewStore.resolve = null;
       viewStore.cameraTransform = null;
@@ -2160,6 +2209,7 @@ export function Viewport3D({ preference, onBackend }: {
     scene.add(overlay);
 
     const gl = renderer.getContext();
+    let needsRender = true;
     const runtime: Runtime = {
       pointSizeRange: gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE),
       maxLineWidth: gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)[1],
@@ -2184,7 +2234,11 @@ export function Viewport3D({ preference, onBackend }: {
       shadowKey: "",
       glStep: 0,
       glProbed: false,
-      needsRender: true,
+      get needsRender() { return needsRender; },
+      set needsRender(value) {
+        needsRender = value;
+        if (value && runtimeRef.current === this) scheduleFrameRef.current?.();
+      },
       selectionNeedsRender: false,
     };
     runtimeRef.current = runtime;
@@ -2268,8 +2322,18 @@ export function Viewport3D({ preference, onBackend }: {
       return min + hit.object.worldToLocal(hit.point.clone()).y / scale;
     };
 
+    const orbitEye = new THREE.Vector3(), orbitPivot = new THREE.Vector3();
     const update = () => {
-      const moved = orbit.enabled && !orbitAwaitingGesture.current && !gizmo.dragging && orbit.update();
+      let moved = false;
+      if (orbit.enabled && !orbitAwaitingGesture.current && !gizmo.dragging) {
+        orbitEye.copy(camera.position);
+        orbitPivot.copy(orbit.target);
+        moved = orbit.update();
+        // OrbitControls can still accumulate motion below its change threshold.
+        if (orbitEye.distanceToSquared(camera.position) + orbitPivot.distanceToSquared(orbit.target) > 1e-18) {
+          scheduleFrameRef.current?.();
+        }
+      }
       runtime.overlay.visible = viewportModeRef.current !== "rendered" && viewport.current.terrains.size > 0;
       const surfaceId = runtime.overlay.visible && runtime.overlay.children.length > 0 && mapRef.current?.terrain.request.objectId;
       const terrainGroup = surfaceId ? runtime.objects.get(surfaceId) : undefined;
@@ -2720,6 +2784,7 @@ export function Viewport3D({ preference, onBackend }: {
 
   useEffect(() => {
     const runtime = runtimeRef.current;
+    scheduleFrameRef.current?.();
     if (!runtime || !project) return;
     const activeCameraId = viewportCameraObject(project.scene)?.id;
     // Selection boxes follow their objects every tick (playback moves them at
