@@ -163,8 +163,9 @@ export class ViewportTransform {
     if (beforeDraw && target && !cube && !this.canvas.hidden) return;
     if (this.drag && !visible) this.cancel();
     const rect = this.canvas.getBoundingClientRect();
-    const offsetX = (this.canvas.clientWidth - rect.width) / 2;
-    const offsetY = (this.canvas.clientHeight - rect.height) / 2;
+    const layout = this.canvas.parentElement!.getBoundingClientRect();
+    const offsetX = rect.left - layout.left;
+    const offsetY = rect.top - layout.top;
     const line = target?.tool === "move" && target.space === "world" && cube?.axis && projectedHandle(cube, rect);
     const handle = this.grip.parentElement!;
     handle.hidden = !line && !this.drag;

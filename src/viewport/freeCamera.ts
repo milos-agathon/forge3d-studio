@@ -56,6 +56,10 @@ export class FreeCamera {
     this.pan.set(0, 0, 0);
   }
 
+  get damping() {
+    return this.theta !== 0 || this.phi !== 0 || this.pan.lengthSq() !== 0;
+  }
+
   drag(kind: CameraDrag, dx: number, dy: number, cssHeight: number) {
     if (cssHeight <= 0) return false;
     if (kind === "dolly") return this.dolly(dy);
@@ -79,7 +83,7 @@ export class FreeCamera {
   }
 
   update(scale = 1) {
-    if (scale === 1 && !this.theta && !this.phi && this.pan.lengthSq() === 0) return false;
+    if (scale === 1 && !this.damping) return false;
     const sphere = this.spherical.setFromVector3(this.offset.subVectors(this.camera.position, this.target));
     sphere.theta += this.theta * DAMPING;
     sphere.phi += this.phi * DAMPING;
