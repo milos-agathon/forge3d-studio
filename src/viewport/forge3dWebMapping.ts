@@ -5,7 +5,7 @@ import type { SceneObject, TerrainPreview, ViewportMode } from "../bridge/types"
 import { rampColor, type RampStop } from "./colormap.ts";
 import { TERRAIN_VIEW_SIZE } from "./viewMath.ts";
 
-export type RendererPreference = "auto" | "forge3d-web" | "three";
+export type RendererPreference = "auto" | "forge3d-web" | "three" | "compatibility";
 export type Triple = [number, number, number];
 export interface UniformTransform {
   translation: Triple;
@@ -31,6 +31,7 @@ export interface BackendState {
 export function chooseViewportBackend(s: BackendState) {
   const three = (reason: string) => ({ backend: "three" as const, reason });
   if (s.mode === "rendered") return { backend: "native" as const, reason: "Rendered mode" };
+  if (s.preference === "compatibility") return { backend: "compatibility" as const, reason: "View menu override" };
   if (s.preference === "three") return three("View menu override");
   if (!s.gpu) return three("WebGPU unavailable");
   if (s.terrainCount > 1) return three("Multiple visible terrains");

@@ -29,7 +29,7 @@ const PRIMITIVES: Array<{ shape: PrimitiveShape; label: string }> = [
 ];
 
 /** Tool strip floating over the viewport: the Blender-style tool palette. */
-export function ViewportToolbar({ onRender }: { onRender: () => void }) {
+export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void; onFitScene?: () => void }) {
   const {
     state,
     actions,
@@ -65,7 +65,7 @@ export function ViewportToolbar({ onRender }: { onRender: () => void }) {
   const mode = state?.project.viewport.mode ?? "solid";
   const selection = state?.project.selection ?? [];
   const hasSelection = selection.length > 0;
-  const canTransform = hasSelection;
+  const canTransform = hasSelection && !onFitScene;
 
   return (
     <div className="viewport-toolbar">
@@ -77,6 +77,7 @@ export function ViewportToolbar({ onRender }: { onRender: () => void }) {
             className={`tool-button ${tool === value ? "is-active" : ""}`}
             title={`${label} (${key})`}
             aria-pressed={tool === value}
+            disabled={!!onFitScene}
             onClick={() => setTool(value)}
           >
             <Icon size={15} />
@@ -108,6 +109,11 @@ export function ViewportToolbar({ onRender }: { onRender: () => void }) {
       </div>
 
       <span className="toolbar-divider" />
+
+      {onFitScene && (
+        <button type="button" className="tool-button tool-button--wide" disabled={cameraView || flyMode}
+          onClick={onFitScene}>Fit scene</button>
+      )}
 
       <div className="toolbar-group">
         <div className="add-menu" ref={addRef}>

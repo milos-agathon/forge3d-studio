@@ -27,10 +27,19 @@ export default function App() {
   const [rendererPreference, setRendererPreference] = useState<RendererPreference>(() => {
     try {
       const saved = localStorage.getItem("studio.viewport.renderer");
-      if (saved === "three" || saved === "forge3d-web") return saved;
+      if (saved === "three" || saved === "forge3d-web" || saved === "compatibility") return saved;
     } catch { /* Storage may be disabled. */ }
     return "auto";
   });
+  const [compatibilityFallback, setCompatibilityFallback] = useState(() => {
+    try { return localStorage.getItem("studio.viewport.compatibilityFallback") === "1"; }
+    catch { return false; }
+  });
+  const chooseCompatibilityFallback = (enabled: boolean) => {
+    setCompatibilityFallback(enabled);
+    try { localStorage.setItem("studio.viewport.compatibilityFallback", enabled ? "1" : "0"); }
+    catch { /* Session preference still applies. */ }
+  };
   const [rendererStatus, setRendererStatus] = useState("");
   const [webGpuRetry, setWebGpuRetry] = useState(0);
   const chooseRenderer = (value: RendererPreference) => {
@@ -38,7 +47,7 @@ export default function App() {
     try { localStorage.setItem("studio.viewport.renderer", value); } catch { /* Session preference still applies. */ }
   };
   const retryWebGpu = () => {
-    if (rendererPreference === "three") chooseRenderer("forge3d-web");
+    if (rendererPreference === "three" || rendererPreference === "compatibility") chooseRenderer("forge3d-web");
     setWebGpuRetry(retry => retry + 1);
   };
   const cartography = workspace === "cartography";
@@ -52,6 +61,7 @@ export default function App() {
   return (
     <div className="app">
       <TopBar workspace={workspace} onWorkspace={setWorkspace} renderer={rendererPreference} onRenderer={chooseRenderer}
+        compatibilityFallback={compatibilityFallback} onCompatibilityFallback={chooseCompatibilityFallback}
         onRetryWebGpu={retryWebGpu} />
 
       <main
@@ -68,11 +78,14 @@ export default function App() {
               <RecoveryBanner dismissed={recoveryDismissed} onDismiss={dismissRecovery} />
               {compatibility && (
                 <div className="terrain-compatibility" role="status" data-terrain-compatibility={compatibility.reason}>
-                  <span>{terrainCompatibilityMessages[compatibility.reason].notice}
+                  <span>{rendererPreference === "compatibility" || (compatibilityFallback && rendererPreference !== "three")
+                    ? terrainCompatibilityMessages[compatibility.reason].notice.replace("three.js compatibility mode", "compatibility mode")
+                    : terrainCompatibilityMessages[compatibility.reason].notice}
                     {compatibility.saveRequiresCopy && " Use Save As to preserve the original file."}</span>
                 </div>
               )}
-              <Viewport3D preference={rendererPreference} webGpuRetry={webGpuRetry} onBackend={setRendererStatus} />
+              <Viewport3D preference={rendererPreference} compatibilityFallback={compatibilityFallback}
+                webGpuRetry={webGpuRetry} onBackend={setRendererStatus} />
               <RenderQueue />
             </section>
             {sidebarOpen && (

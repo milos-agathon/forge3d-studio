@@ -118,21 +118,29 @@ export function modellingGridVisible({ settings, objects }: ViewportFrame) {
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,
-  device: Pick<BackendState, "gpu" | "failure"> & { failedTerrains?: ReadonlyMap<string, string> }) {
-  const { failedTerrains, ...capabilities } = device;
+  device: Pick<BackendState, "gpu" | "failure"> & {
+    compatibilityFallback?: boolean;
+    failedTerrains?: ReadonlyMap<string, string>;
+  }) {
+  const { failedTerrains, compatibilityFallback, ...capabilities } = device;
   const visible = frame.objects.filter(object => object.visible && object.kind.type === "terrain");
   const terrains = visible.filter(object => !failedTerrains?.has(object.id));
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
   const { mode, sunShadows, shadowResolution } = frame.settings;
+  const fallback = preference === "compatibility" || (compatibilityFallback && preference !== "three")
+    ? "compatibility" as const : "three" as const;
   if (frame.terrainCompatibility && mode !== "rendered") {
-    return { backend: "three" as const, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
+    return { backend: fallback, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
       object, terrain, objects: [] };
   }
   const choice = chooseViewportBackend({ ...capabilities, preference, mode,
     terrainCount: terrains.length,
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale) });
-  if (choice.backend !== "forge3d-web") return { ...choice, object, terrain, objects: [] as ViewportObject[] };
+  if (choice.backend !== "forge3d-web") return {
+    ...choice, backend: choice.backend === "three" ? fallback : choice.backend,
+    object, terrain, objects: [] as ViewportObject[],
+  };
   if (sunShadows && (shadowResolution < 256 || shadowResolution > 4096 || (shadowResolution & (shadowResolution - 1)))) {
     return { backend: "three" as const, reason: "Shadow map size requires three.js", object, terrain, objects: [] as ViewportObject[] };
   }

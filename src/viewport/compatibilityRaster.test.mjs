@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { compatibilityBounds, compatibilityFit, compatibilityProjection, drawCompatibilityFrame } from "./compatibilityRaster.ts";
+
+const camera = { eye: [0, 0, 5], aim: { orbitTarget: [0, 0, 0] }, up: [0, 1, 0], fovYDegrees: 45, near: 0.1, far: 50 };
+const size = { width: 120, height: 100, cssWidth: 120, cssHeight: 100, pixelRatio: 1 };
+const amount = size.width * size.height;
+const lighting = { solid: false, exposure: 1, sky: { width: 1, height: 1, data: Float32Array.of(1, 1, 1, 1) },
+  backdropIntensity: 0, ambientIntensity: 1, sun: null, sunShadows: false, terrainShadows: false, shadowResolution: 128 };
+const triangle = (positions, colour) => ({ geometry: { positions: Float64Array.from(positions) },
+  material: { colour, unlit: true, doubleSided: true } });
+const buffer = () => ({ ...size, data: new Uint8ClampedArray(amount * 4) });
+
+test("the nearer face occludes the farther face in either submission order", () => {
+  const front = triangle([-1, -1, 1, 1, -1, 1, 0, 1, 1], [1, 0, 1, 1]);
+  const back = triangle([-1, -1, 0, 1, -1, 0, 0, 1, 0], [1, 1, 0, 1]);
+  const a = buffer(), b = buffer();
+  drawCompatibilityFrame(a, new Float32Array(amount), camera, [front, back], lighting);
+  drawCompatibilityFrame(b, new Float32Array(amount), camera, [back, front], lighting);
+  assert.deepEqual(a.data, b.data);
+  const offset = (Math.floor(size.height / 2) * size.width + Math.floor(size.width / 2)) * 4;
+  assert.ok(a.data[offset] > 170 && a.data[offset + 1] === 0 && a.data[offset + 2] > 170);
+});
+
+test("a face crossing the near plane keeps its clipped visible area", () => {
+  const image = buffer();
+  const mesh = triangle([-0.5, -0.5, 4, 0.5, -0.5, 4, 0, 0.3, 5.2], [0, 1, 0, 1]);
+  drawCompatibilityFrame(image, new Float32Array(amount), camera, [mesh], lighting);
+  assert.ok(image.data.some((value, offset) => offset % 4 === 1 && value > 170));
+});
+
+test("fit uses the narrow side of a portrait viewport", () => {
+  const surfaces = [triangle([-4, -2, 0, 2, 4, 1, 3, 1, -3], [1, 0, 0, 1])];
+  const bounds = compatibilityBounds(surfaces);
+  const portrait = { ...size, width: 42, cssWidth: 42 };
+  const fit = compatibilityFit(bounds, camera, portrait);
+  const projection = compatibilityProjection({ ...camera, eye: fit.eye, aim: { orbitTarget: fit.target } },
+    portrait.width, portrait.height);
+  for (const x of [bounds.min[0], bounds.max[0]]) for (const y of [bounds.min[1], bounds.max[1]]) {
+    for (const z of [bounds.min[2], bounds.max[2]]) {
+      const pixel = projection.project([x, y, z]);
+      assert.ok(pixel && pixel.x > 0 && pixel.x < portrait.width && pixel.y > 0 && pixel.y < portrait.height);
+    }
+  }
+});

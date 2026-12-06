@@ -8,7 +8,8 @@ import { attachTrace, invoke } from "./page.mjs";
 
 export const releaseProbe = "window.vpReleaseViewport";
 
-export async function desktopRelease({ root, field, out, report, values, role, blockWebgl = role === "candidate", rejectWebGpu = false }, run) {
+export async function desktopRelease({ root, field, out, report, values, role, blockWebgl = role === "candidate", rejectWebGpu = false,
+  beforeReload }, run) {
   const option = role === "field" ? "field-shell" : "shell";
   assert.ok(values[option], `Pass the packaged release executable with --${option}`);
   const shell = resolve(values[option]);
@@ -18,6 +19,7 @@ export async function desktopRelease({ root, field, out, report, values, role, b
   let trace;
   try {
     trace = await attachTrace(cdp, { blockWebgl, rejectWebGpu, packaged: true });
+    await beforeReload?.(cdp);
     await cdp.send("Page.bringToFront");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.send("Page.reload", { ignoreCache: true });
