@@ -66,7 +66,7 @@ test("a slow viewport pick and a later tree gesture compose in input order", asy
       calls.push(ids);
       return {...a, sessionId, selectionOrder, snapshotSequence:calls.length, project:{...a.project,selection:ids}};
     };
-    const viewport = snapshots.select(a.sessionId, { pick:pick.promise, isCurrent:() => true }, false, send);
+    const viewport = snapshots.select(a.sessionId, { displayed: a, pick:pick.promise, isCurrent:() => true }, false, send);
     await snapshots.select(a.sessionId, ["terrain"], toggle, send);
     assert.deepEqual(published.at(-1).project.selection, ["terrain"]);
     pick.resolve(["cube"]);
@@ -79,7 +79,7 @@ test("a slow viewport pick and a later tree gesture compose in input order", asy
 test("a rejected tree replacement leaves a pending viewport gesture eligible", async () => {
   const { snapshots, published } = start();
   const pick = Promise.withResolvers(), write = Promise.withResolvers();
-  const viewport = snapshots.select(a.sessionId, { pick:pick.promise, isCurrent:() => true }, false, async (ids, sessionId, selectionOrder) =>
+  const viewport = snapshots.select(a.sessionId, { displayed: a, pick:pick.promise, isCurrent:() => true }, false, async (ids, sessionId, selectionOrder) =>
     ({...a, sessionId, selectionOrder, snapshotSequence:1, project:{...a.project, selection:ids}}));
   const tree = snapshots.select(a.sessionId, ["missing"], false, () => write.promise);
   pick.resolve(["cube"]);
@@ -94,7 +94,7 @@ test("a scene change retires a hit waiting for a later replacement to settle", a
   const { snapshots } = start();
   const pick = Promise.withResolvers(), replacement = Promise.withResolvers();
   let current = true, sends = 0;
-  const older = snapshots.select(a.sessionId, {pick:pick.promise,isCurrent:() => current}, false, () => sends++);
+  const older = snapshots.select(a.sessionId, { displayed: a, pick:pick.promise, isCurrent:() => current }, false, () => sends++);
   const newer = snapshots.select(a.sessionId, ["missing"], false, () => replacement.promise);
   pick.resolve(["cube"]);
   await Promise.resolve();
@@ -102,6 +102,43 @@ test("a scene change retires a hit waiting for a later replacement to settle", a
   replacement.reject(new Error("object removed"));
   await assert.rejects(newer, /object removed/);
   await older;
+  assert.equal(sends, 0);
+});
+
+test("a pick queued behind history applies only to the project revision that was displayed", async () => {
+  const { snapshots, request, published } = start();
+  const edit = Promise.withResolvers();
+  const pendingEdit = snapshots.orderHistory(a.sessionId, () => request(() => edit.promise));
+  const calls = [];
+  const send = async (ids, sessionId, selectionOrder, revision) => {
+    calls.push({ ids, revision });
+    const live = published.at(-1);
+    return { ...live, sessionId, selectionOrder, snapshotSequence: live.snapshotSequence + 1,
+      project: { ...live.project, selection: ids } };
+  };
+  const oldPick = snapshots.select(a.sessionId,
+    { displayed: a, pick: Promise.resolve(["cube"]), isCurrent: () => true }, false, send);
+  const edited = { ...a, revision: 1, snapshotSequence: 1 };
+  edit.resolve(edited);
+  await Promise.all([pendingEdit, oldPick]);
+  assert.deepEqual(calls, []);
+  await snapshots.select(a.sessionId,
+    { displayed: edited, pick: Promise.resolve(["cube"]), isCurrent: () => true }, false, send);
+  assert.deepEqual(calls, [{ ids: ["cube"], revision: 1 }]);
+});
+
+test("a playhead reply retires a pick from the prior scene at the same edit revision", async () => {
+  const { snapshots, request } = start();
+  const pick = Promise.withResolvers();
+  let sends = 0;
+  const select = snapshots.select(a.sessionId, { displayed: a, pick: pick.promise, isCurrent: () => true },
+    false, () => sends++);
+  const sought = structuredClone(a);
+  sought.snapshotSequence++;
+  sought.project.scene.objects[0].transform = { translation: { x: 2, y: 0, z: 0 } };
+  await request(async () => sought);
+  pick.resolve(["cube"]);
+  await select;
   assert.equal(sends, 0);
 });
 

@@ -21,6 +21,7 @@ import { bridge } from "../bridge/env";
 import type {
   CameraObject,
   SceneObject,
+  SessionState,
   Transform,
   ViewportMode,
 } from "../bridge/types";
@@ -309,6 +310,10 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     recordingCameraId,
     setCameraView,
   } = useSession();
+  const stateRef = useRef(state);
+  // Keep the session revision used by drawing and input in step with the
+  // committed viewport state, including during a concurrent React render.
+  useLayoutEffect(() => { stateRef.current = state; }, [state]);
   const project = state?.project;
   const terrainCompatibility = state?.terrainCompatibility?.reason;
   const selection = useRef(project?.selection ?? []);
@@ -843,7 +848,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     const displayedCamera = new THREE.PerspectiveCamera();
     let displayed: { frame: ViewportFrame; orientation: THREE.QuaternionTuple; owner: CameraOwner;
       surface: HTMLCanvasElement; preference: RendererPreference; revision: number;
-      size: { width: number; height: number } } | undefined;
+      size: { width: number; height: number }; session: SessionState } | undefined;
     let lastPick: (ProjectScope & { pixel: [number, number]; hit: StudioHit | null }) | undefined;
     let revision = 0;
     let lastTerrain: TerrainPresentation | undefined;
@@ -1112,7 +1117,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         if (import.meta.env.DEV) lastPick = { pixel, hit, projectId: frame.projectId, projectGeneration: frame.projectGeneration };
         return hit ? [hit.id] : additive ? undefined : [];
       };
-      void actionsRef.current.select({ pick: selectedIds(), isCurrent: current }, additive);
+      void actionsRef.current.select({ displayed: presentation.session, pick: selectedIds(), isCurrent: current }, additive);
     };
     container.addEventListener("pointerenter", pointerEnter, true);
     container.addEventListener("pointerleave", clearHover);
@@ -1159,8 +1164,9 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     const recordDisplay = (surface: HTMLCanvasElement | undefined, size: { width: number; height: number } | undefined,
       presented?: TerrainPresentation) => {
       lastTerrain = presented;
-      displayed = surface && size ? { frame: viewport.current, orientation: camera.quaternion.toArray(), owner, surface,
-        preference: preferenceRef.current, revision: ++revision, size } : undefined;
+      const session = stateRef.current;
+      displayed = surface && size && session ? { frame: viewport.current, orientation: camera.quaternion.toArray(), owner, surface,
+        preference: preferenceRef.current, revision: ++revision, size, session } : undefined;
       if (displayed) displayedCamera.copy(camera, false);
       updateAnchors(presented, camera);
       if (pointer && hoverTimer === undefined) sampleHover();
@@ -2340,8 +2346,6 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
   requestSizeRef.current = requestSize;
   const sizeRef = useRef(size);
   sizeRef.current = size;
-  const stateRef = useRef(state);
-  stateRef.current = state;
 
   /**
    * Store the current viewport view as the scene's active camera, so the

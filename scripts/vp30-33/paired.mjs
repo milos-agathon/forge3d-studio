@@ -26,7 +26,7 @@ const png = async (path, data) => {
   return sha256(bytes);
 };
 
-async function nativeVariants({ fixtures, out }) {
+export async function nativeVariants({ fixtures, out }) {
   const bryce = await structure(fixtures.bryce);
   bryce.name = "Bryce Canyon";
   Object.assign(bryce.render, { width: 960, height: 600 });
@@ -196,7 +196,7 @@ function compareCameras(actual, expected) {
 const renderMode = (cdp, name) => activate(cdp,
   `[...document.querySelectorAll('[aria-label="Viewport mode"] button')].find(button => button.textContent.trim() === ${JSON.stringify(name)})`);
 
-async function renderCall(cdp, start, command, frame) {
+export async function renderCall(cdp, start, command, frame) {
   const found = `releaseRenderCalls.slice(${start}).findLast(call => call.command === ${JSON.stringify(command)}${
     frame === undefined ? "" : ` && call.args.frame === ${frame}`})`;
   await until(cdp, `!!(${found})?.response || !!(${found})?.error`);
