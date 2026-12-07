@@ -3,7 +3,11 @@ import type { SessionState } from "../bridge/types";
 type ClosedSession = Pick<SessionState, "sessionId">;
 type SnapshotReply = SessionState | { state: SessionState };
 
-export type SelectionInput = string[] | { pick: Promise<string[] | undefined>; isCurrent: () => boolean };
+export type SelectionInput = string[] | {
+  displayed: Pick<SessionState, "sessionId" | "revision" | "project">;
+  pick: Promise<string[] | undefined>;
+  isCurrent: () => boolean;
+};
 
 interface SelectionGesture {
   toggle: boolean;
@@ -89,6 +93,15 @@ export class SessionSnapshots {
     if (this.historyTail) await this.historyTail;
     if (!this.owns(sessionId) || !this.snapshot) return;
     const { project, revision } = this.snapshot;
+    const currentPick = () => {
+      if (Array.isArray(input)) return true;
+      const { displayed } = input;
+      const snapshot = this.snapshot;
+      // History can advance before React displays its reply. A playhead
+      // update can also replace the scene without advancing the edit revision.
+      return snapshot?.sessionId === displayed.sessionId && snapshot.revision === displayed.revision &&
+        snapshot.project.scene === displayed.project.scene && input.isCurrent();
+    };
     // Reserve the gesture's place before a viewport hit waits for the GPU.
     if (!this.pendingSelections.length) this.selectionBase = new Set(project.selection);
     const order = ++this.selectionOrder;
@@ -106,7 +119,7 @@ export class SessionSnapshots {
         if (!replacing?.request) break;
         await replacing.request.catch(() => {});
       }
-      if (!Array.isArray(input) && (this.snapshot?.revision !== revision || !input.isCurrent())) return;
+      if (!currentPick()) return;
       gesture.ids = ids;
       const next = new Set(this.selectionBase);
       for (const intent of this.pendingSelections) applySelection(next, intent);
@@ -120,7 +133,7 @@ export class SessionSnapshots {
       await gesture.request;
     } catch (error) {
       gesture.write = undefined;
-      if (this.owns(sessionId) && (Array.isArray(input) || (this.snapshot?.revision === revision && input.isCurrent()))) throw error;
+      if (this.owns(sessionId) && currentPick()) throw error;
     } finally {
       gesture.request = undefined;
       const index = this.pendingSelections.indexOf(gesture);

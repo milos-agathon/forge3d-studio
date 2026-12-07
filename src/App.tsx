@@ -35,19 +35,25 @@ export default function App() {
     try { return localStorage.getItem("studio.viewport.compatibilityFallback") === "1"; }
     catch { return false; }
   });
+  const [retryUsesCompatibility, setRetryUsesCompatibility] = useState(false);
+  const preferCompatibilityFallback = compatibilityFallback || retryUsesCompatibility;
   const chooseCompatibilityFallback = (enabled: boolean) => {
+    setRetryUsesCompatibility(false);
     setCompatibilityFallback(enabled);
     try { localStorage.setItem("studio.viewport.compatibilityFallback", enabled ? "1" : "0"); }
     catch { /* Session preference still applies. */ }
   };
   const [rendererStatus, setRendererStatus] = useState("");
   const [webGpuRetry, setWebGpuRetry] = useState(0);
-  const chooseRenderer = (value: RendererPreference) => {
+  const chooseRenderer = (value: RendererPreference, fromCompatibility = false) => {
+    setRetryUsesCompatibility(fromCompatibility);
     setRendererPreference(value);
     try { localStorage.setItem("studio.viewport.renderer", value); } catch { /* Session preference still applies. */ }
   };
   const retryWebGpu = () => {
-    if (rendererPreference === "three" || rendererPreference === "compatibility") chooseRenderer("forge3d-web");
+    if (rendererPreference === "three" || rendererPreference === "compatibility") {
+      chooseRenderer("forge3d-web", rendererPreference === "compatibility");
+    }
     setWebGpuRetry(retry => retry + 1);
   };
   const cartography = workspace === "cartography";
@@ -78,13 +84,13 @@ export default function App() {
               <RecoveryBanner dismissed={recoveryDismissed} onDismiss={dismissRecovery} />
               {compatibility && (
                 <div className="terrain-compatibility" role="status" data-terrain-compatibility={compatibility.reason}>
-                  <span>{rendererPreference === "compatibility" || (compatibilityFallback && rendererPreference !== "three")
+                  <span>{rendererPreference === "compatibility" || (preferCompatibilityFallback && rendererPreference !== "three")
                     ? terrainCompatibilityMessages[compatibility.reason].notice.replace("three.js compatibility mode", "compatibility mode")
                     : terrainCompatibilityMessages[compatibility.reason].notice}
                     {compatibility.saveRequiresCopy && " Use Save As to preserve the original file."}</span>
                 </div>
               )}
-              <Viewport3D preference={rendererPreference} compatibilityFallback={compatibilityFallback}
+              <Viewport3D preference={rendererPreference} compatibilityFallback={preferCompatibilityFallback}
                 webGpuRetry={webGpuRetry} onBackend={setRendererStatus} />
               <RenderQueue />
             </section>

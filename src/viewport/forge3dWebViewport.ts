@@ -485,7 +485,7 @@ export class ForgeTerrainViewport {
 
   constructor(private canvas: HTMLCanvasElement, private skyPixels: RgbeImage, private invalidate: () => void,
     private onStatus: (value: string, problem?: string) => void,
-    private onDeviceLost: () => void,
+    private onPresentationInterrupted: () => void,
     private onAdmittedGrid: (source: ViewportTerrain, resolution: number, heights: Float32Array, owner: ViewportReadback) => void,
     private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void) {}
 
@@ -665,7 +665,7 @@ export class ForgeTerrainViewport {
   private retireLostDevice(reason: string) {
     if (!this.#web) return;
     this.release();
-    this.onDeviceLost();
+    this.onPresentationInterrupted();
     if (this.recovery) {
       this.failure = { reason: `WebGPU recovery failed · ${reason}` };
       this.recovery = undefined;
@@ -1563,6 +1563,7 @@ export class ForgeTerrainViewport {
       : { reason, inputs: drawInputs(view), strokes: view.mapStrokes, fills: view.mapFills };
     this.recovery = undefined;
     this.release();
+    this.onPresentationInterrupted();
     const { backend } = this.backend(view);
     if (backend === "three" || backend === "compatibility") this.fallback(view, backend, this.failure.reason);
     this.invalidate();
