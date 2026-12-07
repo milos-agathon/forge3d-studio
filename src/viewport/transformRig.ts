@@ -1,9 +1,20 @@
 import { Matrix4, Quaternion, Vector2, Vector3 } from "three";
+import type { Camera } from "@forge3d/web";
 import type { Tool, ToolSpace, Transform } from "../bridge/types";
-import type { ForgeTerrainViewport } from "./forge3dWebViewport";
+import type { Triple, worldXAxis } from "./forge3dWebMapping";
+import type { ViewportObject } from "./viewportState";
 import { moveLocal, nativeVector, orientation, rotationDegrees } from "./transformPrecision";
 
-export type DisplayedPose = NonNullable<ReturnType<ForgeTerrainViewport["displayedObject"]>>;
+export interface DisplayedPose {
+  object: Pick<ViewportObject, "rotationDeg" | "scale">;
+  parent: Matrix4;
+  axis: ReturnType<typeof worldXAxis>;
+  center: Triple;
+  camera: Pick<Camera, "position" | "forward" | "up" | "far" | "fovYDegrees" | "worldToScreen" | "screenRay">;
+  width: number;
+  height: number;
+  scale: number;
+}
 export type TransformTool = Exclude<Tool, "select">;
 type Axis = "X" | "Y" | "Z";
 export type Handle = Axis | "XY" | "XZ" | "YZ" | "XYZ" | "E" | "XYZE";

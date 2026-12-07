@@ -10,7 +10,7 @@ import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 
 import { FREE_VIEW_FOCUS_DISTANCE, FreeCamera, type CameraDrag } from "./freeCamera";
 import { compatibilityPrimitive, readCompatibilityImage, readCompatibilityModel, readViewportImage } from "./compatibilityAssets";
-import type { CompatibilityEditor, CompatibilityNavigation } from "./compatibilityEditor";
+import type { CompatibilityEditor } from "./compatibilityEditor";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation, type ViewportEnvironment } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, terrainGroundSpan, type RendererPreference } from "./forge3dWebMapping";
 import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
@@ -46,7 +46,7 @@ import {
   plateLayer,
   DEFAULT_POLYGON_COLOUR,
 } from "../state/cartography";
-import { lightingRig } from "./lighting";
+import { lightingRig, sceneSun } from "./lighting";
 import { TERRAIN_VIEW_SIZE } from "./viewMath";
 import {
   anchorWorld,
@@ -340,6 +340,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
   const navigationRef = useRef<{
     syncMode(recordCameraId: string | null): void;
     snap(axis: Axis | "north"): void;
+    fit(): void;
   } | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const runtimeRef = useRef<Runtime | null>(null);
@@ -348,7 +349,6 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
   const editorWantedRef = useRef(false);
   const editorErrorRef = useRef<string>(undefined);
   const compatibilityRef = useRef<CompatibilityEditor | null>(null);
-  const compatibilityNavigationRef = useRef<CompatibilityNavigation | null>(null);
   const compatibilityWantedRef = useRef(false);
   const compatibilityReadyRef = useRef(false);
   const compatibilityErrorRef = useRef<string>(undefined);
@@ -460,7 +460,6 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       setProblem(null);
       setBackendProblem(undefined);
       if (compatibilityRef.current) {
-        compatibilityRef.current.cancelNavigation();
         compatibilityRef.current.canvas.hidden = true;
         compatibilityReadyRef.current = false;
       }
@@ -595,7 +594,8 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       scheduleFrame();
     };
     scheduleFrameRef.current = scheduleFrame;
-    let owner: "orbit" | "fly" | "camera" = "orbit";
+    type CameraOwner = "orbit" | "fly" | "camera";
+    let owner: CameraOwner = "orbit";
     const cameraAxis = new THREE.Vector3();
     const readCamera = () => {
       const aim = owner !== "orbit"
@@ -644,36 +644,49 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         setBackendProblem(error);
       }
     }, () => {
-      transformHandles.interrupt();
-      editorRef.current?.interruptTransform();
-      stopOrbit();
-      const orbit = runtimeRef.current?.orbit;
-      if (orbit && owner === "orbit") {
-        orbit.enabled = true;
-        orbitAwaitingGesture.current = true;
-      }
-      clearHover();
-      lastPick = displayed = lastTerrain = undefined;
-      updateAnchors(undefined, camera);
+      interruptPresentation();
     }, (source, resolution, heights, owner) => {
       if (mounted && terrainViewport.owns(owner) && viewport.admitTerrain(source, resolution, heights, owner)) previewsChanged(version => version + 1);
     }, loadColormapStops, scheduleFrame);
-    retryWebGpuRef.current = () => terrainViewport.retryWebGpu();
-    const transformHandles = new ViewportTransform(grip, terrainCanvas, () => {
+    retryWebGpuRef.current = () => {
+      interruptPresentation();
+      terrainViewport.retryWebGpu();
+    };
+    const transformSurface = () => displayed && !displayed.surface.hidden && displayed.preference === preferenceRef.current &&
+      (displayed.surface === terrainCanvas || displayed.surface === compatibilityRef.current?.canvas) ? displayed.surface : undefined;
+    const transformHandles = new ViewportTransform(grip, transformSurface, () => {
       const selected = transformTargetRef.current;
       const snapshot = stateRef.current;
-      if (selected && snapshot && !runtimeRef.current && !compatibilityWantedRef.current && preferenceRef.current !== "three") {
+      if (selected && snapshot && !runtimeRef.current) {
         return { id: selected.object.id, transform: selected.object.transform, tool: selected.tool, space: selected.space, generation: viewport.current.projectGeneration,
           sequence: snapshot.projectSequence };
       }
-    }, (id, allowPrevious) => terrainViewport.displayedObject(viewport.current, id, allowPrevious), invalidate,
+    }, (id, allowPrevious) => {
+      const surface = transformSurface();
+      if (surface === terrainCanvas) return terrainViewport.displayedObject(viewport.current, id, allowPrevious);
+      const compatibility = compatibilityRef.current;
+      if (!compatibility || surface !== compatibility.canvas) return;
+      const pose = compatibility.displayedObject(viewport.current, id, allowPrevious);
+      if (!pose) return;
+      const { object, hierarchy, camera, width, height } = pose;
+      const ancestor = object.parent ? objectParentWorld(object.parent, hierarchy) : undefined;
+      const parent = ancestor?.matrix ?? new THREE.Matrix4();
+      const center = new THREE.Vector3().fromArray(object.translation).applyMatrix4(parent).toArray();
+      return { object, camera, width, height, center, parent, scale: 1,
+        axis: ancestor?.singular ? undefined : worldXAxis(parent) };
+    }, invalidate,
     async (id, transform, sequence) => {
       const result = await actionsRef.current.apply({ type: "setTransform", id, transform }, sequence);
       return result?.projectSequence ?? null;
     });
     transformHandlesRef.current = transformHandles;
     viewStore.cancelTransformPreview = () => transformHandles.interrupt();
+    let activeProject: ProjectScope = viewport.current;
     hostSyncRef.current = () => {
+      if (!sameProject(activeProject, viewport.current)) {
+        interruptPresentation();
+        activeProject = viewport.current;
+      }
       terrainViewport.sync(view());
       if (pointer && !hoverFrameCurrent()) clearHover();
       invalidate();
@@ -826,9 +839,10 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     };
 
     // Orbit damping can move the live camera below its redraw threshold.
-    // Both pickers must use the pose that produced the displayed pixels.
+    // Picks and transform guides use the pose that produced the displayed pixels.
     const displayedCamera = new THREE.PerspectiveCamera();
-    let displayed: { frame: ViewportFrame; orientation: THREE.QuaternionTuple; gpu: boolean; preference: RendererPreference; revision: number;
+    let displayed: { frame: ViewportFrame; orientation: THREE.QuaternionTuple; owner: CameraOwner;
+      surface: HTMLCanvasElement; preference: RendererPreference; revision: number;
       size: { width: number; height: number } } | undefined;
     let lastPick: (ProjectScope & { pixel: [number, number]; hit: StudioHit | null }) | undefined;
     let revision = 0;
@@ -837,6 +851,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     let gridLabels: MapGridLabels | undefined;
     let lastPreviewError: string | undefined;
     let rejectedSelection: readonly string[] | undefined;
+    let compatibilitySelection: readonly string[] | undefined;
     const freeCamera = new FreeCamera(camera, target);
     const hostNavigates = () => !runtimeRef.current && owner === "orbit" && !transformHandles.active;
     const flyKeys = new Set<string>();
@@ -852,7 +867,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     let navigationChanged = false;
     const inputSurface = (event: Event) =>
       event.target === editorRef.current?.canvas || event.target === container || event.target === terrainCanvas ||
-      (owner === "fly" && event.target === compatibilityRef.current?.canvas) ||
+      event.target === compatibilityRef.current?.canvas ||
       grip.parentElement!.contains(event.target as Node);
     let lastSample = -Infinity;
     let hoverTimer: number | undefined;
@@ -866,8 +881,9 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
     const orbitPointers = new Set<number>();
     const hoverSuspended = () => drag || orbitPointers.size || transformHandles.active ||
       runtimeRef.current?.gizmo.dragging || viewportModeRef.current === "rendered";
-    const hoverFrameCurrent = () => displayed && displayed.preference === preferenceRef.current &&
-      (!displayed.gpu || !terrainCanvas.hidden) && sameCursorTerrain(displayed.frame, viewport.current);
+    const hoverFrameCurrent = () => displayed && !displayed.surface.hidden && displayed.preference === preferenceRef.current &&
+      (displayed.surface === compatibilityRef.current?.canvas ? displayed.frame === viewport.current
+        : sameCursorTerrain(displayed.frame, viewport.current));
     const sampleHover = () => {
       hoverTimer = undefined;
       if (!pointer || !displayed || !hoverFrameCurrent() || hoverSuspended()) {
@@ -881,8 +897,14 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       }
       lastSample = performance.now();
       const [x, y] = pointer;
-      const metres = displayed.gpu ? terrainViewport.cursorElevation(displayed.frame, x, y)
-        : editorRef.current?.cursorElevation(x, y, displayedCamera);
+      const { frame, surface, size, revision } = displayed;
+      const compatibility = compatibilityRef.current;
+      let metres: number | null | undefined;
+      if (surface === terrainCanvas) metres = terrainViewport.cursorElevation(frame, x, y);
+      else if (compatibility && surface === compatibility.canvas) {
+        const pixel = canvasPixel(x, y, surface.getBoundingClientRect(), size);
+        if (pixel) metres = compatibility.pick(frame, pixel, revision)?.elevation;
+      } else metres = editorRef.current?.cursorElevation(x, y, displayedCamera);
       setCursorElevation(metres ?? null);
     };
     let controlHeld = false;
@@ -918,6 +940,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       flyKeys.clear();
       endDrag();
       pressRef.current = null;
+      transformHandles.cancel();
     };
     const wheel = (event: WheelEvent) => {
       if (!hostNavigates() || drag || !inputSurface(event)) return;
@@ -966,7 +989,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         drag = { id: event.pointerId, kind, x: event.clientX, y: event.clientY };
         container.setPointerCapture(event.pointerId);
       }
-      if (runtimeRef.current?.orbit.enabled && event.target === editorRef.current?.canvas) orbitPointers.add(event.pointerId);
+      if (event.target === editorRef.current?.canvas) orbitPointers.add(event.pointerId);
       // A second contact starts a navigation gesture even if the first finger stays still.
       const canPick = event.isPrimary && event.button === 0 && inputSurface(event) && viewportModeRef.current !== "rendered";
       pressRef.current = canPick
@@ -1058,16 +1081,18 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       const frame = presentation?.frame, dimensions = frame?.dimensions;
       if (!presentation || !frame || !dimensions) return;
       const editor = editorRef.current;
-      const surface = presentation.gpu ? terrainCanvas : editor?.canvas;
-      if (!surface) return;
+      const compatibility = compatibilityRef.current;
+      const { surface } = presentation;
+      const gpu = surface === terrainCanvas;
       const rect = surface.getBoundingClientRect();
       const pixel = canvasPixel(event.clientX, event.clientY, rect, presentation.size);
       const runtime = runtimeRef.current;
-      const gpuOwner = lastTerrain?.submitted ? lastTerrain.owner : undefined;
+      const gpuOwner = gpu && lastTerrain?.submitted ? lastTerrain.owner : undefined;
       const current = () => {
         const bounds = surface.getBoundingClientRect();
-        return mounted && displayed === presentation && frame === viewport.current &&
-          runtimeRef.current === runtime && (!presentation.gpu || (!!gpuOwner && terrainViewport.owns(gpuOwner))) &&
+        return mounted && displayed === presentation && !surface.hidden && frame === viewport.current &&
+          presentation.preference === preferenceRef.current && runtimeRef.current === runtime &&
+          compatibilityRef.current === compatibility && (!gpu || (!!gpuOwner && terrainViewport.owns(gpuOwner))) &&
           !dirty && !navigationChanged && !runtime?.needsRender && viewportModeRef.current !== "rendered" &&
           dimensions.cssWidth === container.clientWidth && dimensions.cssHeight === container.clientHeight &&
           dimensions.pixelRatio === Math.min(2, window.devicePixelRatio || 1) &&
@@ -1075,13 +1100,15 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       };
       if (!pixel || !current()) return;
 
-      const pick = presentation.gpu ? terrainViewport.pick(frame, pixel) : undefined;
+      const pick = gpu ? terrainViewport.pick(frame, pixel) : undefined;
       const additive = event.shiftKey || event.ctrlKey || event.metaKey;
       const selectedIds = async () => {
-        const gpu = await pick;
-        if (!current() || (presentation.gpu && !gpu)) return;
-        const hit = presentation.gpu ? gpu?.hit ?? null
-          : editor?.pick(displayedCamera, { ...dimensions, ...presentation.size }, pixel, frame, presentation.revision) ?? null;
+        const web = await pick;
+        if (!current()) return;
+        const hit = gpu ? web?.hit : surface === compatibility?.canvas
+          ? compatibility.pick(frame, pixel, presentation.revision)
+          : editor?.pick(displayedCamera, { ...dimensions, ...presentation.size }, pixel, frame, presentation.revision);
+        if (hit === undefined) return;
         if (import.meta.env.DEV) lastPick = { pixel, hit, projectId: frame.projectId, projectGeneration: frame.projectGeneration };
         return hit ? [hit.id] : additive ? undefined : [];
       };
@@ -1129,6 +1156,16 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       if (labelView) projectLabels(anchors, labelDivsRef.current, labelView, labelLayer.getBoundingClientRect());
     };
 
+    const recordDisplay = (surface: HTMLCanvasElement | undefined, size: { width: number; height: number } | undefined,
+      presented?: TerrainPresentation) => {
+      lastTerrain = presented;
+      displayed = surface && size ? { frame: viewport.current, orientation: camera.quaternion.toArray(), owner, surface,
+        preference: preferenceRef.current, revision: ++revision, size } : undefined;
+      if (displayed) displayedCamera.copy(camera, false);
+      updateAnchors(presented, camera);
+      if (pointer && hoverTimer === undefined) sampleHover();
+    };
+
     const drawFrame = () => {
       // A display scale change can leave the CSS box unchanged.
       const dpr = window.devicePixelRatio;
@@ -1146,8 +1183,10 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       const lost = terrainViewport.lost();
       const moved = !transformHandles.active && editor?.update();
       const redrawSelection = runtime?.selectionNeedsRender;
+      const compatibility = compatibilityRef.current;
+      const redrawCompatibility = compatibility && compatibilitySelection !== selection.current;
       if (runtime) runtime.selectionNeedsRender = false;
-      if (!dirty && !navigationChanged && !moved && !runtime?.needsRender && !lost) {
+      if (!dirty && !navigationChanged && !moved && !runtime?.needsRender && !lost && !redrawCompatibility) {
         if (!runtime && rejectedSelection !== selection.current) {
           rejectedSelection = terrainViewport.refreshSelection(selection.current) === false ? selection.current : undefined;
         }
@@ -1162,6 +1201,26 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       dirty = false;
       rejectedSelection = undefined;
       if (runtime) runtime.needsRender = false;
+      const next = view();
+      terrainViewport.sync(next);
+      const backend = terrainViewport.backend(next).backend;
+      const needsEditor = backend === "three";
+      // Retire the mounted editor before the next renderer acquires its surface.
+      if (editor && !needsEditor) {
+        interruptPresentation();
+        editor.canvas.hidden = true;
+        editorWantedRef.current = false;
+        setEditorRequested(false);
+        return;
+      }
+      if (compatibility && backend !== "compatibility") {
+        interruptPresentation();
+        compatibility.canvas.hidden = true;
+        compatibilityWantedRef.current = false;
+        setCompatibilityRequested(false);
+        return;
+      }
+      if (displayed?.surface === terrainCanvas && backend !== "forge3d-web") interruptPresentation();
       viewport.setCamera(readCamera());
       if (navigationChanged) {
         navigationChanged = false;
@@ -1171,24 +1230,8 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       viewStore.cameraTransform = cameraTransform(camera);
       const quaternion = camera.quaternion.toArray();
       setQuaternion(previous => previous.some((value, index) => Math.abs(value - quaternion[index]) > 1e-4) ? quaternion : previous);
-      const next = view();
-      terrainViewport.sync(next);
-      const backend = terrainViewport.backend(next).backend;
-      const needsEditor = backend === "three";
-      const compatibility = compatibilityRef.current;
-      // Retire the mounted editor before the next renderer acquires its surface.
-      if (editor && !needsEditor) {
-        editorWantedRef.current = false;
-        setEditorRequested(false);
-        return;
-      }
-      if (compatibility && backend !== "compatibility") {
-        stopOrbit();
-        compatibilityWantedRef.current = false;
-        setCompatibilityRequested(false);
-        return;
-      }
-      const choice = terrainViewport.prepare(next);
+      const current = view();
+      const choice = terrainViewport.prepare(current);
       const requestEditor = needsEditor && !choice.runtimePending;
       if (requestEditor !== editorWantedRef.current) {
         editorWantedRef.current = requestEditor;
@@ -1201,17 +1244,20 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         setCompatibilityRequested(requestCompatibility);
       }
       if (needsEditor && !editor && !editorErrorRef.current) {
-        terrainViewport.draw(next);
+        terrainViewport.draw(current);
         return;
       }
       const previewError = preparePreviews(choice);
       if (backend === "compatibility") {
         let problem = previewError;
+        let size: { width: number; height: number } | undefined;
         if (compatibility) {
           const inputs = view();
           try {
-            const presented = compatibility.present(inputs.frame, inputs.failedTerrains, inputs.environment?.pixels);
+            const presented = compatibility.present({ ...inputs, environment: inputs.environment?.pixels });
+            size = presented.size;
             compatibilityReadyRef.current = presented.ready;
+            compatibilitySelection = inputs.selection;
             compatibilityErrorRef.current = undefined;
             problem ??= presented.problem;
           } catch (cause) {
@@ -1222,14 +1268,12 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
           camera.updateMatrix();
         }
         terrainViewport.draw(view(), problem);
-        displayed = lastTerrain = undefined;
-        clearHover();
-        updateAnchors(undefined, camera);
+        recordDisplay(compatibility?.canvas, size);
         return;
       }
       const inputs = view();
       const presented = terrainViewport.draw(inputs, previewError);
-      if (presented?.submitted === false && displayed?.gpu && lastTerrain?.submitted &&
+      if (presented?.submitted === false && displayed?.surface === terrainCanvas && lastTerrain?.submitted &&
           !terrainCanvas.hidden && terrainViewport.owns(lastTerrain.owner) && sameProject(displayed.frame, inputs.frame)) {
         if (layoutChanged) updateAnchors(lastTerrain, displayedCamera);
         return;
@@ -1238,35 +1282,21 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       // on submission, as three.js does when it renders the Field camera.
       if (!editor && presented?.submitted) camera.updateMatrix();
       editor?.present(previewError);
-      lastTerrain = presented;
       lastPreviewError = previewError;
-      updateAnchors(presented, camera);
-      if (pointer && (displayed?.gpu !== !!presented?.submitted || !hoverFrameCurrent())) clearHover();
-      const viewChanged = pointer && (layoutChanged || displayed?.frame.dimensions !== viewport.current.dimensions ||
-        !displayedCamera.position.equals(camera.position) || !displayedCamera.quaternion.equals(camera.quaternion) ||
-        !displayedCamera.projectionMatrix.equals(camera.projectionMatrix));
       const gl = runtime?.renderer.getContext();
       const size = presented?.submitted ? { width: presented.width, height: presented.height }
         : !presented && gl ? { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight } : undefined;
-      displayed = size ? { frame: viewport.current, orientation: quaternion, gpu: !!presented?.submitted,
-        preference: preferenceRef.current, revision: ++revision, size } : undefined;
-      if (displayed) {
-        displayedCamera.copy(camera, false);
-        // A stationary pointer sees the newly presented view. A pending sample
-        // already reads this presentation and the latest pointer at its deadline.
-        if (viewChanged && hoverTimer === undefined) sampleHover();
-      }
+      recordDisplay(presented?.submitted ? terrainCanvas : editor?.canvas, size, presented);
     };
     // OrbitControls integrates its remaining damping on update, even while
     // disabled. Consume it before handing the current pose to another owner.
     const stopOrbit = () => {
       endDrag();
-      compatibilityRef.current?.cancelNavigation();
       freeCamera.clear();
       pressRef.current = null;
       const editor = editorRef.current;
       const orbit = editor?.runtime.orbit;
-      if (!editor || !orbit?.enabled) return;
+      if (!editor || !orbit) return;
       const { canvas } = editor;
       const eye = camera.position.clone(), pivot = target.clone(), rotation = camera.quaternion.clone();
       // Release OrbitControls' document listeners and pointer anchors as well
@@ -1275,6 +1305,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
       }
       orbitPointers.clear();
+      if (!orbit.enabled) return;
       orbit.disconnect();
       orbit.connect(canvas);
       orbit.enabled = false;
@@ -1284,6 +1315,31 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       camera.position.copy(eye);
       target.copy(pivot);
       camera.quaternion.copy(rotation);
+    };
+    const interruptPresentation = () => {
+      const previous = displayed;
+      const pose = previous?.frame.camera;
+      transformHandles.interrupt();
+      editorRef.current?.interruptTransform();
+      stopOrbit();
+      lookPending = false;
+      flyKeys.clear();
+      if (previous && pose && previous.owner === owner && sameProject(previous.frame, viewport.current) &&
+          (owner !== "camera" || previous.frame.objects === viewport.current.objects)) {
+        freeCamera.setPose(pose.eye, "orbitTarget" in pose.aim ? pose.aim.orbitTarget : target.toArray(), previous.orientation);
+        Object.assign(camera, { fov: pose.fovYDegrees, near: pose.near, far: pose.far });
+        camera.updateProjectionMatrix();
+        if (owner === "fly") flyAngles.setFromQuaternion(camera.quaternion, "YXZ");
+      }
+      navigationChanged = false;
+      const orbit = runtimeRef.current?.orbit;
+      if (orbit && owner === "orbit") {
+        orbit.enabled = true;
+        orbitAwaitingGesture.current = true;
+      }
+      clearHover();
+      lastPick = displayed = lastTerrain = undefined;
+      updateAnchors(undefined, camera);
     };
     let freeProjection: Pick<THREE.PerspectiveCamera, "fov" | "near" | "far"> | undefined;
     let saved: { eye: THREE.Vector3; orientation: THREE.Quaternion; target: THREE.Vector3 } | undefined;
@@ -1376,27 +1432,19 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         scheduleFrame();
         finishCameraMove();
       },
-    };
-    compatibilityNavigationRef.current = {
-      enabled: () => owner === "orbit" && compatibilityWantedRef.current,
-      drag(kind, dx, dy, height) {
-        if (freeCamera.drag(kind, dx, dy, height)) navigationChanged = true;
-        scheduleFrame();
-      },
-      zoom(pixels) {
-        if (freeCamera.dolly(pixels)) navigationChanged = true;
-        scheduleFrame();
-      },
-      fit(eye, aim, far) {
-        freeCamera.setPose(eye, aim);
-        if (far > camera.far) {
-          camera.far = far * 1.05;
+      fit() {
+        if (owner !== "orbit" || transformHandles.active) return;
+        const fit = compatibilityRef.current?.fit();
+        if (!fit) return;
+        stopOrbit();
+        freeCamera.setPose(fit.eye, fit.target);
+        if (fit.far > camera.far) {
+          camera.far = fit.far * 1.05;
           camera.updateProjectionMatrix();
         }
         navigationChanged = true;
         invalidate();
       },
-      stop: finishCameraMove,
     };
     let lastTick = performance.now();
     const tick = (now: number) => {
@@ -1472,7 +1520,6 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
       resolution?.removeEventListener("change", scheduleFrame);
       window.clearInterval(dprMonitor);
       navigationRef.current = null;
-      compatibilityNavigationRef.current = null;
       hostSyncRef.current = null;
       scheduleFrameRef.current = null;
       retryWebGpuRef.current = null;
@@ -1543,17 +1590,17 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
   useEffect(() => {
     if (!compatibilityRequested) return;
     const container = containerRef.current;
-    const navigation = compatibilityNavigationRef.current;
-    if (!container || !navigation) return;
+    if (!container) return;
     let cancelled = false;
     void import("./compatibilityEditor").then(({ mountCompatibilityEditor }) => {
       if (cancelled || !compatibilityWantedRef.current) return;
       compatibilityRef.current = mountCompatibilityEditor({
-        container, model: viewport, navigation, sky: studioSkyRadiance(),
+        container, model: viewport, sky: studioSkyRadiance(),
         readPrimitive: compatibilityPrimitive,
         readModel: (source, node, signal) => readCompatibilityModel(source, readMesh, node, signal),
         readImage: readCompatibilityImage,
         readRamp: loadColormapStops,
+        previewSun: sceneSun,
         worldMatrix(object, hierarchy) {
           const world = localMatrix(object);
           if (object.parent) world.premultiply(objectParentWorld(object.parent, hierarchy).matrix);
@@ -2533,7 +2580,7 @@ export function Viewport3D({ preference, compatibilityFallback, webGpuRetry, onB
         </div>
       )}
       <ViewportToolbar
-        onFitScene={compatibilityAvailable ? () => compatibilityRef.current?.fit() : undefined}
+        onFitScene={compatibilityAvailable ? () => navigationRef.current?.fit() : undefined}
         onRender={() => {
           const target = requestSizeRef.current();
           void actions.renderViewport(target.width, target.height, "preview");
