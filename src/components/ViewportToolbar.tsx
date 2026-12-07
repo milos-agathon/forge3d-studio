@@ -65,7 +65,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
   const mode = state?.project.viewport.mode ?? "solid";
   const selection = state?.project.selection ?? [];
   const hasSelection = selection.length > 0;
-  const canTransform = hasSelection && !onFitScene;
+  const canChooseSpace = hasSelection && tool !== "select";
 
   return (
     <div className="viewport-toolbar">
@@ -77,7 +77,6 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
             className={`tool-button ${tool === value ? "is-active" : ""}`}
             title={`${label} (${key})`}
             aria-pressed={tool === value}
-            disabled={!!onFitScene}
             onClick={() => setTool(value)}
           >
             <Icon size={15} />
@@ -91,7 +90,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
         <button
           type="button"
           className={`segment-button ${space === "world" ? "is-active" : ""}`}
-          disabled={!canTransform || tool === "select"}
+          disabled={!canChooseSpace}
           onClick={() => setSpace("world")}
           title="World-aligned axes"
         >
@@ -100,7 +99,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
         <button
           type="button"
           className={`segment-button ${space === "local" ? "is-active" : ""}`}
-          disabled={!canTransform || tool === "select"}
+          disabled={!canChooseSpace}
           onClick={() => setSpace("local")}
           title="Object-aligned axes"
         >

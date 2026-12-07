@@ -23,6 +23,8 @@ export interface ViewportObject {
   textureRevision?: string;
 }
 
+export type TransformPreview = Pick<ViewportObject, "id" | "translation" | "rotationDeg" | "scale">;
+
 export interface ViewportTerrainPreview extends Omit<TerrainPreview, "spanMetresPerUnit"> {
   spanMetresPerUnit: number | null;
 }

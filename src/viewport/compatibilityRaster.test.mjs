@@ -22,6 +22,31 @@ test("the nearer face occludes the farther face in either submission order", () 
   assert.ok(a.data[offset] > 170 && a.data[offset + 1] === 0 && a.data[offset + 2] > 170);
 });
 
+test("pick ownership follows the fragments that reached the presented pixel", () => {
+  const positions = z => [-1, -1, z, 1, -1, z, 0, 1, z];
+  const ground = { ...triangle(positions(0), [1, 1, 0, 1]), objectId: "dem" };
+  ground.geometry.elevations = [320, 320, 320];
+  const blend = { ...triangle(positions(1), [1, 0, 1, 0.5]), objectId: "glass" };
+  blend.material.alpha = "blend";
+  const cutout = { ...triangle(positions(2), [1, 0, 0, 0]), objectId: "cutout" };
+  cutout.material.alpha = "mask";
+  const buried = { ...triangle(positions(-1), [0, 1, 0, 1]), objectId: "buried" };
+  const picks = { owners: new Uint32Array(amount), inverseDepth: new Float32Array(amount), elevation: new Float32Array(amount) };
+  const depth = new Float32Array(amount);
+  const index = Math.floor(size.height / 2) * size.width + Math.floor(size.width / 2);
+
+  drawCompatibilityFrame(buffer(), depth, camera, [ground, cutout, buried, blend], lighting, undefined, picks);
+  assert.equal(picks.owners[index], 4);
+  assert.equal(picks.inverseDepth[index], 0.25);
+
+  drawCompatibilityFrame(buffer(), depth, camera, [buried, ground, cutout], lighting, undefined, picks);
+  assert.equal(picks.owners[index], 2);
+  assert.equal(picks.elevation[index], 320);
+
+  drawCompatibilityFrame(buffer(), depth, camera, [], lighting, undefined, picks);
+  assert.equal(picks.owners[index], 0);
+});
+
 test("a face crossing the near plane keeps its clipped visible area", () => {
   const image = buffer();
   const mesh = triangle([-0.5, -0.5, 4, 0.5, -0.5, 4, 0, 0.3, 5.2], [0, 1, 0, 1]);

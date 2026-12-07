@@ -25,6 +25,7 @@ interface Pending extends Edit {
 }
 interface Drag extends Edit {
   pointer: number;
+  canvas: HTMLCanvasElement;
   rect: DOMRect;
   start: Transform;
   gesture: TransformGesture;
@@ -83,7 +84,7 @@ export class ViewportTransform {
   private overlay: SVGSVGElement;
   private keyboard: KeyboardGrips;
 
-  constructor(private grip: HTMLButtonElement, private canvas: HTMLCanvasElement,
+  constructor(private grip: HTMLButtonElement, private surface: () => HTMLCanvasElement | undefined,
     private target: () => Target | undefined,
     private displayed: (id: string, allowPreviousFrame: boolean) => DisplayedPose | undefined,
     private invalidate: () => void,
@@ -139,6 +140,7 @@ export class ViewportTransform {
   }
 
   refresh(beforeDraw = false) {
+    const canvas = this.surface();
     const target = this.target();
     const pending = this.settling;
     if (pending && (!target || target.id !== pending.target.id || target.generation !== pending.target.generation ||
@@ -146,18 +148,19 @@ export class ViewportTransform {
     const cube = target && this.displayedFor(target);
     const pivot = cube?.camera.worldToScreen(cube.center, cube);
     const visible = cube?.axis && pivot && pivot.depth >= 0 && pivot.depth <= 1;
-    if (this.drag && (!this.current(this.drag, target) || target?.tool !== this.drag.target.tool ||
+    if (this.drag && (this.drag.canvas !== canvas || !this.current(this.drag, target) || target?.tool !== this.drag.target.tool ||
         target.space !== this.drag.target.space)) this.cancel();
-    if (beforeDraw && target && !cube && !this.canvas.hidden) return;
+    if (beforeDraw && target && !cube && canvas) return;
     if (this.drag && !visible) this.cancel();
-    const rect = this.canvas.getBoundingClientRect();
-    const layout = this.canvas.parentElement!.getBoundingClientRect();
-    const offsetX = rect.left - layout.left;
-    const offsetY = rect.top - layout.top;
-    this.display = visible && target && cube
+    const rect = canvas?.getBoundingClientRect();
+    this.display = visible && target && cube && rect
       ? new TransformRig(cube, rect.width, rect.height, target.tool, target.space)
       : undefined;
-    const line = target?.tool === "move" && target.space === "world" && cube && this.display?.handles.includes("X") &&
+    const host = this.grip.parentElement!.parentElement!;
+    const layout = host.getBoundingClientRect();
+    const offsetX = rect ? rect.left - layout.left - host.clientLeft : 0;
+    const offsetY = rect ? rect.top - layout.top - host.clientTop : 0;
+    const line = rect && target?.tool === "move" && target.space === "world" && cube && this.display?.handles.includes("X") &&
       projectedHandle(cube, rect);
     const handle = this.grip.parentElement!;
     handle.hidden = !line && !this.drag;
@@ -168,7 +171,7 @@ export class ViewportTransform {
     }
     const overlay = this.overlay;
     overlay.style.display = this.display ? "" : "none";
-    if (!this.display || !target) {
+    if (!this.display || !target || !rect) {
       overlay.removeAttribute("data-hover");
       this.hoverHandle = undefined;
       this.keyboard.element.hidden = true;
@@ -190,8 +193,8 @@ export class ViewportTransform {
 
   hover(event?: PointerEvent) {
     if (!this.display || this.active) return;
-    const rect = this.canvas.getBoundingClientRect();
-    const handle = event && this.display.hit(event.clientX - rect.left, event.clientY - rect.top);
+    const rect = this.surface()?.getBoundingClientRect();
+    const handle = event && rect && this.display.hit(event.clientX - rect.left, event.clientY - rect.top);
     if (handle === this.hoverHandle) return;
     this.hoverHandle = handle;
     this.overlay.toggleAttribute("data-hover", !!handle);
@@ -200,10 +203,11 @@ export class ViewportTransform {
 
   begin(event: PointerEvent) {
     if (event.button !== 0 || !event.isPrimary || this.drag) return false;
+    const canvas = this.surface();
     const target = this.target();
     const cube = target && this.displayedFor(target);
-    if (!target || !cube?.axis) return false;
-    const rect = this.canvas.getBoundingClientRect();
+    if (!canvas || !target || !cube?.axis) return false;
+    const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return false;
     const edit = this.startingEdit(target);
     const rig = new TransformRig(cube, rect.width, rect.height, target.tool, target.space);
@@ -213,7 +217,7 @@ export class ViewportTransform {
     const gesture = axis && rig.begin(axis, x, y, edit.transform);
     if (!gesture) return false;
     this.grip.setPointerCapture(event.pointerId);
-    this.drag = { ...edit, start: edit.transform, rect, gesture, pointer: event.pointerId };
+    this.drag = { ...edit, start: edit.transform, canvas, rect, gesture, pointer: event.pointerId };
     this.overlay.dataset.axis = gesture.handle;
     this.invalidate();
     return true;
@@ -239,7 +243,7 @@ export class ViewportTransform {
     this.cancel();
     const live = this.target();
     if (valid && live?.tool === drag.target.tool && live.space === drag.target.space &&
-        !this.canvas.hidden && !samePose(drag.transform, drag.start)) this.apply(drag);
+        this.surface() === drag.canvas && !samePose(drag.transform, drag.start)) this.apply(drag);
   }
 
   nudge(distance: number) {
@@ -275,8 +279,10 @@ export class ViewportTransform {
   }
 
   interrupt() {
+    const settling = this.settling;
     this.settling = undefined;
     this.cancel();
+    if (settling) this.invalidate();
   }
 
   cancel(event?: PointerEvent) {

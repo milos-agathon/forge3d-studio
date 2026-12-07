@@ -3,25 +3,19 @@ import { assetKey, assetSource, sameProject, type AssetSource } from "./assetIde
 import { rampColor, type RampStop } from "./colormap";
 import { compatibilityBounds, compatibilityFit, compatibilityShadows,
   drawCompatibilityFrame, type CompatibilityGeometry, type CompatibilityImage, type CompatibilityMaterial,
-  type CompatibilitySky, type CompatibilitySurface } from "./compatibilityRaster";
-import type { ViewportFrame, ViewportModel, ViewportObject, ViewportTerrain } from "./viewportState";
+  type CompatibilityBounds, type CompatibilityPickBuffer, type CompatibilitySky, type CompatibilitySurface } from "./compatibilityRaster";
+import type { DisplayedPose } from "./transformRig";
+import type { Pixel, StudioHit } from "./viewportPicking";
+import type { TransformPreview, ViewportFrame, ViewportModel, ViewportObject, ViewportTerrain } from "./viewportState";
 import { TERRAIN_VIEW_SIZE } from "./viewMath";
 
 type Point = [number, number, number];
-type Drag = "orbit" | "pan" | "dolly";
+type Size = { width: number; height: number };
 
 export interface CompatibilityPart {
   geometry: CompatibilityGeometry;
   material: CompatibilityMaterial;
   matrix?: readonly number[];
-}
-
-export interface CompatibilityNavigation {
-  enabled(): boolean;
-  drag(kind: Drag, dx: number, dy: number, height: number): void;
-  zoom(pixels: number): void;
-  fit(eye: Point, target: Point, far: number): void;
-  stop(): void;
 }
 
 interface Options {
@@ -33,23 +27,36 @@ interface Options {
   readImage(source: AssetSource, drape: boolean, signal: AbortSignal): Promise<CompatibilityImage>;
   readRamp(name: string): Promise<RampStop[]>;
   worldMatrix(object: ViewportObject, hierarchy: ReadonlyMap<string, ViewportObject>): readonly number[];
-  navigation: CompatibilityNavigation;
+  previewSun(objects: readonly ViewportObject[]): ViewportFrame["settings"]["sun"];
   invalidate(): void;
 }
 
 type TerrainFailures = ReadonlyMap<string, string>;
 
-interface PresentedFrame {
+interface Presentation {
   frame: ViewportFrame;
+  failedTerrains: TerrainFailures;
+  selection: readonly string[];
+  objectPreview?: TransformPreview;
+  environment?: CompatibilitySky;
+}
+
+interface PresentedFrame {
+  size?: Size;
   ready: boolean;
   problem?: string;
 }
 
 export interface CompatibilityEditor {
   canvas: HTMLCanvasElement;
-  present(frame: ViewportFrame, failedTerrains: TerrainFailures, environment?: CompatibilitySky): PresentedFrame;
-  cancelNavigation(): void;
-  fit(): void;
+  present(view: Presentation): PresentedFrame;
+  pick(frame: ViewportFrame, pixel: Pixel, revision: number): StudioHit | null | undefined;
+  displayedObject(frame: ViewportFrame, id: string, allowPrevious: boolean): (Size & {
+    object: ViewportObject;
+    hierarchy: ReadonlyMap<string, ViewportObject>;
+    camera: DisplayedPose["camera"];
+  }) | undefined;
+  fit(): ReturnType<typeof compatibilityFit> | undefined;
   dispose(): void;
 }
 
@@ -92,7 +99,7 @@ function terrainGeometry(terrain: ViewportTerrain, ramp?: { stops: RampStop[]; s
     // Keep the accepted terrain's NE/SW diagonal.
     indices.set([nw, sw, nw + 1, sw, sw + 1, nw + 1], (row * last + col) * 6);
   }
-  return { positions, indices, uv, colours };
+  return { positions, indices, uv, colours, elevations: heights };
 }
 
 function multiplyPoint(matrix: readonly number[], x: number, y: number, z: number): Point {
@@ -108,7 +115,7 @@ function isMirrored(m: readonly number[]): boolean {
     m[8] * (m[1] * m[6] - m[2] * m[5]) < 0;
 }
 
-function place(part: CompatibilityPart, matrix: readonly number[], terrain = false): CompatibilitySurface {
+function place(part: CompatibilityPart, matrix: readonly number[], object: ViewportObject): CompatibilitySurface {
   const local = part.geometry.positions;
   const positions = new Float64Array(local.length);
   for (let index = 0; index < local.length; index += 3) {
@@ -117,7 +124,18 @@ function place(part: CompatibilityPart, matrix: readonly number[], terrain = fal
     positions.set(multiplyPoint(matrix, ...point), index);
   }
   const mirrored = isMirrored(matrix) !== (part.matrix ? isMirrored(part.matrix) : false);
-  return { geometry: { ...part.geometry, positions }, material: part.material, terrain, mirrored };
+  return { geometry: { ...part.geometry, positions }, material: part.material, objectId: object.id,
+    terrain: object.kind.type === "terrain", mirrored };
+}
+
+function selectionBox(bounds: CompatibilityBounds): CompatibilitySurface {
+  const positions: number[] = [];
+  const corner = (index: number) => [1, 2, 4].map((bit, axis) => (index & bit ? bounds.max : bounds.min)[axis]);
+  for (let index = 0; index < 8; index++) for (const bit of [1, 2, 4]) {
+    if (!(index & bit)) positions.push(...corner(index), ...corner(index | bit));
+  }
+  return { geometry: { positions: Float64Array.from(positions), topology: "lines" },
+    material: { colour: [0.863, 0.352, 0.019, 1], unlit: true } };
 }
 
 const grid: CompatibilitySurface = {
@@ -142,7 +160,7 @@ function objectMarker(object: ViewportObject): CompatibilityPart {
 }
 
 export function mountCompatibilityEditor(options: Options): CompatibilityEditor {
-  const { container, model, navigation } = options;
+  const { container, model } = options;
   const canvas = container.ownerDocument.createElement("canvas");
   canvas.className = "viewport-canvas viewport-canvas--compatibility";
   canvas.setAttribute("aria-label", "Compatibility editor viewport");
@@ -150,8 +168,8 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   const context = canvas.getContext("2d", { alpha: false });
   if (!context) throw new Error("Canvas 2D is unavailable");
   container.prepend(canvas);
-  const events = new AbortController();
-  const { signal } = events;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   const models = new Map<string, AssetEntry<CompatibilityPart[]>>();
   const images = new Map<string, AssetEntry<CompatibilityImage>>();
   const ramps = new Map<string, AssetEntry<RampStop[]>>();
@@ -162,47 +180,10 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   let problem: string | undefined;
   let image: ImageData | undefined;
   let depth = new Float32Array();
+  let picks: CompatibilityPickBuffer | undefined;
   let scene: ReturnType<typeof buildScene> | undefined;
-  let drag: { pointer: number; kind: Drag; x: number; y: number } | undefined;
-
-  function cancelNavigation() {
-    const pointer = drag?.pointer;
-    drag = undefined;
-    if (pointer !== undefined && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
-  }
-
-  function finish(event: PointerEvent) {
-    if (drag?.pointer !== event.pointerId) return;
-    cancelNavigation();
-    navigation.stop();
-  }
-
-  canvas.addEventListener("pointerdown", event => {
-    if (drag || !navigation.enabled() || !event.isPrimary || event.button < 0 || event.button > 2) return;
-    const modified = event.shiftKey || event.ctrlKey || event.metaKey;
-    const kind = event.button === 1 ? "dolly" : (event.button === 2) !== modified ? "pan" : "orbit";
-    drag = { pointer: event.pointerId, kind, x: event.clientX, y: event.clientY };
-    canvas.setPointerCapture(event.pointerId);
-    event.preventDefault();
-  }, { signal });
-  canvas.addEventListener("pointermove", event => {
-    if (!drag || drag.pointer !== event.pointerId) return;
-    if (!navigation.enabled()) { cancelNavigation(); return; }
-    navigation.drag(drag.kind, event.clientX - drag.x, event.clientY - drag.y, canvas.clientHeight);
-    drag.x = event.clientX;
-    drag.y = event.clientY;
-  }, { signal });
-  for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) {
-    canvas.addEventListener(type, finish, { signal });
-  }
-  canvas.addEventListener("wheel", event => {
-    if (drag || !navigation.enabled()) return;
-    event.preventDefault();
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1;
-    navigation.zoom(event.deltaY * unit);
-    navigation.stop();
-  }, { signal, passive: false });
-  canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
+  let displayed: { frame: ViewportFrame; size: Size; scene: ReturnType<typeof buildScene>;
+    surfaces: readonly CompatibilitySurface[]; projection: ReturnType<typeof drawCompatibilityFrame> } | undefined;
 
   function read<T>(frame: ViewportFrame, cache: Map<string, AssetEntry<T>>, key: string, label: string,
     load: (signal: AbortSignal) => Promise<T>, asset?: AssetSource) {
@@ -251,22 +232,24 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     }
   }
 
-  function buildScene(frame: ViewportFrame, failed: TerrainFailures, environment?: CompatibilitySky) {
+  function buildScene({ frame, failedTerrains, environment, objectPreview }: Presentation, previewKey: string | undefined) {
     retained.clear();
     pending = false;
     problem = undefined;
-    const hierarchy = new Map(frame.objects.map(object => [object.id, object]));
+    const objects = objectPreview ? frame.objects.map(object => object.id === objectPreview.id
+      ? { ...object, ...objectPreview } : object) : frame.objects;
+    const hierarchy = new Map(objects.map(object => [object.id, object]));
     const surfaces: CompatibilitySurface[] = [];
     const markers: CompatibilitySurface[] = [];
     const solid = frame.settings.mode === "solid";
     const { imagery, elevationRamp } = frame.settings;
-    for (const object of frame.objects) {
+    for (const object of objects) {
       if (!object.visible) continue;
       const { kind } = object;
       const matrix = options.worldMatrix(object, hierarchy);
       if (kind.type === "terrain") {
         const terrain = frame.terrains.get(object.id);
-        const failure = failed.get(object.id);
+        const failure = failedTerrains.get(object.id);
         if (!terrain) {
           pending ||= !failure;
           problem ??= failure;
@@ -280,7 +263,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         const ramp = stops && elevationRamp ? { stops, strength: elevationRamp.strength } : undefined;
         const colour = texture || ramp ? [1, 1, 1, 1] as const : clay;
         surfaces.push(place({ geometry: terrainGeometry(terrain, ramp),
-          material: { colour, texture, doubleSided: true } }, matrix, true));
+          material: { colour, texture, doubleSided: true } }, matrix, object));
       } else if (kind.type === "mesh" && kind.source.type === "primitive") {
         const key = kind.source.primitive;
         let geometry = primitives.get(key);
@@ -290,7 +273,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         }
         const texture = !solid && kind.material.texture ? readImage(frame, kind.material.texture, false) : undefined;
         surfaces.push(place({ geometry, material: { colour: [...kind.material.baseColor, 1], texture,
-          doubleSided: kind.source.primitive.type === "plane" } }, matrix));
+          doubleSided: kind.source.primitive.type === "plane" } }, matrix, object));
       } else if (kind.type === "mesh") {
         if (kind.source.type !== "gltf") continue;
         const { asset, node } = kind.source;
@@ -302,9 +285,9 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         const source = assetSource(frame, file, object.meshRevision);
         const parts = read(frame, models, JSON.stringify([assetKey(source), node]), `Could not load ${file.name}`,
           signal => options.readModel(source, node, signal), source);
-        for (const part of parts ?? []) surfaces.push(place(part, matrix));
+        for (const part of parts ?? []) surfaces.push(place(part, matrix, object));
       } else {
-        markers.push(place(objectMarker(object), matrix));
+        markers.push(place(objectMarker(object), matrix, object));
       }
     }
     prune(models);
@@ -314,23 +297,29 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     const lighting = {
       solid, exposure: frame.settings.exposure, sky: environment ?? options.sky,
       backdrop: environment, backdropIntensity: frame.settings.environmentBackgroundIntensity,
-      ambientIntensity: frame.settings.iblIntensity, sun: frame.settings.sun ?? defaultSun,
+      ambientIntensity: frame.settings.iblIntensity,
+      sun: (objectPreview ? options.previewSun(objects) : frame.settings.sun) ?? defaultSun,
       sunShadows: frame.settings.sunShadows, terrainShadows: frame.settings.terrainSunShadows,
       shadowResolution: frame.settings.shadowResolution,
     };
     const shadows = compatibilityShadows(surfaces, bounds, lighting);
     surfaces.push(...markers);
     if (frame.settings.gridVisible && !frame.objects.some(object => object.kind.type === "terrain")) surfaces.push(grid);
-    return { frame, failed, environment, assetVersion, surfaces, bounds, lighting, shadows, pending, problem };
+    const outlines = new Map<string, CompatibilitySurface | undefined>();
+    return { frame, failedTerrains, environment, previewKey, assetVersion, hierarchy, surfaces, bounds,
+      lighting, shadows, pending, problem, outlines };
   }
 
-  function present(frame: ViewportFrame, failed: TerrainFailures, environment?: CompatibilitySky): PresentedFrame {
-    if (signal.aborted || !frame.dimensions || !frame.camera) return { frame, ready: false };
-    const sameFailures = scene?.failed.size === failed.size && [...failed].every(([id, reason]) => scene?.failed.get(id) === reason);
+  function present(view: Presentation): PresentedFrame {
+    const { frame, failedTerrains, environment, selection, objectPreview } = view;
+    if (signal.aborted || !frame.dimensions || !frame.camera) return { ready: false };
+    const previewKey = objectPreview && JSON.stringify(objectPreview);
+    const sameFailures = scene?.failedTerrains.size === failedTerrains.size &&
+      [...failedTerrains].every(([id, reason]) => scene?.failedTerrains.get(id) === reason);
     if (!scene || !sameProject(scene.frame, frame) || scene.frame.objects !== frame.objects ||
         scene.frame.terrains !== frame.terrains || scene.frame.settings !== frame.settings ||
-        !sameFailures || scene.assetVersion !== assetVersion || scene.environment !== environment) {
-      scene = buildScene(frame, failed, environment);
+        scene.previewKey !== previewKey || !sameFailures || scene.assetVersion !== assetVersion || scene.environment !== environment) {
+      scene = buildScene(view, previewKey);
     }
     const size = frame.dimensions;
     const scale = Math.min(1, Math.sqrt(maxPixels / (size.width * size.height)));
@@ -340,32 +329,77 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       canvas.height = height;
       image = context!.createImageData(width, height);
       depth = new Float32Array(width * height);
+      picks = { owners: new Uint32Array(width * height), inverseDepth: new Float32Array(width * height),
+        elevation: new Float32Array(width * height) };
     }
-    drawCompatibilityFrame(image, depth, frame.camera, scene.surfaces, scene.lighting, scene.shadows);
+    const surfaces = [...scene.surfaces];
+    for (const id of selection) {
+      if (!scene.outlines.has(id)) {
+        const bounds = compatibilityBounds(scene.surfaces.filter(surface => surface.objectId === id));
+        scene.outlines.set(id, bounds && selectionBox(bounds));
+      }
+      const outline = scene.outlines.get(id);
+      if (outline) surfaces.push(outline);
+    }
+    const projection = drawCompatibilityFrame(image, depth, frame.camera, surfaces, scene.lighting, scene.shadows, picks);
     context!.putImageData(image, 0, 0);
     canvas.hidden = false;
-    return { frame, ready: !scene.pending, problem: scene.problem };
+    const bufferSize = { width, height };
+    displayed = { frame, size: bufferSize, scene, surfaces, projection };
+    return { size: bufferSize, ready: !scene.pending, problem: scene.problem };
   }
 
   return {
-    canvas, present, cancelNavigation,
+    canvas, present,
+    pick(frame, [x, y], revision) {
+      if (canvas.hidden || displayed?.frame !== frame || !frame.camera || !picks) return;
+      const { size, surfaces, projection, scene } = displayed;
+      if (x < 0 || y < 0 || x >= size.width || y >= size.height) return;
+      const pixel = y * size.width + x;
+      const id = surfaces[picks.owners[pixel] - 1]?.objectId;
+      const object = id && scene.hierarchy.get(id);
+      if (!object) return null;
+      const inverseDepth = picks.inverseDepth[pixel];
+      const offset = projection.ray(x + 0.5, y + 0.5).map(axis => axis / inverseDepth);
+      const kind = object.kind.type;
+      return { id: object.id, kind, frameRevision: revision, distance: Math.hypot(...offset),
+        worldPosition: frame.camera.eye.map((axis, i) => axis + offset[i]) as Point,
+        elevation: kind === "terrain" ? picks.elevation[pixel] : undefined };
+    },
+    displayedObject(frame, id, allowPrevious) {
+      const camera = displayed?.frame.camera;
+      if (canvas.hidden || !displayed || !camera || !sameProject(displayed.frame, frame) ||
+          (!allowPrevious && displayed.frame !== frame) || !displayed.scene.surfaces.some(surface => surface.objectId === id)) return;
+      const { hierarchy } = displayed.scene;
+      const object = hierarchy.get(id), live = frame.objects.find(candidate => candidate.id === id);
+      if (!object || !live?.visible || live.meshRevision !== object.meshRevision || live.textureRevision !== object.textureRevision) return;
+      const { projection, size } = displayed;
+      return { object, hierarchy, ...size, camera: {
+        position: camera.eye, forward: projection.forward, up: projection.up, far: camera.far, fovYDegrees: camera.fovYDegrees,
+        worldToScreen(point) {
+          const hit = projection.project([point[0], point[1], point[2]]);
+          if (hit) return { ...hit, depth: (hit.depth - camera.near) / (camera.far - camera.near) };
+        },
+        screenRay(x, y) {
+          const ray = projection.ray(x, y), length = Math.hypot(...ray);
+          return { origin: camera.eye, direction: ray.map(axis => axis / length) as Point };
+        },
+      } };
+    },
     fit() {
       const frame = model.current;
-      if (!navigation.enabled() || !scene?.bounds || !sameProject(scene.frame, frame) ||
+      if (canvas.hidden || !scene?.bounds || !sameProject(scene.frame, frame) ||
           scene.frame.objects !== frame.objects || scene.frame.terrains !== frame.terrains ||
           !frame.camera || !frame.dimensions) return;
-      cancelNavigation();
-      const fit = compatibilityFit(scene.bounds, frame.camera, frame.dimensions);
-      navigation.fit(fit.eye, fit.target, fit.far);
+      return compatibilityFit(scene.bounds, frame.camera, frame.dimensions);
     },
     dispose() {
-      cancelNavigation();
-      events.abort();
+      lifetime.abort();
       retained.clear();
       prune(models);
       prune(images);
       prune(ramps);
-      scene = image = undefined;
+      displayed = scene = image = picks = undefined;
       depth = new Float32Array();
       canvas.width = canvas.height = 0;
       canvas.remove();

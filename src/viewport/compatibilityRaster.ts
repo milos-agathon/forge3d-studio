@@ -17,6 +17,7 @@ export interface CompatibilityGeometry {
   indices?: Uint32Array;
   uv?: Float32Array;
   colours?: Float32Array;
+  elevations?: readonly number[];
   topology?: "lines" | "points";
 }
 
@@ -34,6 +35,13 @@ export interface CompatibilitySurface {
   material: CompatibilityMaterial;
   terrain?: boolean;
   mirrored?: boolean;
+  objectId?: string;
+}
+
+export interface CompatibilityPickBuffer {
+  owners: Uint32Array;
+  inverseDepth: Float32Array;
+  elevation: Float32Array;
 }
 
 export interface CompatibilityBounds {
@@ -98,7 +106,12 @@ export function compatibilityProjection(camera: ViewportCamera, width: number, h
     const [x, y, depth] = view(point);
     return depth >= camera.near && depth <= camera.far ? { ...screen(x, y, depth), depth } : undefined;
   }
-  return { forward, right, up, focal, view, screen, project };
+  function ray(x: number, y: number): Point {
+    const u = (x - width / 2) / focal, v = (height / 2 - y) / focal;
+    return [forward[0] + right[0] * u + up[0] * v,
+      forward[1] + right[1] * u + up[1] * v, forward[2] + right[2] * u + up[2] * v];
+  }
+  return { forward, right, up, focal, view, screen, project, ray };
 }
 
 export function compatibilityFit(bounds: CompatibilityBounds, camera: ViewportCamera, dimensions: ViewportDimensions) {
@@ -138,6 +151,7 @@ interface Vertex {
   g: number;
   b: number;
   a: number;
+  elevation: number;
   shadow: Point;
 }
 
@@ -147,6 +161,7 @@ function interpolate(a: Vertex, b: Vertex, fraction: number): Vertex {
     position: [mix(a.position[0], b.position[0]), mix(a.position[1], b.position[1]), mix(a.position[2], b.position[2])],
     u: mix(a.u, b.u), v: mix(a.v, b.v),
     r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: mix(a.a, b.a),
+    elevation: mix(a.elevation, b.elevation),
     shadow: [mix(a.shadow[0], b.shadow[0]), mix(a.shadow[1], b.shadow[1]), mix(a.shadow[2], b.shadow[2])],
   };
 }
@@ -267,10 +282,11 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
 }
 
 export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, camera: ViewportCamera,
-  surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap) {
+  surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer) {
   const { width, height, data } = image;
   const projection = compatibilityProjection(camera, width, height);
   depth.fill(0);
+  picks?.owners.fill(0);
   const background = lighting.solid ? 0xff13110e : 0xff1b1814;
   new Uint32Array(data.buffer, data.byteOffset, width * height).fill(background);
   if (!lighting.solid && lighting.backdrop && lighting.backdropIntensity > 0) {
@@ -295,9 +311,10 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
   }
 
   const translucent: { depth: number; draw(): void }[] = [];
-  for (const surface of surfaces) {
+  for (const [surfaceIndex, surface] of surfaces.entries()) {
     const { geometry, material, mirrored } = surface;
-    const { positions, indices, uv, colours, topology } = geometry;
+    const { positions, indices, uv, colours, topology, elevations } = geometry;
+    const record = surface.objectId ? picks : undefined;
     const colour = lighting.solid && !material.unlit ? clay : material.colour;
     const texture = lighting.solid && material.alpha !== "mask" ? undefined : material.texture;
     const modulated = !lighting.solid && !!colours;
@@ -309,6 +326,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
       u: uv?.[index * 2] ?? 0, v: uv?.[index * 2 + 1] ?? 0,
       r: modulated ? colours[index * 4] : 1, g: modulated ? colours[index * 4 + 1] : 1,
       b: modulated ? colours[index * 4 + 2] : 1, a: modulated ? colours[index * 4 + 3] : 1,
+      elevation: elevations?.[index] ?? 0,
     }));
     const count = indices?.length ?? vertices.length;
     const exposure = material.unlit ? 1 : lighting.exposure;
@@ -320,6 +338,10 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
         const index = row * width + col;
         if (depth[index] > d + 1e-6) return;
         depth[index] = d;
+        if (record) {
+          record.owners[index] = surfaceIndex + 1;
+          record.inverseDepth[index] = d;
+        }
         for (let channel = 0; channel < 3; channel++) data[index * 4 + channel] = srgb[Math.round(
           Math.max(0, Math.min(1, colour[channel])) * (srgb.length - 1))];
       };
@@ -395,6 +417,11 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
           data[offset] = red * mix + data[offset] * (1 - mix);
           data[offset + 1] = green * mix + data[offset + 1] * (1 - mix);
           data[offset + 2] = blue * mix + data[offset + 2] * (1 - mix);
+          if (record) {
+            record.owners[pixel] = surfaceIndex + 1;
+            record.inverseDepth[pixel] = inverseDepth;
+            if (elevations) record.elevation[pixel] = a.elevation * u + b.elevation * v + c.elevation * w;
+          }
           if (alpha !== "blend") depth[pixel] = inverseDepth;
         });
         if (alpha === "blend") translucent.push({ depth: a.position[2] + b.position[2] + c.position[2], draw });
@@ -404,4 +431,5 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
   }
   translucent.sort((a, b) => b.depth - a.depth);
   for (const { draw } of translucent) draw();
+  return projection;
 }
