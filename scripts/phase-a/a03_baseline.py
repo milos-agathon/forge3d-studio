@@ -9,9 +9,12 @@ Covers all three A03 DoD requirements:
   1. Paired execution of the exact 7 pytest node IDs with JUnit XML output.
      Requires 7 collected, 0 skipped, 0 collection errors per lane; 7/7 passed
      on control and 7/7 failed in their recorded categories on public 1.53.1.
-  2. Positive controls: Swiss Alps and Bryce Canyon stills at 320x240 on both lanes.
-     Decodes RGB, verifies matching JSON request and dimensions, retries the exact
-     same paths, requires collision refusal and 4 unchanged file hashes per lane.
+  2. Positive controls through Studio's ACTUAL extracted `forge3d-studio-shell.exe`
+     (`commands.rs::render_still`, `OutputManifest`, `StillOutput`, `still_sidecar`):
+     Swiss Alps and Bryce Canyon stills at 320x240 on both lanes. Independently
+     decodes RGB, verifies FULL Studio JSON sidecar request/scene fields and
+     dimensions, retries exact same paths through Studio's `render_still`, and
+     requires collision refusal plus 4 unchanged file hashes per lane.
   3. Isolated diagnostic replays (mesh omitted, IBL 1 and 0, depth only, denoise
      only, plate without vectors) in isolated temporary roots per lane, retaining
      native reports, pixel arrays (.npy + control .png), output inventories,
@@ -23,10 +26,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,13 +47,13 @@ SEVEN_NODE_IDS = [
 ]
 
 EXPECTED_1531_FAILURE_PATTERNS = {
-    "test_serialized_handoff_mesh_reaches_the_still": ("meshesRendered", "mesh_omitted"),
-    "test_off_aim_handoff_mesh_tracks_the_requested_fov": ("meshesRendered", "mesh_omitted"),
-    "test_an_explicit_null_fov_renders_with_the_fallback": ("meshesRendered", "mesh_omitted"),
-    "test_shared_hdr_writer_reproduces_the_canonical_environment_bytes": ("write_hdr", "missing_hdr_writer"),
-    "test_hdri_owns_the_sky_and_keeps_the_backdrop_intensity": ("hdri", "unsupported_hdri_sky_model"),
-    "test_the_toon_viz_ibl_off_reaches_pixels": ("1000", "ibl_intensity_ignored"),
-    "test_the_vector_attribute_legend_reaches_the_plate": ("in-memory frame", "missing_retained_aov_frame"),
+    "test_serialized_handoff_mesh_reaches_the_still": ("meshesRendered", "mesh_omitted", "ROADMAP-C02-B03-MESH-CAMERA"),
+    "test_off_aim_handoff_mesh_tracks_the_requested_fov": ("meshesRendered", "mesh_omitted", "ROADMAP-C02-B03-MESH-CAMERA"),
+    "test_an_explicit_null_fov_renders_with_the_fallback": ("meshesRendered", "mesh_omitted", "ROADMAP-C02-B03-MESH-CAMERA"),
+    "test_shared_hdr_writer_reproduces_the_canonical_environment_bytes": ("write_hdr", "missing_hdr_writer", "ROADMAP-C03-HDR-WRITER"),
+    "test_hdri_owns_the_sky_and_keeps_the_backdrop_intensity": ("hdri", "unsupported_hdri_sky_model", "ROADMAP-C04-HDRI-SKY"),
+    "test_the_toon_viz_ibl_off_reaches_pixels": ("1000", "ibl_intensity_ignored", "ROADMAP-C05-IBL-CACHE"),
+    "test_the_vector_attribute_legend_reaches_the_plate": ("in-memory frame", "missing_retained_aov_frame", "ROADMAP-C06-AOV-FRAME"),
 }
 
 FIXTURE_PATHS = [
@@ -62,193 +65,6 @@ FIXTURE_PATHS = [
     "assets/gpkg/luxembourg_rail.gpkg",
     "tests/fixtures/mesh-handoff.json",
 ]
-
-SWISS_BRYCE_WORKER = r"""
-import base64, hashlib, io, json, os, pathlib, sys, tempfile, uuid
-import numpy as np
-from PIL import Image
-
-snapshot_root = pathlib.Path(sys.argv[1]).resolve()
-out_root = pathlib.Path(sys.argv[2]).resolve()
-lane_name = sys.argv[3]
-out_root.mkdir(parents=True, exist_ok=True)
-
-sys.path.insert(0, str(snapshot_root / "src-tauri" / "src"))
-import importlib.util
-spec = importlib.util.spec_from_file_location("studio_render_service", snapshot_root / "src-tauri" / "src" / "studio_render.py")
-service = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(service)
-import forge3d
-
-def sha256_file(path: pathlib.Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-def publish_exclusive_still(renderer, request: dict, dest_png: pathlib.Path, dest_json: pathlib.Path):
-    # Enforce Studio's exclusive destination preflight (commands.rs::validate_destination)
-    for target in (dest_png, dest_json):
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"Output already exists: {target}")
-
-    staging = dest_png.parent / f".forge-export-{uuid.uuid4().hex}"
-    staging.mkdir(parents=True, exist_ok=False)
-    try:
-        staged_png = staging / dest_png.name
-        staged_json = staging / dest_json.name
-        req_with_out = {**request, "output": str(staged_png)}
-        reply = renderer.render(req_with_out)
-        sidecar = {
-            "schemaVersion": "1.0.0",
-            "lane": lane_name,
-            "engineVersion": getattr(forge3d, "__version__", None),
-            "engineFile": getattr(forge3d, "__file__", None),
-            "width": reply["width"],
-            "height": reply["height"],
-            "renderPath": reply.get("renderPath"),
-            "temporal": reply.get("temporal"),
-            "request": request,
-        }
-        staged_json.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")
-        # Exclusive publish via os.link (mirrors StillOutput::publish_with)
-        os.link(staged_json, dest_json)
-        try:
-            os.link(staged_png, dest_png)
-        except Exception:
-            raise
-        return reply
-    finally:
-        for child in staging.iterdir():
-            try:
-                child.unlink()
-            except OSError:
-                pass
-        try:
-            staging.rmdir()
-        except OSError:
-            pass
-
-scenes = [
-    {
-        "id": "swiss",
-        "dem": str(snapshot_root / "assets/tif/switzerland_dem.tif"),
-        "request": {
-            "width": 320,
-            "height": 240,
-            "zScale": 1.0,
-            "camera": {"phiDeg": 135.0, "thetaDeg": 45.0, "rollDeg": 0.0, "fovDeg": 45.0},
-            "sun": {"azimuthDeg": 315.0, "elevationDeg": 35.0, "intensity": 3.0, "color": [1.0, 0.97, 0.92]},
-            "exposure": 1.35,
-            "iblIntensity": 1.0,
-            "environment": None,
-            "environmentBackgroundIntensity": 1.0,
-            "quality": {
-                "shadows": True,
-                "sky": True,
-                "skyModel": "hosek",
-                "aov": {"albedo": False, "normal": False, "depth": False},
-                "denoise": False,
-            },
-            "cartography": [],
-            "meshes": [],
-        },
-    },
-    {
-        "id": "bryce",
-        "dem": str(snapshot_root / "assets/tif/Bryce_Canyon_1024.tif"),
-        "request": {
-            "width": 320,
-            "height": 240,
-            "zScale": 1.0,
-            "camera": {"phiDeg": 135.0, "thetaDeg": 45.0, "rollDeg": 0.0, "fovDeg": 45.0},
-            "sun": {"azimuthDeg": 315.0, "elevationDeg": 35.0, "intensity": 3.0, "color": [1.0, 0.97, 0.92]},
-            "exposure": 1.35,
-            "iblIntensity": 1.0,
-            "environment": None,
-            "environmentBackgroundIntensity": 1.0,
-            "quality": {
-                "shadows": True,
-                "sky": True,
-                "skyModel": "hosek",
-                "aov": {"albedo": False, "normal": False, "depth": False},
-                "denoise": False,
-            },
-            "cartography": [
-                {
-                    "id": "bryce-naip",
-                    "type": "imagery",
-                    "visible": True,
-                    "path": str(snapshot_root / "assets/tif/Bryce_Canyon_naip.tif"),
-                    "opacity": 0.82,
-                    "preserveColors": True,
-                    "despeckle": False,
-                }
-            ],
-            "meshes": [],
-        },
-    },
-]
-
-temp_root = out_root / "_temp"
-temp_root.mkdir(parents=True, exist_ok=True)
-tempfile.tempdir = str(temp_root)
-
-results = {"lane": lane_name, "scenes": {}}
-for scene in scenes:
-    sid = scene["id"]
-    renderer = service.StudioRenderer(scene["dem"], z_scale=1.0)
-    dest_png = out_root / f"{sid}-still.png"
-    dest_json = out_root / f"{sid}-still.json"
-    reply = publish_exclusive_still(renderer, scene["request"], dest_png, dest_json)
-
-    # Decode RGB and verify dimensions + JSON request match
-    with Image.open(dest_png) as img:
-        mode = img.mode
-        size = list(img.size)
-        rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
-    assert size == [320, 240], f"{sid}: unexpected PNG size {size}"
-    assert rgb.shape == (240, 320, 3), f"{sid}: unexpected RGB shape {rgb.shape}"
-    sidecar = json.loads(dest_json.read_text(encoding="utf-8"))
-    assert sidecar["width"] == 320 and sidecar["height"] == 240
-    assert sidecar["request"]["width"] == 320 and sidecar["request"]["height"] == 240
-
-    png_sha_before = sha256_file(dest_png)
-    json_sha_before = sha256_file(dest_json)
-
-    # Retry exact same paths -> must refuse collision and leave hashes untouched
-    collision_refused = False
-    collision_error = None
-    try:
-        publish_exclusive_still(renderer, scene["request"], dest_png, dest_json)
-    except FileExistsError as exc:
-        collision_refused = True
-        collision_error = str(exc)
-
-    png_sha_after = sha256_file(dest_png)
-    json_sha_after = sha256_file(dest_json)
-    assert collision_refused, f"{sid}: collision was NOT refused!"
-    assert png_sha_before == png_sha_after, f"{sid}: PNG hash changed on collision!"
-    assert json_sha_before == json_sha_after, f"{sid}: JSON hash changed on collision!"
-
-    np.save(out_root / f"{sid}-rgb.npy", rgb)
-    results["scenes"][sid] = {
-        "pngPath": str(dest_png),
-        "jsonPath": str(dest_json),
-        "rgbNpyPath": str(out_root / f"{sid}-rgb.npy"),
-        "pngMode": mode,
-        "dimensions": size,
-        "rgbMean": [round(float(x), 3) for x in rgb.mean(axis=(0, 1))],
-        "rgbStd": round(float(rgb.std()), 3),
-        "pngSha256Before": png_sha_before,
-        "pngSha256After": png_sha_after,
-        "jsonSha256Before": json_sha_before,
-        "jsonSha256After": json_sha_after,
-        "collisionRefused": collision_refused,
-        "collisionError": collision_error,
-        "allHashesUnchanged": (png_sha_before == png_sha_after and json_sha_before == json_sha_after),
-    }
-
-(out_root / "positive-controls.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-print(json.dumps(results))
-"""
 
 ISOLATED_REPLAY_WORKER = r"""
 import base64, copy, hashlib, io, json, pathlib, sys, tempfile
@@ -313,7 +129,6 @@ def list_inventory(root: pathlib.Path) -> list[dict]:
             })
     return items
 
-# Instrument MapScene in-process (no edits to installed code)
 native_events = []
 orig_write_aovs = ms._write_mapscene_aovs
 def tracked_write_aovs(*args, **kwargs):
@@ -386,6 +201,7 @@ report["cases"]["mesh_omitted"] = {
     "baselineArtifact": save_frame("mesh-baseline", mesh_base_rgb),
     "withMeshArtifact": save_frame("mesh-with-glb", mesh_with_rgb),
     "nativeEvents": list(native_events),
+    "issueReference": "ROADMAP-C02-B03-MESH-CAMERA" if mesh_with_reply.get("meshReport", {}).get("meshesRendered", 0) == 0 else None,
 }
 
 # 2. IBL 1 and 0 replay (512x512 Fuji)
@@ -429,9 +245,9 @@ report["cases"]["ibl_1_and_0"] = {
     "ibl1": ibl1_res,
     "ibl0": ibl0_res,
     "diffIbl1VsIbl0": ibl_diff,
+    "issueReference": "ROADMAP-C05-IBL-CACHE" if ibl_diff.get("changedPixelsGt8", 0) == 0 else None,
 }
 
-# Separate clearly-labeled diagnostic override on 1.53.1 (matches engine-audit/probe.py)
 if getattr(f3d, "__version__", None) == "1.53.1":
     original_env = ms._TerrainRenderResources.env_maps
     def force_zero(self, hdr_path):
@@ -456,10 +272,12 @@ if getattr(f3d, "__version__", None) == "1.53.1":
 
 # 3. Depth only
 depth_res, _ = run_case("depth-only", {"quality": {**base_req["quality"], "aov": {"depth": True}}})
+depth_res["issueReference"] = None if depth_res["ok"] else "ROADMAP-C06-AOV-FRAME"
 report["cases"]["depth_only"] = depth_res
 
 # 4. Denoise only
 denoise_res, _ = run_case("denoise-only", {"quality": {**base_req["quality"], "denoise": True}})
+denoise_res["issueReference"] = None if denoise_res["ok"] else "ROADMAP-C06-AOV-FRAME"
 report["cases"]["denoise_only"] = denoise_res
 
 # 5. Plate without vectors
@@ -467,10 +285,9 @@ plate_res, _ = run_case(
     "plate-without-vectors",
     {"cartography": base_req["cartography"] + [{"type": "plate", "visible": True, "title": "Audit", "legend": False, "id": "plate", "name": "Plate"}]},
 )
+plate_res["issueReference"] = None if plate_res["ok"] else "ROADMAP-C06-AOV-FRAME"
 report["cases"]["plate_without_vectors"] = plate_res
 
-# Record post-run leftovers in isolated temporary root
-# Remove only the test fixture GLB we wrote before scanning renderer leftovers
 glb.unlink(missing_ok=True)
 leftovers = list_inventory(temp_root)
 leftover_exrs = [item for item in leftovers if item["relativePath"].lower().endswith(".exr")]
@@ -479,6 +296,7 @@ report["postRunTempInventory"] = {
     "totalBytes": sum(i["bytes"] for i in leftovers),
     "exrFileCount": len(leftover_exrs),
     "exrTotalBytes": sum(i["bytes"] for i in leftover_exrs),
+    "issueReference": "ROADMAP-B04-TEMP-EXR-CLEANUP" if len(leftover_exrs) > 0 else None,
     "files": leftovers,
 }
 report["outputInventory"] = list_inventory(out_root)
@@ -593,11 +411,178 @@ def run_paired_pytest(
     parsed = parse_junit(junit_path)
     return {
         "lane": lane_name,
+        "command": " ".join(cmd),
         "exitCode": proc.returncode,
         "junitXml": str(junit_path.name),
         "logFile": str(log_path.name),
         **parsed,
     }
+
+
+def verify_studio_sidecar_and_decode_rgb(
+    scene_id: str,
+    scene_rec: dict[str, Any],
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Independently decode Studio-exported PNG as RGB and verify ALL fields of
+    Studio's `still_sidecar()` JSON against the actual project request settings."""
+    import numpy as np
+    from PIL import Image
+
+    png_path = Path(scene_rec["pngPath"])
+    json_path = Path(scene_rec["jsonPath"])
+    with Image.open(png_path) as img:
+        mode = img.mode
+        size = list(img.size)
+        rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+    assert size == [320, 240], f"{scene_id}: expected 320x240 PNG, got {size}"
+    assert rgb.shape == (240, 320, 3), f"{scene_id}: expected RGB (240,320,3), got {rgb.shape}"
+    assert float(rgb.std()) > 1.0, f"{scene_id}: decoded RGB image appears blank/constant"
+
+    sidecar = json.loads(json_path.read_text(encoding="utf-8"))
+    req_render = scene_rec["requestedRenderSettings"]
+
+    def _approx(a: float, b: float, tol: float = 1e-4) -> bool:
+        return math.isfinite(float(a)) and math.isfinite(float(b)) and abs(float(a) - float(b)) <= tol
+
+    checks = {
+        "dimensionsMatch320x240": sidecar.get("width") == 320 and sidecar.get("height") == 240,
+        "rendererIsMapscene": sidecar.get("renderer") == "forge3d.mapscene.render",
+        "revisionMatchesSession": sidecar.get("revision") == scene_rec["revision"],
+        "handoffKeyPresent": isinstance(sidecar.get("handoffKey"), str) and len(sidecar["handoffKey"]) > 0,
+        "outputKeyStripped": "output" not in sidecar and "id" not in sidecar,
+        "frameMsPositive": isinstance(sidecar.get("frameMs"), (int, float)) and sidecar["frameMs"] > 0,
+        "exposureMatchesRequest": _approx(sidecar["exposure"], req_render["exposure"]),
+        "iblIntensityMatchesRequest": _approx(sidecar["iblIntensity"], req_render["iblIntensity"]),
+        "environmentNull": sidecar.get("environment") is None,
+        "envBgIntensityMatchesRequest": _approx(
+            sidecar["environmentBackgroundIntensity"], req_render["environmentBackgroundIntensity"]
+        ),
+        "shadowsMatchesRequest": sidecar.get("shadows") is req_render["shadows"],
+        "zScalePositiveFinite": isinstance(sidecar.get("zScale"), (int, float)) and math.isfinite(sidecar["zScale"]) and sidecar["zScale"] > 0,
+        "cameraFieldsFinite": (
+            isinstance(sidecar.get("camera"), dict)
+            and all(math.isfinite(float(sidecar["camera"][k])) for k in ("fovDeg", "phiDeg", "thetaDeg", "radius", "rollDeg"))
+            and isinstance(sidecar["camera"].get("target"), list)
+            and len(sidecar["camera"]["target"]) == 3
+            and all(math.isfinite(float(v)) for v in sidecar["camera"]["target"])
+        ),
+        "sunFieldsFinite": (
+            isinstance(sidecar.get("sun"), dict)
+            and all(math.isfinite(float(sidecar["sun"][k])) for k in ("azimuthDeg", "elevationDeg", "intensity"))
+            and isinstance(sidecar["sun"].get("color"), list)
+            and len(sidecar["sun"]["color"]) == 3
+        ),
+        "qualitySkyMatchesRequest": (
+            sidecar["quality"]["sky"] is req_render["sky"]
+            and sidecar["quality"]["skyModel"] == req_render["skyModel"]
+            and _approx(sidecar["quality"]["skyTurbidity"], req_render["skyTurbidity"])
+            and _approx(sidecar["quality"]["skyGroundAlbedo"], req_render["skyGroundAlbedo"])
+            and _approx(sidecar["quality"]["skyExposure"], req_render["skyExposure"])
+        ),
+        "qualityAovAndDenoiseOff": (
+            sidecar["quality"]["aov"] == {"albedo": False, "normal": False, "depth": False}
+            and sidecar["quality"]["denoise"] is False
+            and sidecar["stillAov"] == {"albedo": False, "normal": False, "depth": False}
+            and sidecar["stillDenoise"] is False
+        ),
+        "meshesEmpty": sidecar.get("meshes") == [],
+        "cartographyMatchesStarter": (
+            any(l.get("type") == "relief" for l in sidecar.get("cartography", []))
+            and (
+                scene_id != "bryce"
+                or any(
+                    l.get("type") == "imagery" and "Bryce_Canyon_naip.tif" in str(l.get("path", ""))
+                    for l in sidecar.get("cartography", [])
+                )
+            )
+        ),
+        "collisionRefusedByStudioShell": scene_rec["collisionRefusedByStudioShell"] is True,
+        "allHashesUnchanged": (
+            scene_rec["pngSha256Before"] == scene_rec["pngSha256After"] == sha256_file(png_path)
+            and scene_rec["jsonSha256Before"] == scene_rec["jsonSha256After"] == sha256_file(json_path)
+        ),
+    }
+    failed_checks = [k for k, v in checks.items() if not v]
+    if failed_checks:
+        raise RuntimeError(f"Sidecar/RGB verification failed for {scene_id}: {failed_checks}")
+
+    npy_path = out_dir / f"{scene_id}-rgb.npy"
+    np.save(npy_path, rgb)
+    return {
+        "pngPath": str(png_path),
+        "jsonPath": str(json_path),
+        "rgbNpyPath": str(npy_path),
+        "pngMode": mode,
+        "dimensions": size,
+        "rgbMean": [round(float(x), 3) for x in rgb.mean(axis=(0, 1))],
+        "rgbStd": round(float(rgb.std()), 3),
+        "pngSha256Before": scene_rec["pngSha256Before"],
+        "pngSha256After": scene_rec["pngSha256After"],
+        "jsonSha256Before": scene_rec["jsonSha256Before"],
+        "jsonSha256After": scene_rec["jsonSha256After"],
+        "collisionRefusedByStudioShell": True,
+        "collisionError": scene_rec["collisionError"],
+        "allHashesUnchanged": True,
+        "sidecarVerificationChecks": checks,
+    }
+
+
+def run_studio_positive_controls(
+    worktree_root: Path,
+    extracted_offline_dir: Path,
+    python_exe: Path,
+    lane_root: Path,
+    expected_version: str,
+    lane_name: str,
+    out_dir: Path,
+    log_path: Path,
+) -> dict[str, Any]:
+    driver = worktree_root / "scripts" / "phase-a" / "a03_studio_stills.mjs"
+    cmd = [
+        "node",
+        str(driver),
+        str(extracted_offline_dir),
+        str(python_exe),
+        str(lane_root),
+        expected_version,
+        lane_name,
+        str(out_dir),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(worktree_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=300,
+    )
+    log_path.write_text(
+        f"cmd: {' '.join(cmd)}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
+        encoding="utf-8",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Studio shell positive-control driver failed for {lane_name} (exit {proc.returncode}), "
+            f"see {log_path}:\n{proc.stderr[-1500:]}"
+        )
+    raw = json.loads((out_dir / "studio-stills-report.json").read_text(encoding="utf-8"))
+    verified_scenes = {
+        sid: verify_studio_sidecar_and_decode_rgb(sid, raw["scenes"][sid], out_dir)
+        for sid in ("swiss", "bryce")
+    }
+    summary = {
+        "lane": lane_name,
+        "command": " ".join(cmd),
+        "exitCode": proc.returncode,
+        "shellSourcePath": raw["shellSourcePath"],
+        "shellSha256": raw["shellSha256"],
+        "engineProbeFromStudio": raw["engineProbeFromStudio"],
+        "scenes": verified_scenes,
+    }
+    (out_dir / "positive-controls.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
 
 
 def run_worker(
@@ -629,13 +614,17 @@ def run_worker(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase A03: Lock the seven failing cases and positive controls.")
+    parser.add_argument("--worktree", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--snapshot-root", type=Path, required=True)
+    parser.add_argument("--extracted-offline-dir", type=Path, required=True)
     parser.add_argument("--python-exe", type=Path, required=True)
     parser.add_argument("--lanes-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    worktree_root = args.worktree.resolve()
     snapshot_root = args.snapshot_root.resolve()
+    extracted_offline_dir = args.extracted_offline_dir.resolve()
     python_exe = args.python_exe.resolve()
     lanes_dir = args.lanes_dir.resolve()
     out_dir = args.out_dir.resolve()
@@ -644,7 +633,6 @@ def main() -> int:
     control_root = lanes_dir / "control-98040910"
     public_root = lanes_dir / "public-1.53.1"
 
-    # Record fixture hashes
     fixture_hashes = {}
     for rel in FIXTURE_PATHS:
         p = snapshot_root / rel
@@ -658,7 +646,6 @@ def main() -> int:
     ctrl_pytest = run_paired_pytest(python_exe, snapshot_root, "control-98040910", control_root, out_dir)
     pub_pytest = run_paired_pytest(python_exe, snapshot_root, "public-1.53.1", public_root, out_dir)
 
-    # Assert exact A03 DoD #1 counts and failure categories
     ct = ctrl_pytest["totals"]
     pt = pub_pytest["totals"]
     if not (ct["tests"] == 7 and ct["passed"] == 7 and ct["failures"] == 0 and ct["errors"] == 0 and ct["skipped"] == 0):
@@ -669,24 +656,27 @@ def main() -> int:
     category_checks = {}
     for tc in pub_pytest["cases"]:
         name = tc["name"]
-        needle, category = EXPECTED_1531_FAILURE_PATTERNS[name]
+        needle, category, issue_ref = EXPECTED_1531_FAILURE_PATTERNS[name]
         matched = tc["status"] == "failed" and tc["detail"] is not None and (needle.lower() in tc["detail"].lower())
-        category_checks[name] = {"expectedCategory": category, "needle": needle, "matched": matched}
+        category_checks[name] = {
+            "expectedCategory": category,
+            "needle": needle,
+            "issueReference": issue_ref,
+            "matched": matched,
+        }
         if not matched:
             raise RuntimeError(f"Public 1.53.1 failure category mismatch for {name}: {tc['detail']}")
 
-    # 2. Positive controls: Swiss & Bryce 320x240 + collision refusal on both lanes
+    # 2. Positive controls through Studio's ACTUAL extracted shell binary on BOTH lanes
     pos_ctrl_dir = out_dir / "positive-controls" / "control-98040910"
     pos_pub_dir = out_dir / "positive-controls" / "public-1.53.1"
-    pos_ctrl = run_worker(
-        python_exe, control_root, SWISS_BRYCE_WORKER,
-        [str(snapshot_root), str(pos_ctrl_dir), "control-98040910"],
-        out_dir / "positive-controls-control-98040910.log",
+    pos_ctrl = run_studio_positive_controls(
+        worktree_root, extracted_offline_dir, python_exe, control_root, "1.49.0", "control-98040910",
+        pos_ctrl_dir, out_dir / "positive-controls-control-98040910.log",
     )
-    pos_pub = run_worker(
-        python_exe, public_root, SWISS_BRYCE_WORKER,
-        [str(snapshot_root), str(pos_pub_dir), "public-1.53.1"],
-        out_dir / "positive-controls-public-1.53.1.log",
+    pos_pub = run_studio_positive_controls(
+        worktree_root, extracted_offline_dir, python_exe, public_root, "1.53.1", "public-1.53.1",
+        pos_pub_dir, out_dir / "positive-controls-public-1.53.1.log",
     )
 
     # 3. Isolated diagnostic replays on both lanes
@@ -703,7 +693,7 @@ def main() -> int:
         out_dir / "isolated-replay-public-1.53.1.log",
     )
 
-    # 4. Compute cross-lane per-case diffs
+    # 4. Cross-lane pixel diffs
     import numpy as np
     cross_diffs: dict[str, Any] = {}
     for sid in ("swiss", "bryce"):
@@ -738,8 +728,8 @@ def main() -> int:
         "taskId": "A03",
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "pairedPytest": {
-            "control": ctrl_pytest["totals"],
-            "public1531": pub_pytest["totals"],
+            "control": {**ctrl_pytest["totals"], "exitCode": ctrl_pytest["exitCode"], "command": ctrl_pytest["command"]},
+            "public1531": {**pub_pytest["totals"], "exitCode": pub_pytest["exitCode"], "command": pub_pytest["command"]},
             "public1531FailureCategories": category_checks,
         },
         "positiveControls": {
@@ -764,7 +754,8 @@ def main() -> int:
         "controlPytest": ct,
         "public1531Pytest": pt,
         "allSevenFailureCategoriesMatched": True,
-        "swissBryceCollisionProtectedBothLanes": True,
+        "swissBryceViaRealStudioShellBothLanes": True,
+        "swissBryceFullSidecarAndCollisionVerified": True,
         "replayControl": rep_ctrl_summary,
         "replayPublic1531": rep_pub_summary,
         "outDir": str(out_dir),

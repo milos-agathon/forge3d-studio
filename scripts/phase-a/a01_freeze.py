@@ -565,6 +565,101 @@ def archive_engine_commit_modules(engine_repo: Path, commit: str) -> dict[str, d
     return result
 
 
+def restore_and_verify_full_engine_snapshots(
+    engine_repo: Path,
+    commit: str,
+    snap_root: Path,
+    label: str,
+) -> dict[str, Any]:
+    """Restore the COMPLETE engine repository at `commit` twice independently via
+    `git archive` (local-only, bypassing LFS network smudge and disabling autocrlf
+    so extracted bytes match canonical Git blobs), hash every file in both
+    restorations, and require zero unexpected changes."""
+    no_lfs = [
+        "-c", "core.autocrlf=false",
+        "-c", "filter.lfs.smudge=",
+        "-c", "filter.lfs.process=",
+        "-c", "filter.lfs.required=false",
+    ]
+    dir1 = snap_root / f"engine-{label}-snap-1"
+
+    def _restore_to_disk_and_hash(dest: Path) -> tuple[str, dict[str, str], int]:
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        tar_bytes = git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", commit)
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            tf.extractall(dest, filter="data")
+        file_hashes: dict[str, str] = {}
+        total_bytes = 0
+        for p in sorted(dest.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(dest).as_posix()
+                file_hashes[rel] = sha256_file(p)
+                total_bytes += p.stat().st_size
+        tree_digest = sha256_bytes(
+            json.dumps(file_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        return tree_digest, file_hashes, total_bytes
+
+    def _restore_second_archive_and_hash() -> tuple[str, dict[str, str], int]:
+        tar_bytes = git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", commit)
+        file_hashes: dict[str, str] = {}
+        total_bytes = 0
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.isfile():
+                    extracted = tf.extractfile(member)
+                    assert extracted is not None
+                    data = extracted.read()
+                    rel = Path(member.name).as_posix()
+                    file_hashes[rel] = sha256_bytes(data)
+                    total_bytes += len(data)
+        tree_digest = sha256_bytes(
+            json.dumps(file_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        return tree_digest, file_hashes, total_bytes
+
+    try:
+        digest1, map1, bytes1 = _restore_to_disk_and_hash(dir1)
+        digest2, map2, bytes2 = _restore_second_archive_and_hash()
+        mismatched = sorted(
+            k for k in (set(map1) | set(map2)) if map1.get(k) != map2.get(k)
+        )
+        expected_cargo_lock = sha256_bytes(git_bytes(engine_repo, "show", f"{commit}:Cargo.lock"))
+        cargo_lock_matches = (
+            map1.get("Cargo.lock") == expected_cargo_lock
+            and map2.get("Cargo.lock") == expected_cargo_lock
+        )
+        key_modules_present = all(
+            m in map1 and m in map2 and map1[m] == map2[m]
+            for m in ENGINE_PIN_MODULES
+        )
+        return {
+            "commit": commit,
+            "fileCountSnap1": len(map1),
+            "fileCountSnap2": len(map2),
+            "totalBytesSnap1": bytes1,
+            "totalBytesSnap2": bytes2,
+            "fullTreeDigestSnap1": digest1,
+            "fullTreeDigestSnap2": digest2,
+            "cargoLockSha256": expected_cargo_lock,
+            "cargoLockVerifiedInBothSnapshots": cargo_lock_matches,
+            "keyModulesVerifiedInBothSnapshots": key_modules_present,
+            "mismatchedPaths": mismatched,
+            "zeroUnexpectedChanges": (
+                digest1 == digest2
+                and len(map1) == len(map2)
+                and len(map1) > 0
+                and len(mismatched) == 0
+                and cargo_lock_matches
+                and key_modules_present
+            ),
+        }
+    finally:
+        shutil.rmtree(dir1, ignore_errors=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase A01: Freeze both repos and verify snapshots/tampers.")
     parser.add_argument("--studio-repo", type=Path, default=Path(r"D:\forge3d-studio"))
@@ -724,10 +819,15 @@ def main() -> int:
             "liveWorktreeHead": engine_head,
             "liveWorktreeBranch": engine_branch,
             "liveWorktreeDiffSha256": engine_pre_diff_sha,
-            "liveWorktreeStatusSummary": {
+            "liveWorktreeStatusSha256": engine_pre_status_sha,
+            "liveWorktreeStatus": {
                 "modifiedCount": len(engine_status["modified"]),
+                "modifiedPaths": engine_status["modified"],
                 "deletedCount": len(engine_status["deleted"]),
+                "deletedPaths": engine_status["deleted"],
                 "untrackedCount": len(engine_status["untracked"]),
+                "untrackedPaths": engine_status["untracked"],
+                "other": engine_status["other"],
                 "preservedUntouched": True,
             },
             "controlCommit": ENGINE_CONTROL_COMMIT,
@@ -758,19 +858,25 @@ def main() -> int:
     verify_a = verify_tree_against_manifest(snap_a, manifest)
     verify_b = verify_tree_against_manifest(snap_b, manifest)
 
-    # Also independently archive and verify the engine pin and upstream base twice.
-    no_lfs = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"]
-    engine_pin_archive_1 = sha256_bytes(git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", ENGINE_CONTROL_COMMIT, "python/forge3d"))
-    engine_pin_archive_2 = sha256_bytes(git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", ENGINE_CONTROL_COMMIT, "python/forge3d"))
-    engine_up_archive_1 = sha256_bytes(git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", ENGINE_UPSTREAM_COMMIT, "python/forge3d"))
-    engine_up_archive_2 = sha256_bytes(git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", ENGINE_UPSTREAM_COMMIT, "python/forge3d"))
+    # Also independently restore and verify the COMPLETE engine snapshots twice
+    # for both the pinned control commit (98040910) and intended upstream base (v1.53.1).
+    engine_control_snaps = restore_and_verify_full_engine_snapshots(
+        engine_repo, ENGINE_CONTROL_COMMIT, snap_root, "control-98040910"
+    )
+    engine_upstream_snaps = restore_and_verify_full_engine_snapshots(
+        engine_repo, ENGINE_UPSTREAM_COMMIT, snap_root, "upstream-v1531"
+    )
+    manifest["engine"]["fullSnapshotVerification"] = {
+        "controlPin98040910": engine_control_snaps,
+        "upstreamBaseV1531": engine_upstream_snaps,
+    }
 
     tree_digests = {
         "liveStudioTreeDigest": tree_digest,
         "liveStudioSourceFingerprint": source_fingerprint,
         "snapshot1": verify_a,
         "snapshot2": verify_b,
-        "zeroUnexpectedChanges": (
+        "studioZeroUnexpectedChanges": (
             verify_a["ok"]
             and verify_b["ok"]
             and verify_a["treeDigest"] == tree_digest
@@ -778,18 +884,20 @@ def main() -> int:
             and verify_a["sourceFingerprint"] == source_fingerprint
             and verify_b["sourceFingerprint"] == source_fingerprint
         ),
-        "engineArchives": {
-            "controlPin98040910": {
-                "digest1": engine_pin_archive_1,
-                "digest2": engine_pin_archive_2,
-                "equal": engine_pin_archive_1 == engine_pin_archive_2,
-            },
-            "upstreamBaseV1531": {
-                "digest1": engine_up_archive_1,
-                "digest2": engine_up_archive_2,
-                "equal": engine_up_archive_1 == engine_up_archive_2,
-            },
+        "engineFullSnapshots": {
+            "controlPin98040910": engine_control_snaps,
+            "upstreamBaseV1531": engine_upstream_snaps,
         },
+        "zeroUnexpectedChanges": (
+            verify_a["ok"]
+            and verify_b["ok"]
+            and verify_a["treeDigest"] == tree_digest
+            and verify_b["treeDigest"] == tree_digest
+            and verify_a["sourceFingerprint"] == source_fingerprint
+            and verify_b["sourceFingerprint"] == source_fingerprint
+            and engine_control_snaps["zeroUnexpectedChanges"]
+            and engine_upstream_snaps["zeroUnexpectedChanges"]
+        ),
     }
     if not tree_digests["zeroUnexpectedChanges"]:
         raise RuntimeError(f"Dual snapshot recomputation mismatch: {tree_digests}")
