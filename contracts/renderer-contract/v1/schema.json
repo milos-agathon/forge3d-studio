@@ -1,0 +1,428 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forge3d-studio.local/contracts/renderer-contract/v1/schema.json",
+  "title": "Forge3D Studio Renderer Contract v1.0.0",
+  "description": "Versioned wire contract covering engine identity, render requests, render replies, structured mesh reports, job receipts, and failure policies.",
+  "type": "object",
+  "required": ["contractVersion", "messageType"],
+  "properties": {
+    "contractVersion": {
+      "const": "1.0.0"
+    },
+    "messageType": {
+      "enum": ["render_request", "render_reply", "job_receipt"]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/RenderRequestMessage" },
+    { "$ref": "#/$defs/RenderReplyMessage" },
+    { "$ref": "#/$defs/JobReceiptMessage" }
+  ],
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "CapabilityId": {
+      "type": "string",
+      "enum": [
+        "render.terrain_still",
+        "mesh.camera_projection",
+        "io.write_hdr",
+        "sky.hdri_backdrop",
+        "lighting.ibl_intensity",
+        "frame.in_memory_aov",
+        "frame.terrain_projection",
+        "aov.albedo",
+        "aov.normal",
+        "aov.depth",
+        "denoise.oidn_runtime",
+        "render.keyed_frame"
+      ]
+    },
+    "EngineIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pythonExecutable",
+        "packageVersion",
+        "forge3dFile",
+        "nativeExtensionPath",
+        "nativeExtensionSha256",
+        "adapter",
+        "backend",
+        "contractVersion"
+      ],
+      "properties": {
+        "pythonExecutable": { "type": "string", "minLength": 1 },
+        "packageVersion": { "type": "string", "minLength": 1 },
+        "forge3dFile": { "type": "string", "minLength": 1 },
+        "nativeExtensionPath": { "type": "string", "minLength": 1 },
+        "nativeExtensionSha256": { "$ref": "#/$defs/Sha256Hex" },
+        "wheelSha256": { "type": ["string", "null"] },
+        "adapter": { "type": "string", "minLength": 1 },
+        "backend": { "type": "string", "minLength": 1 },
+        "driverVersion": { "type": ["string", "null"] },
+        "contractVersion": { "const": "1.0.0" }
+      }
+    },
+    "CameraSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phiDeg", "thetaDeg", "target"],
+      "properties": {
+        "handedness": { "const": "right-handed-z-up" },
+        "coordinateFrame": { "const": "mesh:zup:north:dem" },
+        "units": { "const": "metres" },
+        "phiDeg": { "type": "number" },
+        "thetaDeg": { "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 180.0 },
+        "rollDeg": { "type": "number", "minimum": -180.0, "maximum": 180.0 },
+        "radius": { "type": ["number", "null"], "exclusiveMinimum": 0.0 },
+        "target": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "fovDeg": { "type": ["number", "null"], "exclusiveMinimum": 0.0, "exclusiveMaximum": 180.0 },
+        "clip": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0.0 },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      }
+    },
+    "SunSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["azimuthDeg", "elevationDeg", "intensity", "color"],
+      "properties": {
+        "azimuthDeg": { "type": "number" },
+        "elevationDeg": { "type": "number", "minimum": -90.0, "maximum": 90.0 },
+        "intensity": { "type": "number", "minimum": 0.0 },
+        "color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0.0 },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      }
+    },
+    "AovRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["albedo", "normal", "depth"],
+      "properties": {
+        "albedo": { "type": "boolean" },
+        "normal": { "type": "boolean" },
+        "depth": { "type": "boolean" }
+      }
+    },
+    "QualitySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "shadows", "sky", "aov", "denoise"],
+      "properties": {
+        "mode": { "enum": ["preview", "final"] },
+        "shadows": { "type": "boolean" },
+        "sky": { "type": "boolean" },
+        "skyModel": { "enum": ["hosek", "preetham", "aether", "hdri"] },
+        "skyTurbidity": { "type": "number", "exclusiveMinimum": 0.0 },
+        "skyGroundAlbedo": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "skyExposure": { "type": "number", "minimum": 0.0 },
+        "aov": { "$ref": "#/$defs/AovRequest" },
+        "denoise": { "type": "boolean" }
+      }
+    },
+    "MeshRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objectId", "path", "transform"],
+      "properties": {
+        "objectId": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "transform": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 16,
+          "maxItems": 16
+        },
+        "node": { "type": ["string", "null"] }
+      }
+    },
+    "CartographyLayerRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id", "type", "visible"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "enum": ["imagery", "elevationRamp", "vector", "polygon", "graticule", "labels", "plate"] },
+        "visible": { "type": "boolean" }
+      }
+    },
+    "KeyedFrameSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sequenceId", "frameIndex", "totalFrames", "timeSec"],
+      "properties": {
+        "sequenceId": { "type": "string", "minLength": 1 },
+        "frameIndex": { "type": "integer", "minimum": 0 },
+        "totalFrames": { "type": "integer", "minimum": 1 },
+        "timeSec": { "type": "number", "minimum": 0.0 }
+      }
+    },
+    "RenderRequestMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contractVersion",
+        "messageType",
+        "requestId",
+        "sessionId",
+        "revision",
+        "sequence",
+        "kind",
+        "dem",
+        "width",
+        "height",
+        "zScale",
+        "exposure",
+        "iblIntensity",
+        "environment",
+        "environmentBackgroundIntensity",
+        "camera",
+        "sun",
+        "quality",
+        "cartography",
+        "meshes"
+      ],
+      "properties": {
+        "contractVersion": { "const": "1.0.0" },
+        "messageType": { "const": "render_request" },
+        "requestId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 0 },
+        "kind": { "enum": ["preview", "still", "keyed-frame"] },
+        "dem": { "type": "string", "minLength": 1 },
+        "width": { "type": "integer", "minimum": 64, "maximum": 4096 },
+        "height": { "type": "integer", "minimum": 64, "maximum": 4096 },
+        "zScale": { "type": "number", "minimum": 0.1, "maximum": 50.0 },
+        "exposure": { "type": "number", "exclusiveMinimum": 0.0 },
+        "iblIntensity": { "type": "number", "minimum": 0.0 },
+        "environment": { "type": ["string", "null"] },
+        "environmentBackgroundIntensity": { "type": "number", "minimum": 0.0 },
+        "camera": { "$ref": "#/$defs/CameraSpec" },
+        "sun": { "$ref": "#/$defs/SunSpec" },
+        "quality": { "$ref": "#/$defs/QualitySpec" },
+        "cartography": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CartographyLayerRequest" }
+        },
+        "meshes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MeshRequest" }
+        },
+        "keyedFrame": { "oneOf": [{ "$ref": "#/$defs/KeyedFrameSpec" }, { "type": "null" }] },
+        "output": { "type": ["string", "null"] },
+        "expectedCapabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CapabilityId" },
+          "uniqueItems": true
+        },
+        "availableCapabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CapabilityId" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "MeshDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objectId", "disposition"],
+      "properties": {
+        "objectId": { "type": "string", "minLength": 1 },
+        "disposition": {
+          "enum": [
+            "rendered",
+            "skipped_node_scoped",
+            "skipped_empty_mask",
+            "failed_import",
+            "failed_render",
+            "unsupported_camera"
+          ]
+        },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "MeshReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestedIds", "renderedIds", "dispositions"],
+      "properties": {
+        "requestedIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "renderedIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "dispositions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MeshDisposition" }
+        }
+      }
+    },
+    "PlaneMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "width", "height", "dtype", "channels", "colorSpace", "pixelOrigin"],
+      "properties": {
+        "channel": { "enum": ["beauty", "albedo", "normal", "depth", "plate"] },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "dtype": { "enum": ["uint8", "float32"] },
+        "channels": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "colorSpace": { "enum": ["srgb", "linear_rgb", "world_normal", "linear_depth"] },
+        "pixelOrigin": { "const": "top-left" },
+        "invalidSentinel": { "type": ["number", "string", "null"] },
+        "path": { "type": ["string", "null"] },
+        "sha256": { "type": ["string", "null"] }
+      }
+    },
+    "ContractError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {
+          "enum": [
+            "capability_unsupported",
+            "camera_invalid",
+            "mesh_missing_or_failed",
+            "hdr_invalid_or_missing",
+            "ibl_invalid",
+            "aov_unavailable",
+            "denoise_unavailable",
+            "plate_depth_unavailable",
+            "destination_collision",
+            "publication_io_error",
+            "cancelled",
+            "stale_session_or_engine",
+            "malformed_reply",
+            "renderer_failed"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "missingCapabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CapabilityId" },
+          "uniqueItems": true
+        },
+        "remediation": { "type": ["string", "null"] },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "RenderReplyMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contractVersion",
+        "messageType",
+        "requestId",
+        "sessionId",
+        "revision",
+        "sequence",
+        "status",
+        "publishedFiles"
+      ],
+      "properties": {
+        "contractVersion": { "const": "1.0.0" },
+        "messageType": { "const": "render_reply" },
+        "requestId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 0 },
+        "status": {
+          "enum": ["ok", "unsupported", "partial", "cancelled", "stale", "malformed", "failed"]
+        },
+        "engineIdentity": { "oneOf": [{ "$ref": "#/$defs/EngineIdentity" }, { "type": "null" }] },
+        "width": { "type": ["integer", "null"], "minimum": 64, "maximum": 4096 },
+        "height": { "type": ["integer", "null"], "minimum": 64, "maximum": 4096 },
+        "renderPath": { "type": ["string", "null"] },
+        "temporal": { "type": ["boolean", "null"] },
+        "pixelOrigin": { "type": ["string", "null"], "enum": ["top-left", null] },
+        "planes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlaneMetadata" }
+        },
+        "meshReport": { "oneOf": [{ "$ref": "#/$defs/MeshReport" }, { "type": "null" }] },
+        "plateProduced": { "type": ["boolean", "null"] },
+        "plateSkippedFor": { "type": ["string", "null"] },
+        "projectionAvailable": { "type": ["boolean", "null"] },
+        "publishedFiles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "error": { "oneOf": [{ "$ref": "#/$defs/ContractError" }, { "type": "null" }] }
+      }
+    },
+    "JobReceiptMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contractVersion",
+        "messageType",
+        "jobId",
+        "requestId",
+        "sessionId",
+        "revision",
+        "sequence",
+        "kind",
+        "status",
+        "engineIdentity",
+        "requiredCapabilities",
+        "expectedFiles",
+        "publishedFiles"
+      ],
+      "properties": {
+        "contractVersion": { "const": "1.0.0" },
+        "messageType": { "const": "job_receipt" },
+        "jobId": { "type": "string", "minLength": 1 },
+        "requestId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 0 },
+        "frameIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "sequenceId": { "type": ["string", "null"] },
+        "kind": { "enum": ["preview", "still", "keyed-frame"] },
+        "status": {
+          "enum": ["ok", "unsupported", "partial", "cancelled", "stale", "malformed", "failed"]
+        },
+        "engineIdentity": { "$ref": "#/$defs/EngineIdentity" },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CapabilityId" },
+          "uniqueItems": true
+        },
+        "expectedFiles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "publishedFiles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "error": { "oneOf": [{ "$ref": "#/$defs/ContractError" }, { "type": "null" }] }
+      }
+    }
+  }
+}

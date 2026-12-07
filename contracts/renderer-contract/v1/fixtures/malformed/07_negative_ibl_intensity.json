@@ -1,0 +1,65 @@
+{
+  "contractVersion": "1.0.0",
+  "messageType": "render_request",
+  "requestId": "m7",
+  "sessionId": 1,
+  "revision": 4,
+  "sequence": 12,
+  "kind": "still",
+  "dem": "assets/tif/Mount_Fuji_30m.tif",
+  "width": 512,
+  "height": 512,
+  "zScale": 1.0,
+  "exposure": 1.35,
+  "iblIntensity": -0.1,
+  "environment": null,
+  "environmentBackgroundIntensity": 1.0,
+  "camera": {
+    "handedness": "right-handed-z-up",
+    "coordinateFrame": "mesh:zup:north:dem",
+    "units": "metres",
+    "phiDeg": 90.0,
+    "thetaDeg": 45.0,
+    "rollDeg": 0.0,
+    "radius": 24000.0,
+    "target": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "fovDeg": 45.0,
+    "clip": [
+      10.0,
+      400000.0
+    ]
+  },
+  "sun": {
+    "azimuthDeg": 315.0,
+    "elevationDeg": 35.0,
+    "intensity": 3.0,
+    "color": [
+      1.0,
+      0.97,
+      0.92
+    ]
+  },
+  "quality": {
+    "mode": "final",
+    "shadows": true,
+    "sky": true,
+    "skyModel": "hosek",
+    "skyTurbidity": 2.0,
+    "skyGroundAlbedo": 0.3,
+    "skyExposure": 0.08,
+    "aov": {
+      "albedo": false,
+      "normal": false,
+      "depth": false
+    },
+    "denoise": false
+  },
+  "cartography": [],
+  "meshes": [],
+  "keyedFrame": null,
+  "output": "C:/exports/still.png"
+}

@@ -1,0 +1,40 @@
+{
+  "contractVersion": "1.0.0",
+  "messageType": "render_reply",
+  "requestId": "req-pol-2",
+  "sessionId": 1,
+  "revision": 4,
+  "sequence": 12,
+  "status": "partial",
+  "engineIdentity": {
+    "pythonExecutable": "D:/forge3d-studio/.worktrees/phase-a-baseline/.phase-a-env/py313/Scripts/python.exe",
+    "packageVersion": "1.49.0",
+    "forge3dFile": "D:/forge3d-studio/.worktrees/phase-a-baseline/.phase-a-env/lanes/control-98040910/forge3d/__init__.py",
+    "nativeExtensionPath": "D:/forge3d-studio/.worktrees/phase-a-baseline/.phase-a-env/lanes/control-98040910/forge3d/_forge3d.pyd",
+    "nativeExtensionSha256": "2c821c7f9a14dc79cd69faa535309ec43e7e73f1fcd159fec8343c7cb084a3f4",
+    "wheelSha256": "546a9f2f03054024e0a2eaa990a13333d051dd9682358be9b085ba36ab6eefc5",
+    "adapter": "NVIDIA GeForce RTX 3070",
+    "backend": "Vulkan",
+    "driverVersion": "610.60",
+    "contractVersion": "1.0.0"
+  },
+  "width": null,
+  "height": null,
+  "renderPath": null,
+  "temporal": null,
+  "pixelOrigin": null,
+  "planes": [],
+  "meshReport": null,
+  "plateProduced": null,
+  "plateSkippedFor": null,
+  "projectionAvailable": null,
+  "publishedFiles": [
+    "C:/exports/still.json"
+  ],
+  "error": {
+    "code": "publication_io_error",
+    "message": "Disk full while linking still.png after still.json was published.",
+    "retryable": true,
+    "remediation": "Select a verified Forge3D build supporting all required capabilities."
+  }
+}
