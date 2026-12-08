@@ -12,6 +12,7 @@ import { until } from "./viewport-desktop.mjs";
 import { makeReleaseFixtures, retain, structure } from "./vp30-33/fixtures.mjs";
 import { activate, backend, fitViewport, invoke, menu, open, raf, saveReopen, state } from "./vp30-33/page.mjs";
 import { desktopRelease, observeReleaseViewport, releaseProbe } from "./vp30-33/release.mjs";
+import { inventoryGpu } from "./rev3/gpu-inventory.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const { values } = parseArgs({ options: {
@@ -22,9 +23,12 @@ const out = resolve(values.out);
 await mkdir(out);
 const fixtures = await makeReleaseFixtures(root, join(out, "fixtures"));
 const manifest = await structure(join(root, "docs", "vp18-fixtures", "manifest.json"));
+const gpuProviders = inventoryGpu();
 const report = { base: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
   host: { os: version(), build: release(), arch: arch(),
-    gpu: execFileSync("nvidia-smi", ["--query-gpu=name,driver_version", "--format=csv,noheader"], { encoding: "utf8" }).trim() },
+    gpu: gpuProviders.nvidia.details ??
+      (gpuProviders.windows.adapters.map(adapter => `${adapter.Name}, ${adapter.DriverVersion}`).join("\n") || "unavailable"),
+    gpuProviders },
   cases: {} };
 
 // Keep the signed C fixture for the healthy control. On a working copy, two
@@ -234,7 +238,8 @@ async function audit(cdp, trace, result, kind, fault) {
     assert.deepEqual(result.compatibilityModules.transitive, []);
     assert.deepEqual(imports.filter(url => /threeEditor|three.module|OrbitControls|TransformControls/i.test(url)), []);
     assert.ok(writes.length, "No Canvas 2D pixels were presented");
-    assert.deepEqual(result.trace.live, []);
+    assert.deepEqual(result.trace.live.map(({ type, canvas }) => [type, canvas]),
+      [["2d", "viewport-canvas viewport-canvas--compatibility"]]);
     assert.deepEqual(contexts.filter(call => call.name === "2d").map(call => [call.className, call.name]),
       [["viewport-canvas viewport-canvas--compatibility", "2d"]]);
     assert.deepEqual(contexts.filter(call => call.name.includes("webgl")), []);

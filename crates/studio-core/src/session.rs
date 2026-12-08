@@ -13,7 +13,7 @@ use crate::command::Command;
 use crate::editor::{Applied, Editor, SessionState, TerrainCompatibilityReason};
 use crate::error::StudioError;
 use crate::ids::{AssetId, ObjectId};
-use crate::persist::{load, save_atomic};
+use crate::persist::load;
 use crate::project::{Project, TerrainSeed, UNTITLED};
 
 /// How often the desktop shell considers writing a recovery snapshot.
@@ -67,6 +67,19 @@ impl Session {
         self.editor.as_ref().map(|_| self.session_id)
     }
 
+    /// Also distinguishes successive empty sessions after closing a project.
+    pub fn generation(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::is_dirty)
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.editor.as_ref().and_then(Editor::path)
+    }
+
     pub fn matches_project_snapshot(&self, sequence: u64) -> bool {
         self.editor
             .as_ref()
@@ -108,29 +121,65 @@ impl Session {
         terrain: Option<TerrainSeed>,
     ) -> SessionState {
         let project = Project::starter(name.unwrap_or_else(|| UNTITLED.to_owned()), terrain);
-        self.begin(Editor::new(project))
+        self.publish_project(Editor::new(project))
+    }
+
+    /// Publish the new session only after all starter edits have succeeded.
+    pub fn new_project_with_recipe(
+        &mut self,
+        name: Option<String>,
+        terrain: Option<TerrainSeed>,
+        recipe: impl FnOnce(&SessionState) -> Result<Vec<Command>, StudioError>,
+    ) -> Result<SessionState, StudioError> {
+        let candidate = Self::prepare_project_with_recipe(name, terrain, recipe)?;
+        Ok(self.publish_project(candidate))
+    }
+
+    /// Build and validate a starter before a replacement can write any files.
+    pub fn prepare_project_with_recipe(
+        name: Option<String>,
+        terrain: Option<TerrainSeed>,
+        recipe: impl FnOnce(&SessionState) -> Result<Vec<Command>, StudioError>,
+    ) -> Result<Editor, StudioError> {
+        let project = Project::starter(name.unwrap_or_else(|| UNTITLED.to_owned()), terrain);
+        project.validate().map_err(StudioError::invalid)?;
+        let mut candidate = Editor::new(project);
+        let commands = recipe(&candidate.state())?;
+        if !commands.is_empty() {
+            candidate.apply(Command::Batch { commands })?;
+        }
+        Ok(candidate)
     }
 
     /// Load a project file. The current session is only replaced on success.
     pub fn open_project(&mut self, path: &Path) -> Result<SessionState, StudioError> {
         let project = load(path)?;
-        Ok(self.begin(Editor::opened(project, path)))
+        Ok(self.publish_project(Editor::opened(project, path)))
     }
 
     /// Save to `path`, or to the session's path when omitted.
     pub fn save_project(&mut self, path: Option<PathBuf>) -> Result<SessionState, StudioError> {
+        self.save_with_policy(path, false)
+    }
+
+    pub fn save_with_policy(
+        &mut self,
+        path: Option<PathBuf>,
+        exclusive: bool,
+    ) -> Result<SessionState, StudioError> {
         let editor = self
             .editor
             .as_mut()
             .ok_or_else(|| StudioError::invalid("no project is open"))?;
-
         let target = path
             .or_else(|| editor.path().map(Path::to_path_buf))
             .ok_or_else(|| {
                 StudioError::invalid("this project has no path yet; choose a location first")
             })?;
         editor.check_save_target(&target)?;
-        save_atomic(&target, editor.project())?;
+        crate::persist::save_with_check(&target, editor.project(), exclusive, || {
+            editor.check_save_target(&target)
+        })?;
 
         editor.set_path(Some(target));
         editor.mark_saved();
@@ -203,6 +252,10 @@ impl Session {
 
     /// Swap in a recovered project. It stays dirty: the user still has to save.
     pub fn restore_recovery(&mut self, entry: &RecoveryEntry, project: Project) -> SessionState {
+        self.publish_project(Self::prepare_recovery(entry, project))
+    }
+
+    pub fn prepare_recovery(entry: &RecoveryEntry, project: Project) -> Editor {
         let mut editor = Editor::new(project);
         if let Some(source) = entry.source_path.as_deref() {
             editor.set_path(Some(PathBuf::from(source)));
@@ -215,7 +268,7 @@ impl Session {
                 editor.protect_terrain_source(reason);
             }
         }
-        self.begin(editor)
+        editor
     }
 
     pub fn close_project(&mut self) -> u64 {
@@ -280,7 +333,8 @@ impl Session {
         Ok(removed)
     }
 
-    fn begin(&mut self, editor: Editor) -> SessionState {
+    /// Publish an editor that has already been prepared and validated.
+    pub fn publish_project(&mut self, editor: Editor) -> SessionState {
         self.session_id += 1;
         let state = editor.state_for_session(self.session_id);
         self.editor = Some(editor);
@@ -297,6 +351,27 @@ mod tests {
     use crate::command::Command;
     use crate::math::Vec3;
     use crate::scene::ObjectKind;
+
+    #[test]
+    fn exclusive_save_keeps_existing_file_and_starter_failure_keeps_active_session() {
+        let mut session = Session::new();
+        let state = session.new_project(None);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("existing.studio3d");
+        std::fs::write(&target, b"original").unwrap();
+        assert!(session
+            .save_with_policy(Some(target.clone()), true)
+            .is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert!(session
+            .new_project_with_recipe(None, None, |_| Ok(vec![Command::DeleteObject {
+                id: crate::ids::new_id()
+            }]))
+            .is_err());
+        assert_eq!(session.active_id(), Some(state.session_id));
+        assert!(session.state().unwrap().dirty);
+        assert!(session.state().unwrap().path.is_none());
+    }
 
     fn temp_store() -> (tempfile::TempDir, AutosaveStore) {
         let dir = tempfile::tempdir().unwrap();

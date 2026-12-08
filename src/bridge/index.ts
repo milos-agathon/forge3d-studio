@@ -39,12 +39,13 @@ export interface StudioBridge {
   /** Per-parameter capability table, from studio-core. */
   capabilityTable(): Promise<CapabilityTable | null>;
   state(): Promise<SessionState | null>;
-  newProject(name?: string | null, preset?: string | null): Promise<SessionState>;
-  scenePresets(): Promise<ScenePreset[]>;
-  openProject(path: string): Promise<SessionState>;
-  saveProject(path: string | null, sessionId: number): Promise<SessionState>;
-  closeProject(): Promise<number>;
-  applyCommand(command: Command, sessionId: number, terrainGeneration?: number, expectedSequence?: number): Promise<EditResult | null>;
+  newProject(name?: string | null, preset?: string | null, guard?: ReplacementGuard): Promise<SessionState>;
+  scenePresets(availabilityOnly?: boolean): Promise<ScenePreset[]>;
+  downloadStarter(id: string): Promise<void>;
+  openProject(path: string, guard?: ReplacementGuard): Promise<SessionState>;
+  saveProject(path: string | null, sessionId: number, exclusive?: boolean, expectedSequence?: number): Promise<SessionState>;
+  closeProject(guard?: ReplacementGuard): Promise<number>;
+  applyCommand(command: Command, sessionId: number, terrainGeneration?: number, expectedSequence?: number, detailed?: boolean): Promise<EditResult | null>;
   undo(sessionId: number): Promise<EditResult>;
   redo(sessionId: number): Promise<EditResult>;
   setSelection(ids: string[], sessionId: number, selectionOrder: number, expectedRevision: number): Promise<SessionState>;
@@ -60,6 +61,7 @@ export interface StudioBridge {
     longitude: number,
     datetimeUtc: string,
     sessionId: number,
+    expectedSequence?: number,
   ): Promise<SolarResult>;
   /** Render one frame of an offline sequence to `output` (PNG). The shell
    *  evaluates the timeline on a clone, so the session's playhead does not
@@ -68,7 +70,7 @@ export interface StudioBridge {
   autosaveNow(): Promise<unknown>;
   autosaveStatus(): Promise<AutosaveStatus>;
   listRecovery(): Promise<RecoveryEntry[]>;
-  restoreRecovery(id: string): Promise<SessionState>;
+  restoreRecovery(id: string, guard?: ReplacementGuard): Promise<SessionState>;
   discardRecovery(id: string): Promise<void>;
   /** Read a `.gltf`/`.glb` file for import. Desktop shell only. */
   readMeshFile(path: string): Promise<MeshFilePayload>;
@@ -111,7 +113,7 @@ export interface StudioBridge {
   ): Promise<GraticuleGeometry & { ok: boolean }>;
   /** Replace the scene terrain's DEM with a raster the user picked — or add
    *  the terrain when the scene has none yet. Returns null if superseded. */
-  importTerrainDem(path: string, sessionId: number, terrainGeneration: number): Promise<SessionState | null>;
+  importTerrainDem(path: string, sessionId: number, terrainGeneration: number, expectedSequence?: number): Promise<SessionState | null>;
   /** Reserve an import or active DEM relink before resolving its file. */
   reserveTerrainSourceChange(sessionId: number, assetId?: string): Promise<number | null>;
   /** Probe a remote DEM with the engine's native COG reader before any download. */
@@ -128,9 +130,10 @@ export interface StudioBridge {
     path: string,
     sessionId: number,
     colour?: [number, number, number, number],
+    expectedSequence?: number,
   ): Promise<SessionState>;
   /** Add an imagery layer to the map's stack. */
-  addImageryLayer(path: string, sessionId: number, opacity?: number): Promise<SessionState>;
+  addImageryLayer(path: string, sessionId: number, opacity?: number, expectedSequence?: number): Promise<SessionState>;
   /** Add a vector layer to the map's stack. The colour is RGBA 0..=1 and the
    *  width is a symbol width in pixels. */
   addVectorLayer(
@@ -138,6 +141,7 @@ export interface StudioBridge {
     sessionId: number,
     colour?: [number, number, number, number],
     widthPx?: number,
+    expectedSequence?: number,
   ): Promise<SessionState>;
 
   // Forge3D workspace adapter
@@ -151,9 +155,17 @@ export interface StudioBridge {
     view?: RenderView,
   ): Promise<RenderFrame>;
   /** Render a full-resolution still; without a path it goes to renders/. */
-  renderStill(path: string | null, view: RenderView | null | undefined, sessionId: number): Promise<RenderFrame>;
+  renderStill(path: string | null, view: RenderView | null | undefined, sessionId: number, exclusive?: boolean, expectedSequence?: number): Promise<RenderFrame>;
+  renderPolicy(lowRam: boolean, reserved: boolean): Promise<number>;
+  renderHibernate(epoch: number, manual: boolean): Promise<boolean>;
   renderStatus(): Promise<RenderStatus>;
   renderStop(): Promise<RenderStatus>;
 }
 
 export type { Project };
+
+interface ReplacementGuard {
+  expectedSession: number;
+  expectedSequence?: number;
+  decision?: { kind: "discard" } | { kind: "save"; path: string | null };
+}

@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode 
 import { ChevronIcon } from "./icons";
 
 interface NumberFieldProps {
+  agentId?: string;
   label: string;
   value: number;
   step?: number;
@@ -19,6 +20,7 @@ interface NumberFieldProps {
  * stack and autosave with half-typed values.
  */
 export function NumberField({
+  agentId,
   label,
   value,
   step = 0.1,
@@ -55,7 +57,7 @@ export function NumberField({
     <label className="field" htmlFor={id}>
       <span className="field-label">{label}</span>
       <input
-        id={id}
+        id={id} data-agent-id={agentId}
         className="input input--number"
         type="number"
         inputMode="decimal"

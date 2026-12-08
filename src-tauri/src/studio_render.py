@@ -170,7 +170,7 @@ class RolledFrame:
 
 
 class StudioRenderer:
-    def __init__(self, dem_path: str, z_scale: float = 1.0) -> None:
+    def __init__(self, dem_path: str, z_scale: float = 1.0, *, low_ram: bool = False) -> None:
         import forge3d as f3d
 
         self.f3d = f3d
@@ -210,8 +210,9 @@ class StudioRenderer:
         # A land-cover raster is read whole (overviews or not, a 10 m national
         # raster costs ~9 s to decode), so the RGBA is cached by file identity.
         # Only the strength (the layer's opacity) is applied per request.
-        self._overlay_rgba_cache: Dict[tuple, np.ndarray] = {}
-        self._overlay_rgba_limit = 4
+        self._overlay_rgba_cache: Dict[tuple, tuple] = {}
+        self._overlay_rgba_limit = 1 if low_ram else 4
+        self._overlay_byte_limit = (32 if low_ram else 256) * 1024**2
 
         self.size: Optional[tuple[int, int]] = None
 
@@ -364,7 +365,12 @@ class StudioRenderer:
     def overlay_classes(self, overlay: Dict[str, Any]):
         """The class IDs a cached class raster holds (empty for an RGB one)."""
         entry = self._overlay_rgba_cache.get(self.overlay_key(overlay))
-        return list(entry[1]) if entry else []
+        if entry is not None:
+            return list(entry[1])
+        # A large drape can exceed the cache budget. Its tiny legend still
+        # belongs to the frame being composed, even after pixel eviction.
+        key, classes = getattr(self, "_last_overlay_classes", (None, ()))
+        return list(classes) if key == self.overlay_key(overlay) else []
 
     def overlay_key(self, overlay: Dict[str, Any]):
         """What the cached RGBA depends on: the file's identity and the class
@@ -396,8 +402,12 @@ class StudioRenderer:
         if entry is None:
             entry = self.read_overlay_rgba(overlay)
             self._overlay_rgba_cache[key] = entry
-            while len(self._overlay_rgba_cache) > self._overlay_rgba_limit:
+            while self._overlay_rgba_cache and (
+                len(self._overlay_rgba_cache) > self._overlay_rgba_limit
+                or sum(value[0].nbytes for value in self._overlay_rgba_cache.values()) > self._overlay_byte_limit
+            ):
                 self._overlay_rgba_cache.pop(next(iter(self._overlay_rgba_cache)))
+        self._last_overlay_classes = (key, tuple(entry[1]))
         rgba = entry[0]
         return {
             "rgba": np.ascontiguousarray(rgba),
@@ -3371,7 +3381,7 @@ def main() -> int:
         return 2
 
     try:
-        renderer = StudioRenderer(dem, z_scale=z_scale)
+        renderer = StudioRenderer(dem, z_scale=z_scale, low_ram=config.get("lowRam") is True)
     except Exception as exc:  # noqa: BLE001
         emit({"event": "error", "message": f"the renderer did not start: {exc}", "trace": traceback.format_exc()})
         return 3

@@ -3063,6 +3063,7 @@ name = "studio-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

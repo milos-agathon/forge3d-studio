@@ -95,9 +95,12 @@ export function compatibilityProjection(camera: ViewportCamera, width: number, h
   const right = normalise(cross(forward, camera.up));
   const up = cross(right, forward);
   const focal = height / (2 * Math.tan(camera.fovYDegrees * Math.PI / 360));
-  function view(point: Point): Point {
-    const offset = subtract(point, camera.eye);
-    return [dot(offset, right), dot(offset, up), dot(offset, forward)];
+  function view(point: Point, out: Point = [0,0,0]): Point {
+    const x = point[0]-camera.eye[0], y = point[1]-camera.eye[1], z = point[2]-camera.eye[2];
+    out[0] = x*right[0]+y*right[1]+z*right[2];
+    out[1] = x*up[0]+y*up[1]+z*up[2];
+    out[2] = x*forward[0]+y*forward[1]+z*forward[2];
+    return out;
   }
   function screen(x: number, y: number, z: number) {
     return { x: width / 2 + x * focal / z, y: height / 2 - y * focal / z };
@@ -233,7 +236,7 @@ function textureCoordinate(value: number, size: number, wrap?: Wrap) {
 }
 
 interface ShadowMap {
-  project(point: Point): Point;
+  project(point: Point, out?: Point): Point;
   light(x: number, y: number, z: number): number;
 }
 
@@ -249,9 +252,12 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
   const size = Math.max(128, Math.min(512, lighting.shadowResolution));
   const unitsPerTexel = 2 * radius / (size - 4);
   const depth = new Float32Array(size * size).fill(Infinity);
-  const project = (point: Point): Point => {
-    const offset = subtract(point, center);
-    return [size / 2 + dot(offset, right) / unitsPerTexel, size / 2 + dot(offset, up) / unitsPerTexel, dot(offset, direction)];
+  const project = (point: Point, out: Point = [0,0,0]): Point => {
+    const x = point[0]-center[0], y = point[1]-center[1], z = point[2]-center[2];
+    out[0] = size/2 + (x*right[0]+y*right[1]+z*right[2])/unitsPerTexel;
+    out[1] = size/2 + (x*up[0]+y*up[1]+z*up[2])/unitsPerTexel;
+    out[2] = x*direction[0]+y*direction[1]+z*direction[2];
+    return out;
   };
   for (const { geometry, terrain, material } of surfaces) {
     if (geometry.topology || material.alpha === "blend" || (!lighting.sunShadows && !terrain)) continue;
@@ -281,8 +287,14 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
   } };
 }
 
+// Opaque triangles finish synchronously. Blended draws retain their vertices
+// until depth sorting and must never share this scratch space.
+export function rasterScratch() {
+  return { world: [] as Point[], vertices: [] as Vertex[] };
+}
+
 export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, camera: ViewportCamera,
-  surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer) {
+  surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer, scratch = rasterScratch()) {
   const { width, height, data } = image;
   const projection = compatibilityProjection(camera, width, height);
   depth.fill(0);
@@ -320,15 +332,28 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
     const modulated = !lighting.solid && !!colours;
     const alpha = lighting.solid && material.alpha === "blend" ? "opaque" : material.alpha;
     const shadows = !material.unlit && (lighting.sunShadows || surface.terrain) ? shadowMap : undefined;
-    const world = Array.from({ length: positions.length / 3 }, (_, index) => pointAt(positions, index));
-    const vertices: Vertex[] = world.map((point, index) => ({
-      position: projection.view(point), shadow: shadows?.project(point) ?? [0, 0, 0],
-      u: uv?.[index * 2] ?? 0, v: uv?.[index * 2 + 1] ?? 0,
-      r: modulated ? colours[index * 4] : 1, g: modulated ? colours[index * 4 + 1] : 1,
-      b: modulated ? colours[index * 4 + 2] : 1, a: modulated ? colours[index * 4 + 3] : 1,
-      elevation: elevations?.[index] ?? 0,
-    }));
-    const count = indices?.length ?? vertices.length;
+    const n = positions.length / 3;
+    const { world, vertices } = alpha === "blend" || n > 65536 ? rasterScratch() : scratch;
+    for (let index = 0; index < n; index++) {
+      const point = world[index] ??= [0,0,0];
+      point[0] = positions[index*3];
+      point[1] = positions[index*3+1];
+      point[2] = positions[index*3+2];
+      const v = vertices[index] ??= {
+        position:[0,0,0], shadow:[0,0,0], u:0, v:0, r:1, g:1, b:1, a:1, elevation:0,
+      };
+      projection.view(point,v.position);
+      if (shadows) shadows.project(point,v.shadow);
+      else v.shadow.fill(0);
+      v.u = uv?.[index*2] ?? 0;
+      v.v = uv?.[index*2+1] ?? 0;
+      v.r = modulated ? colours[index*4] : 1;
+      v.g = modulated ? colours[index*4+1] : 1;
+      v.b = modulated ? colours[index*4+2] : 1;
+      v.a = modulated ? colours[index*4+3] : 1;
+      v.elevation = elevations?.[index] ?? 0;
+    }
+    const count = indices?.length ?? n;
     const exposure = material.unlit ? 1 : lighting.exposure;
 
     if (topology) {

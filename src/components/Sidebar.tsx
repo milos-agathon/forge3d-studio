@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef } from "react";
 
 import { useSession } from "../state/session-context";
 import { Timeline } from "./Timeline";
@@ -31,7 +31,7 @@ import {
  * object are different questions, and a 1000px scroll mixes them.
  */
 
-type PropsTab =
+export type PropsTab =
   | "render"
   | "scene"
   | "light"
@@ -40,7 +40,7 @@ type PropsTab =
   | "object"
   | "animation";
 
-const TABS: {
+export const TABS: {
   id: PropsTab;
   label: string;
   Icon: typeof SlidersIcon;
@@ -60,13 +60,13 @@ const TABS: {
   },
   {
     id: "light",
-    label: "Lighting",
+    label: "Light",
     Icon: SunIcon,
     title: "Lighting: the sun, solar placement and the environment",
   },
   {
     id: "atmosphere",
-    label: "Atmosphere",
+    label: "Atmos",
     Icon: CloudIcon,
     title: "Atmosphere: the weather on the terrain — fog and water",
   },
@@ -85,79 +85,61 @@ const TABS: {
   },
   {
     id: "animation",
-    label: "Animation",
+    label: "Anim",
     Icon: KeyframeIcon,
     title: "Animation: the timeline, keyframes, camera-path recording and export",
   },
 ];
 
-const STORAGE_KEY = "studio.propsTab";
-
-export function SettingsSidebar({
-  fixedTab,
-  hiddenTabs = [],
-}: {
-  /** The one tab to show (the cartography workspace shows the map's layers). */
-  fixedTab?: PropsTab;
-  /** Tabs that belong to another workspace. */
-  hiddenTabs?: PropsTab[];
-}) {
+export function SettingsSidebar({ shown, select }: { shown: PropsTab; select(tab: PropsTab): void }) {
   const { state } = useSession();
-  const [tab, setTab] = useState<PropsTab>(() => {
-    try {
-      const stored = window.localStorage.getItem(STORAGE_KEY);
-      return TABS.some((entry) => entry.id === stored) ? (stored as PropsTab) : "render";
-    } catch {
-      return "render";
-    }
-  });
-
-  const select = (id: PropsTab) => {
-    setTab(id);
-    try {
-      window.localStorage.setItem(STORAGE_KEY, id);
-    } catch {
-      // Storage disabled: the tab still switches, it just forgets.
-    }
-  };
-
-  // The cartography workspace shows one tab: the selected layer's properties.
-  const shown = fixedTab ?? tab;
-  const active = TABS.find((entry) => entry.id === shown) ?? TABS[0];
-
+  const active = TABS.find(entry => entry.id === shown)!;
+  const rail = useRef<HTMLDivElement>(null);
   return (
     <div className="props">
       <div
         className="props__rail"
         role="tablist"
-        aria-orientation="vertical"
+        ref={rail}
+        aria-orientation="horizontal"
         aria-label="Properties"
+        onKeyDown={event => {
+          const index = TABS.indexOf(active);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? 6 :
+            event.key === "ArrowLeft" ? (index + 6) % 7 : event.key === "ArrowRight" ? (index + 1) % 7 : -1;
+          if (next < 0) return;
+          event.preventDefault();
+          select(TABS[next].id);
+          rail.current?.querySelectorAll("button")[next]?.focus();
+        }}
       >
-        {TABS.filter(
-          (entry) =>
-            (!fixedTab || entry.id === fixedTab) && !hiddenTabs.includes(entry.id),
-        ).map(({ id, label, Icon, title }) => (
+        {TABS.map(({ id, label, title }, index) => (
           <button
             key={id}
             type="button"
             role="tab"
+            id={"props-tab-"+id}
+            data-agent-id={"tab-"+id}
+            tabIndex={shown === id ? 0 : -1}
+            aria-controls="props-panel"
+            aria-keyshortcuts={"Alt+"+(index+1)}
             aria-selected={shown === id}
             aria-label={label}
-            title={title}
+            title={title+" · Alt+"+(index+1)}
             className={`props__tab${shown === id ? " is-active" : ""}`}
             onClick={() => select(id)}
           >
-            <Icon size={16} />
+            <span aria-hidden="true">{index+1}</span>{label}
           </button>
         ))}
       </div>
 
-      <div className="props__panel">
+      <div className="props__panel" id="props-panel" role="tabpanel" aria-labelledby={"props-tab-"+shown}>
         <header className="props__header">
           <h2>{active.label}</h2>
           <span>{state ? `rev ${state.revision}` : "no project"}</span>
         </header>
-        <div className="inspector-body">
+        <div className="inspector-body" key={shown}>
           {!state ? (
             <p className="hint props__note">
               Open or create a project to edit its properties.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compatibilityBounds, compatibilityFit, compatibilityProjection, drawCompatibilityFrame } from "./compatibilityRaster.ts";
+import { rasterScratch, compatibilityBounds, compatibilityFit, compatibilityProjection, drawCompatibilityFrame } from "./compatibilityRaster.ts";
 
 const camera = { eye: [0, 0, 5], aim: { orbitTarget: [0, 0, 0] }, up: [0, 1, 0], fovYDegrees: 45, near: 0.1, far: 50 };
 const size = { width: 120, height: 100, cssWidth: 120, cssHeight: 100, pixelRatio: 1 };
@@ -67,4 +67,19 @@ test("fit uses the narrow side of a portrait viewport", () => {
       assert.ok(pixel && pixel.x > 0 && pixel.x < portrait.width && pixel.y > 0 && pixel.y < portrait.height);
     }
   }
+});
+
+test("reusing opaque scratch preserves colour and depth across mixed frames", () => {
+  const scratch = rasterScratch();
+  const glass = triangle([-1,-1,1, 1,-1,1, 0,1,1], [1,0,0,.5]);
+  glass.material.alpha = "blend";
+  const mesh = triangle([-1,-1,0, 1,-1,0, 0,1,0], [0,1,0,1]);
+  for (const surfaces of [[mesh], [glass,mesh], [mesh,glass], [glass], []]) {
+    const a = buffer(), b = buffer(), d = new Float32Array(amount), e = new Float32Array(amount);
+    drawCompatibilityFrame(a,d,camera,surfaces,lighting,undefined,undefined,scratch);
+    drawCompatibilityFrame(b,e,camera,surfaces,lighting);
+    assert.deepEqual(a.data,b.data);
+    assert.deepEqual(d,e);
+  }
+  assert.equal(scratch.vertices.length,3);
 });

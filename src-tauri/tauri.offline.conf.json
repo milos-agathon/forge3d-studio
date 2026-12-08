@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../assets/gpkg/Mount_Fuji_places.gpkg": "assets/gpkg/Mount_Fuji_places.gpkg",
+      "../assets/gpkg/luxembourg_rail.gpkg": "assets/gpkg/luxembourg_rail.gpkg",
+      "../assets/tif/Bryce_Canyon_1024.tif": "assets/tif/Bryce_Canyon_1024.tif",
+      "../assets/tif/Bryce_Canyon_naip.tif": "assets/tif/Bryce_Canyon_naip.tif",
+      "../assets/tif/Mount_Fuji_30m.tif": "assets/tif/Mount_Fuji_30m.tif",
+      "../assets/tif/luxembourg_dem.tif": "assets/tif/luxembourg_dem.tif",
+      "../assets/tif/switzerland_dem.tif": "assets/tif/switzerland_dem.tif",
+      "../assets/tif/switzerland_land_cover.tif": "assets/tif/switzerland_land_cover.tif"
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      },
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      }
+    }
+  }
+}

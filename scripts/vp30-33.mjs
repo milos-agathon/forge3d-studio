@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,12 +8,12 @@ import { CUBE_ID, runtimeArchivePath, verifyProvenance } from "./vp01/fixture.mj
 import { connectStudio } from "./vp01/cdp.mjs";
 import { verifyRuntimeAssets } from "./vp01/startup.mjs";
 import { launchStudio } from "./vp03/desktop.mjs";
-import { sha256 } from "./vp03/identity.mjs";
+import { nativeSourceHash, sha256 } from "./vp03/identity.mjs";
 import { fieldCheckout, until } from "./viewport-desktop.mjs";
 import { makeReleaseFixtures, retain, structure } from "./vp30-33/fixtures.mjs";
-import { activate, attachTrace, backend, canvasScreenshot, cubePick, fitViewport, invoke, moveCube, open,
-  raf, rotateAndScaleCube, saveReopen, screenshot, state } from "./vp30-33/page.mjs";
-import { desktopRelease, observeReleaseViewport, releaseProbe } from "./vp30-33/release.mjs";
+import { activate, assertRetiredEditor, assertViewportOwner, attachTrace, backend, canvasScreenshot, cubePick, fitViewport, invoke, moveCube, open,
+  menu, raf, rotateAndScaleCube, saveReopen, screenshot, state } from "./vp30-33/page.mjs";
+import { desktopRelease, observeReleaseViewport, productionFrontend, releaseProbe, releaseSource } from "./vp30-33/release.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const { values, positionals: [gate] } = parseArgs({ allowPositionals: true, options: {
@@ -29,16 +28,8 @@ await mkdir(dirname(out), { recursive: true });
 await mkdir(out);
 console.log(`VP-30–33 ${gate} evidence`, out);
 process.env.PYTHONDONTWRITEBYTECODE = "1";
-const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-const files = git("ls-files", "--cached", "--others", "--exclude-standard", "--", "src", "src-tauri", "crates", "public", "vendor",
-  "package.json", "package-lock.json", "Cargo.toml", "Cargo.lock", "index.html", "vite.config.ts", "tsconfig.json").split(/\r?\n/);
-const inputs = {};
-for (const path of files) {
-  try { inputs[path] = sha256(await readFile(join(root, path))); }
-  catch (error) { if (error.code === "ENOENT") inputs[path] = null; else throw error; }
-}
-const report = { base: git("rev-parse", "HEAD"), sourceSha256: sha256(JSON.stringify(inputs)),
-  runtime: await verifyProvenance(), gate, cases: {} };
+const { inputs, ...source } = await releaseSource(root);
+const report = { ...source, runtime: await verifyProvenance(), gate, cases: {} };
 await retain(join(out, "source-inputs.json"), inputs);
 const fixtures = await makeReleaseFixtures(root, join(out, "fixtures"));
 const waitGpu = cdp => until(cdp, `${backend}?.includes("WebGPU available") && !document.querySelector(".viewport-canvas--terrain").hidden`);
@@ -50,15 +41,27 @@ const colorCount = ({ data, width, height }) => new Set(Uint32Array.from({ lengt
 
 function webGpuOnly(trace) {
   assert.deepEqual(trace.canvases, [{ name: "viewport-canvas viewport-canvas--terrain", hidden: false }]);
-  assert.equal(trace.live.length, 1);
-  assert.equal(trace.live[0].type, "webgpu");
-  assert.deepEqual(trace.contexts.filter(call => call.name.includes("webgl")), []);
-  assert.deepEqual(trace.imports.filter(url => /threeEditor|three\.module|OrbitControls|TransformControls|editorPicking|editorMapComposite/.test(url)), []);
-  assert.deepEqual(trace.uncaught, []);
-  assert.deepEqual(trace.errors, []);
+  assertViewportOwner(trace, "webgpu");
+  assertRetiredEditor(trace);
 }
 
+const waitCompatibility = (cdp, reason) => until(cdp, `${backend} === ${JSON.stringify("Viewport compatibility editor · " + reason)} &&
+  !document.querySelector(".viewport-canvas--compatibility")?.hidden &&
+  JSON.stringify(releaseViewport().live.map(owner => owner.type)) === '["2d"]'`);
+const chooseCompatibility = async cdp => {
+  await activate(cdp, '[...document.querySelectorAll(".menu__button")].find(button => button.textContent.trim() === "View")');
+  await activate(cdp, '[...document.querySelectorAll(\'[role="menuitemradio"]\')].find(item => item.textContent.trim() === "Compatibility editor")');
+};
+
 async function cutover() {
+  const assets = join(productionFrontend(root), "assets");
+  const scripts = (await readdir(assets)).filter(file => file.endsWith(".js"));
+  assert.ok(scripts.some(file => file.startsWith("compatibilityEditor-")));
+  for (const script of scripts) {
+    assert.doesNotMatch(script, /threeEditor|OrbitControls|TransformControls/i);
+    assert.doesNotMatch(await readFile(join(assets, script), "utf8"), /THREE\.WebGLRenderer|isWebGLRenderer/);
+  }
+  report.productionChunks = scripts;
   const submitted = releaseProbe + ".terrain.diagnosticSubmission";
   await desktopRelease({ root, out, report, role: "candidate", values }, async (cdp, { entry, trace }) => {
     const observed = await observeReleaseViewport(cdp, entry, false);
@@ -125,65 +128,59 @@ async function cutover() {
   await retain(path, project);
   const fallbackOut = join(out, "cold-start");
   await mkdir(fallbackOut);
-  await desktopRelease({ root, out: fallbackOut, report, role: "editor", values, rejectWebGpu: true }, async (cdp, { entry, trace }) => {
+  await desktopRelease({ root, out: fallbackOut, report, role: "fallback", values, rejectWebGpu: true }, async (cdp, { entry, trace }) => {
     const observed = await observeReleaseViewport(cdp, entry, false);
-    try {
-      await open(cdp, path);
-      await fitViewport(cdp);
-      await observed();
-      await until(cdp, `${backend}?.includes("three.js · WebGPU startup failed") && !!${releaseProbe}.runtime`);
-      await cdp.evaluate(`document.querySelector('.recovery button[aria-label="Dismiss"]')?.click()`);
-      await setPose(cdp, [0, 5, 8], [0, .85, 0]);
-      await cdp.evaluate(raf);
-      const image = await screenshot(cdp, fallbackOut, "fallback");
-      const result = report.cases.fallback = { backend: await cdp.evaluate(backend), pick: await cubePick(cdp, image, CUBE_ID), sha256: image.sha256 };
-      await activate(cdp, 'document.querySelector(\'button[title="Move (G)"]\')');
-      await cdp.evaluate(raf);
-      const points = await cdp.evaluate(`(() => {
-        const { runtime: r } = ${releaseProbe};
-        const { camera, gizmo, renderer } = r;
-        const pivot = gizmo.object.getWorldPosition(camera.position.clone());
-        const distance = camera.position.distanceTo(pivot);
-        const rect = renderer.domElement.getBoundingClientRect();
-        return [.075, .06, .09, .045, .105].flatMap(fraction => {
-          const point = pivot.clone();
-          point.x += distance * fraction;
-          point.project(camera);
-          const x = rect.left + (1 + point.x) * rect.width / 2, y = rect.top + (1 - point.y) * rect.height / 2;
-          return document.elementFromPoint(x, y) === renderer.domElement ? [[x, y]] : [];
-        });
-      })()`);
-      let point;
-      for (const [x, y] of points) {
-        await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-        if (await cdp.evaluate(`${releaseProbe}.runtime.gizmo.axis === "X"`)) { point = [x, y]; break; }
-      }
-      assert.ok(point, "Expected the fallback X handle to accept the pointer");
-      const [x, y] = point;
-      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
-      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 44, y, button: "left", buttons: 1 });
-      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x + 44, y, button: "left", clickCount: 1 });
-      await until(cdp, '__TAURI_INTERNALS__.invoke("project_state").then(s => s.dirty)');
-      result.reopened = await saveReopen(cdp, path);
-      assert.ok(result.reopened.scene.objects[0].transform.translation.x > 0);
-      result.trace = await trace();
-      assert.ok(result.trace.requests.length > 0);
-      assert.deepEqual(result.trace.live.map(item => item.type), ["webgl2"]);
-      assert.ok(result.trace.imports.some(url => url.includes("threeEditor")));
-    } finally { report.fallbackTrace = await trace(); }
+    await open(cdp, path);
+    await fitViewport(cdp);
+    await observed();
+    const reason = "WebGPU startup failed · No compatible WebGPU adapter is available";
+    await waitCompatibility(cdp, reason);
+    await setPose(cdp, [0, 5, 8], [0, .85, 0]);
+    await cdp.evaluate(raf);
+    const image = await screenshot(cdp, fallbackOut, "fallback");
+    const result = report.cases.fallback = { backend: await cdp.evaluate(backend), pick: await cubePick(cdp, image, CUBE_ID), sha256: image.sha256 };
+    result.edit = await moveCube(cdp, CUBE_ID);
+    result.additionalEdits = await rotateAndScaleCube(cdp, CUBE_ID, releaseProbe);
+    result.reopened = await saveReopen(cdp, path);
+    assert.deepEqual(result.reopened.scene.objects[0].transform, result.additionalEdits.scale.after);
+    await waitCompatibility(cdp, reason);
+    result.trace = await trace();
+    assert.ok(result.trace.requests.length > 0);
+    assertRetiredEditor(result.trace);
+    assertViewportOwner(result.trace, "2d");
+  });
+
+  const migrationOut = join(out, "preference-migration");
+  await mkdir(migrationOut);
+  await desktopRelease({ root, out: migrationOut, report, role: "migration", values,
+    beforeReload: cdp => cdp.evaluate('localStorage.setItem("studio.viewport.renderer", "three")'),
+  }, async (cdp, { trace }) => {
+    await open(cdp, fixtures.compatibility.C);
+    await waitCompatibility(cdp, "View menu override");
+    const result = report.cases.migratedPreference = { before: await state(cdp), backend: await cdp.evaluate(backend) };
+    assert.equal(await cdp.evaluate('localStorage.getItem("studio.viewport.renderer")'), "compatibility");
+    const previous = await trace();
+    assertViewportOwner(previous, "2d");
+    assert.ok(!previous.imports.some(url => url.includes("/forge3d-web/")), "An explicit preference started WebGPU");
+    await menu(cdp, "View", "Retry WebGPU");
+    await waitGpu(cdp);
+    assert.equal(await cdp.evaluate('localStorage.getItem("studio.viewport.renderer")'), "forge3d-web");
+    assert.deepEqual(result.after = await state(cdp), result.before);
+    const final = await trace();
+    assertRetiredEditor(final);
+    assertViewportOwner(final, "webgpu");
   });
 
   const compatibleOut = join(out, "compatibility");
   await mkdir(compatibleOut);
-  await desktopRelease({ root, out: compatibleOut, report, role: "compatibility", values }, async (cdp, { entry, trace }) => {
-    const observed = await observeReleaseViewport(cdp, entry, false);
+  await desktopRelease({ root, out: compatibleOut, report, role: "compatibility", values }, async (cdp, { trace }) => {
     for (const [name, reason] of [["A", "multipleTerrains"], ["B", "terrainTransform"]]) {
       const original = fixtures.compatibility[name];
       const before = sha256(await readFile(original));
       await open(cdp, original);
       await fitViewport(cdp);
-      if (name === "A") await observed();
-      await until(cdp, `!!${releaseProbe}.runtime && !!document.querySelector('[data-terrain-compatibility="${reason}"]')`);
+      const expected = name === "A" ? "Multiple visible terrains" : "Terrain transform";
+      await waitCompatibility(cdp, expected);
       const snapshot = await state(cdp);
       assert.equal(snapshot.terrainCompatibility.saveRequiresCopy, true);
       await assert.rejects(invoke(cdp, "save_project", { sessionId: snapshot.sessionId }), /Save As/);
@@ -191,7 +188,12 @@ async function cutover() {
       const reopened = await saveReopen(cdp, copy, true);
       assert.equal(sha256(await readFile(original)), before);
       assert.equal((await state(cdp)).terrainCompatibility.saveRequiresCopy, true);
-      report.cases[name] = { backend: await cdp.evaluate(backend), sourceSha256: before, reopened, viewport: await trace() };
+      await menu(cdp, "View", "Retry WebGPU");
+      await waitCompatibility(cdp, expected);
+      const viewport = await trace();
+      assertRetiredEditor(viewport);
+      assertViewportOwner(viewport, "2d");
+      report.cases[name] = { backend: await cdp.evaluate(backend), sourceSha256: before, reopened, viewport };
       const image = await screenshot(cdp, compatibleOut, name);
       report.cases[name].sha256 = image.sha256;
     }
@@ -281,6 +283,21 @@ async function offline() {
     await retain(join(out, "reopened-installed.studio3d"), reopened);
 
     const origin = new URL(cdp.page.url).origin;
+    const url = await cdp.evaluate(`document.querySelector('script[type="module"][src]').src`);
+    const entry = await cdp.evaluate(`fetch(${JSON.stringify(url)}).then(response => response.text())`);
+    report.install.entry = { url, sha256: sha256(entry) };
+    assert.equal(new URL(url).origin, origin);
+    assert.equal(report.install.entry.sha256, sha256(await readFile(join(productionFrontend(root), "assets", basename(new URL(url).pathname)))));
+    report.install.nativeSourceSha256 = (await invoke(cdp, "shell_info")).nativeSourceSha256;
+    assert.equal(report.install.nativeSourceSha256, await nativeSourceHash(root));
+    const savedSession = await state(cdp);
+    await chooseCompatibility(cdp);
+    await waitCompatibility(cdp, "View menu override");
+    report.cases.local.compatibility = await cdp.evaluate(backend);
+    assertViewportOwner(await trace(), "2d");
+    await menu(cdp, "View", "Retry WebGPU");
+    await waitGpu(cdp);
+    assert.deepEqual(await state(cdp), savedSession);
     const applicationTraffic = await trace();
     const usedRuntimePaths = [...new Set(applicationTraffic.network.filter(entry => entry.status === 200 && entry.url?.includes("/forge3d-web/"))
       .map(entry => new URL(entry.url).pathname))];
@@ -305,7 +322,8 @@ async function offline() {
     assert.deepEqual(external, []);
     report.cases.local.servedFiles = Object.keys(archive).length;
     report.cases.local.loadedRuntimePaths = usedRuntimePaths;
-    webGpuOnly(observed);
+    assertRetiredEditor(observed);
+    assertViewportOwner(observed, "webgpu");
   } finally {
     if (trace) report.offlineTrace = await trace();
     await app.close();

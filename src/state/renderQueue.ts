@@ -29,6 +29,7 @@ export interface RenderJob {
   /** File for a still, directory for a sequence. */
   output: string;
   error: string | null;
+  outputFiles?: string[];
 }
 
 export interface RenderJobInput {
@@ -98,6 +99,7 @@ export function canCancelJob(job: RenderJob): boolean {
 export interface RenderJobFailure {
   status: "cancelled" | "failed";
   error: string | null;
+  outputFiles?: string[];
 }
 
 /** Classify an IPC failure without depending on React's publication order. */
@@ -107,15 +109,21 @@ export function renderJobFailure(
   explicitlyCancelled: boolean,
   cause: unknown,
 ): RenderJobFailure {
-  const message = cause instanceof Error ? cause.message : String(cause);
+  const detail = typeof cause === "object" && cause !== null ? cause : undefined;
+  const message = detail && "message" in detail && typeof detail.message === "string" ? detail.message : String(cause);
+  const partial = detail && "outputFiles" in detail && Array.isArray(detail.outputFiles)
+    ? detail.outputFiles.filter((file): file is string => typeof file === "string" && file.length > 0) : [];
+  const outputFiles = [...new Set([...(job.outputFiles ?? []), ...partial])];
+  const published = outputFiles.length ? { outputFiles } : {};
   const stale = job.sessionId !== currentSessionId || message.includes("studio.session_mismatch");
   if (explicitlyCancelled || stale) {
     return {
       status: "cancelled",
       error: stale ? "Project changed before render" : null,
+      ...published,
     };
   }
-  return { status: "failed", error: message };
+  return { status: "failed", error: message, ...published };
 }
 
 /** Counts for the queue header. */
@@ -141,4 +149,26 @@ export function queueSummary(jobs: RenderJob[]): {
 /** Drop finished/failed/cancelled entries, keeping anything still pending. */
 export function clearFinishedJobs(jobs: RenderJob[]): RenderJob[] {
   return jobs.filter((job) => job.status === "queued" || job.status === "running");
+}
+
+// A transport retry reuses the same key. A deliberate new Run gets a fresh key.
+// Admission is synchronous, including insertion into the authoritative job list.
+export class StillAdmissions {
+  private entries = new Map<string, { fingerprint: string; id: string }>();
+
+  admit(session: number, key: string, fingerprint: string, enqueue: () => string, active: (id: string) => boolean) {
+    const scoped = session + ":" + key;
+    const prior = this.entries.get(scoped);
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) throw new Error("Render request ID reused with different arguments");
+      return prior.id;
+    }
+    const expired = this.entries.size >= 256
+      ? [...this.entries].find(([, entry]) => !active(entry.id)) : undefined;
+    if (this.entries.size >= 256 && !expired) throw new Error("Render queue is full");
+    const id = enqueue();
+    if (expired) this.entries.delete(expired[0]);
+    this.entries.set(scoped, {fingerprint, id});
+    return id;
+  }
 }

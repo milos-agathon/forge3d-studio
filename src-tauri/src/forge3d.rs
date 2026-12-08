@@ -605,7 +605,7 @@ impl Forge3dState {
 /// Resolve a bundled file: `FORGE3D_STUDIO_DEM` overrides the default sample,
 /// otherwise the named file is searched from the executable and the working
 /// directory.
-fn resolve_dem(relative: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_dem(relative: &str) -> Option<PathBuf> {
     if relative == DEFAULT_DEM_RELATIVE {
         if let Some(path) = std::env::var_os("FORGE3D_STUDIO_DEM") {
             let candidate = PathBuf::from(path);
@@ -631,7 +631,10 @@ pub(crate) fn resolve_bundled(relative: &str) -> Option<PathBuf> {
     for root in roots {
         candidates.push(root.join(relative));
     }
-    candidates.into_iter().find(|candidate| candidate.is_file())
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .or_else(|| crate::starters::cached(relative))
 }
 
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1684,12 +1687,14 @@ fn temp_script(source: &str) -> Result<TempScript, String> {
         "forge3d-studio-python-{}-{sequence}",
         std::process::id()
     ));
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     builder
         .create(&directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;

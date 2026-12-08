@@ -36,20 +36,21 @@ export const tauriBridge: StudioBridge = {
 
   state: () => invoke<SessionState | null>("project_state"),
 
-  newProject: (name, preset) =>
-    invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null }),
+  newProject: (name, preset, guard) =>
+    invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard }),
 
-  scenePresets: () => invoke<ScenePreset[]>("scene_presets"),
+  downloadStarter: id => invoke<void>("download_starter", {id}),
+  scenePresets: (availabilityOnly = false) => invoke<ScenePreset[]>("scene_presets", {availabilityOnly}),
 
-  openProject: (path) =>
-    invoke<SessionState>("open_project", { path }),
+  openProject: (path, guard) =>
+    invoke<SessionState>("open_project", { path, ...guard }),
 
-  saveProject: (path, sessionId) => invoke<SessionState>("save_project", { path, sessionId }),
+  saveProject: (path, sessionId, exclusive, expectedSequence) => invoke<SessionState>("save_project", { path, sessionId, exclusive, expectedSequence }),
 
-  closeProject: () => invoke<number>("close_project", { withSessionId: true }),
+  closeProject: (guard) => invoke<number>("close_project", { withSessionId: true, ...guard }),
 
-  applyCommand: (command, sessionId, terrainGeneration, expectedSequence) =>
-    invoke<EditResult | null>("apply_command", { command, sessionId, terrainGeneration, expectedSequence }),
+  applyCommand: (command, sessionId, terrainGeneration, expectedSequence, detailed) =>
+    invoke<EditResult | null>("apply_command", { command, sessionId, terrainGeneration, expectedSequence, detailed }),
 
   undo: (sessionId) => invoke<EditResult>("undo", { sessionId }),
 
@@ -59,13 +60,14 @@ export const tauriBridge: StudioBridge = {
 
   setPlayhead: (frame, sessionId) => invoke<PlayheadResult>("set_playhead", { frame, sessionId }),
 
-  setSunFromSolar: (id, latitude, longitude, datetimeUtc, sessionId) =>
+  setSunFromSolar: (id, latitude, longitude, datetimeUtc, sessionId, expectedSequence) =>
     invoke<SolarResult>("set_sun_from_solar", {
       id,
       latitude,
       longitude,
       datetimeUtc,
       sessionId,
+      expectedSequence,
     }),
 
   renderAnimationFrame: (request) =>
@@ -76,6 +78,7 @@ export const tauriBridge: StudioBridge = {
       height: request.height,
       quality: request.quality ?? null,
       output: request.output,
+      expectedSequence: request.expectedSequence,
     }),
 
   autosaveNow: () => invoke("autosave_now"),
@@ -84,8 +87,8 @@ export const tauriBridge: StudioBridge = {
 
   listRecovery: () => invoke<RecoveryEntry[]>("list_recovery"),
 
-  restoreRecovery: (id) =>
-    invoke<SessionState>("restore_recovery", { id }),
+  restoreRecovery: (id, guard) =>
+    invoke<SessionState>("restore_recovery", { id, ...guard }),
 
   discardRecovery: (id) => invoke<void>("discard_recovery", { id }),
 
@@ -131,25 +134,26 @@ export const tauriBridge: StudioBridge = {
       labels,
     }),
 
-  importTerrainDem: (path, sessionId, terrainGeneration) =>
-    invoke<SessionState | null>("import_terrain_dem", { path, sessionId, terrainGeneration }),
+  importTerrainDem: (path, sessionId, terrainGeneration, expectedSequence) =>
+    invoke<SessionState | null>("import_terrain_dem", { path, sessionId, terrainGeneration, expectedSequence }),
 
   reserveTerrainSourceChange: (sessionId, assetId) =>
     invoke<number | null>("reserve_terrain_source_change", { sessionId, assetId }),
 
-  addImageryLayer: (path, sessionId, opacity) =>
-    invoke<SessionState>("add_imagery_layer", { path, sessionId, opacity: opacity ?? null }),
+  addImageryLayer: (path, sessionId, opacity, expectedSequence) =>
+    invoke<SessionState>("add_imagery_layer", { path, sessionId, opacity: opacity ?? null, expectedSequence }),
 
-  addVectorLayer: (path, sessionId, colour, widthPx) =>
+  addVectorLayer: (path, sessionId, colour, widthPx, expectedSequence) =>
     invoke<SessionState>("add_vector_layer", {
       path,
       sessionId,
       colour: colour ?? null,
       widthPx: widthPx ?? null,
+      expectedSequence,
     }),
 
-  addPolygonLayer: (path, sessionId, colour) =>
-    invoke<SessionState>("add_polygon_layer", { path, sessionId, colour: colour ?? null }),
+  addPolygonLayer: (path, sessionId, colour, expectedSequence) =>
+    invoke<SessionState>("add_polygon_layer", { path, sessionId, colour: colour ?? null, expectedSequence }),
 
   forge3dProbe: (force) => invoke<EngineStatus>("forge3d_probe", { force: force ?? false }),
 
@@ -161,9 +165,11 @@ export const tauriBridge: StudioBridge = {
       view: view ?? null,
     }),
 
-  renderStill: (path, view, sessionId) =>
-    invoke<RenderFrame>("render_still", { path, view: view ?? null, sessionId }),
+  renderStill: (path, view, sessionId, exclusive, expectedSequence) =>
+    invoke<RenderFrame>("render_still", { path, view: view ?? null, sessionId, exclusive, expectedSequence }),
 
+  renderPolicy: (lowRam, reserved) => invoke<number>("render_policy", { lowRam, reserved }),
+  renderHibernate: (epoch, manual) => invoke<boolean>("render_hibernate", { epoch, manual }),
   renderStatus: () => invoke<RenderStatus>("render_status"),
 
   renderStop: () => invoke<RenderStatus>("render_stop"),

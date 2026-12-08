@@ -90,6 +90,12 @@ export function RenderQueue() {
               </div>
             )}
             {job.error && <p className="render-job__error">{job.error}</p>}
+            {!!job.outputFiles?.length && (job.status === "failed" || job.status === "cancelled") && (
+              <details>
+                <summary>{job.outputFiles.length} published files</summary>
+                <ul>{job.outputFiles.map(file => <li key={file}>{file}</li>)}</ul>
+              </details>
+            )}
           </li>
         ))}
       </ul>

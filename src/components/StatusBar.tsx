@@ -15,7 +15,7 @@ function time(unixMs: number | null | undefined): string {
 }
 
 export function StatusBar({ viewport }: { viewport: string }) {
-  const { state, autosave, recovery, busy, engine, actions } = useSession();
+  const { tier, setTier, hibernate, state, autosave, recovery, busy, engine, actions } = useSession();
 
   const objects = state?.project.scene.objects.length ?? 0;
   const selected = state?.project.selection.length ?? 0;
@@ -48,6 +48,13 @@ export function StatusBar({ viewport }: { viewport: string }) {
         {engineLabel(engine)}
       </span>
       {viewport && <span className="status-engine" data-viewport-backend>{viewport}</span>}
+      <button type="button" data-agent-id="status-perf-tier" className="status-chip status-chip--button"
+        title="Change profile. Auto uses the qualified High settings." onClick={() => setTier(tier === "eco" ? "high" : "eco")}>
+        {tier === "auto" ? "Auto · High" : tier === "high" ? "High" : "Eco"}
+      </button>
+      {state && <button type="button" className="status-chip status-chip--button" data-agent-id="hibernate"
+        disabled={state.project.viewport.mode === "rendered"} title="Release the idle renderer"
+        onClick={() => void hibernate().catch(error => actions.notify(String(error)))}>Hibernate</button>}
       {state ? (
         <>
           <span>{count(objects, "object")}</span>
@@ -80,6 +87,19 @@ export function StatusBar({ viewport }: { viewport: string }) {
             : " · not written yet"}
         </span>
       )}
+      <details className="statusbar__compact">
+        <summary>Status</summary>
+        <div className="statusbar__details">
+          <div>{engineLabel(engine)}</div>
+          {viewport && <div>{viewport}</div>}
+          {state && <div>{count(objects, "object")} · {selected} selected · rev {state.revision} · {count(state.historyLen, "undo step")} · {state.dirty ? "unsaved" : "saved"}</div>}
+          {busy && <div role="status">Working…</div>}
+          {recovery.length > 0 && <div>{count(recovery.length, "recovery snapshot")}</div>}
+          <div>{autosave?.lastError ? "Autosave failed · " + autosave.lastError
+            : autosave ? "Autosave every " + autosave.intervalSeconds + "s · last " + time(autosave.lastWriteUnixMs)
+              : "Checking autosave…"}</div>
+        </div>
+      </details>
     </footer>
   );
 }

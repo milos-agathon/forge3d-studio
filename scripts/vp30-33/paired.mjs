@@ -10,6 +10,7 @@ import { activate, backend, fitViewport, invoke, open, raf, screenshot } from ".
 import { desktopRelease, observeReleaseViewport, releaseProbe } from "./release.mjs";
 
 const historicalBryce = "db0def9dcd45ee4df492b9d570eae93389942a22ab689e5fd8653feefee94297";
+export const animationTab = `document.querySelector('[aria-label="Properties"] [role="tab"]#props-tab-animation, [aria-label="Properties"] [role="tab"][aria-label="Animation"]')`;
 const fieldView = releaseProbe + ".runtime";
 const submitted = releaseProbe + ".terrain.submitted";
 const defaultEye = [9.5, 7, 11], defaultAim = [3.487943814610962, 3.0763422790092587, 4.038671785339008];
@@ -122,7 +123,7 @@ export async function runNative(options) {
         if (name === "mixed") {
           const sequence = join(dirs, "sequence");
           await mkdir(sequence);
-          await activate(cdp, `document.querySelector('[aria-label="Properties"] [aria-label="Animation"]')`);
+          await activate(cdp, animationTab);
           await cdp.evaluate(`probe.path = ${JSON.stringify(sequence)}`);
           await activate(cdp, `[...document.querySelectorAll("button")].find(button => button.textContent.trim() === "Export frames…")`);
           for (const frame of [0, 1]) {

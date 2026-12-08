@@ -39,6 +39,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
     setSpace,
     cameraView,
     setCameraView,
+    recordingCameraId,
     render,
     flyMode,
     setFlyMode,
@@ -110,7 +111,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       <span className="toolbar-divider" />
 
       {onFitScene && (
-        <button type="button" className="tool-button tool-button--wide" disabled={cameraView || flyMode}
+        <button type="button" className="tool-button tool-button--wide" disabled={cameraView || flyMode || !!recordingCameraId}
           onClick={onFitScene}>Fit scene</button>
       )}
 

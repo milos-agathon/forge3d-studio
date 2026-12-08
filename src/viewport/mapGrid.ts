@@ -4,8 +4,7 @@
  * DEM's own projected metres, like the kilometre grid of a topographic map),
  * so the grid says where the ground is, not where a unitless origin sits.
  *
- * Pure maths, no three.js: the drape and the rulers are built on top of this
- * in mapGridLayer.ts. Runs under `node --experimental-strip-types`.
+ * Shared math for the viewport grid and its edge rulers.
  */
 
 /** Where the terrain sits on the map, in metres. */

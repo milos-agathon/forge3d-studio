@@ -17,37 +17,55 @@ export function TopBar({
   onWorkspace,
   renderer,
   onRenderer,
-  compatibilityFallback,
-  onCompatibilityFallback,
-  onRetryWebGpu,
+  onRetryWebGpu, onCommand, showHints, onHints,
+  sidebarOpen, onSidebar, compactTreeOpen, onCompactTree,
 }: {
+  onCommand(): void; showHints: boolean; onHints(): void;
+  sidebarOpen: boolean; onSidebar(): void;
+  compactTreeOpen: boolean; onCompactTree(): void;
   workspace: "scene" | "cartography";
   renderer: RendererPreference;
   onRenderer(renderer: RendererPreference): void;
-  compatibilityFallback: boolean;
-  onCompatibilityFallback(enabled: boolean): void;
   onRetryWebGpu(): void;
   onWorkspace(workspace: "scene" | "cartography"): void;
 }) {
-  const { state, actions, busy } = useSession();
+  const { tier, setTier, budget, state, actions, busy } = useSession();
   const [menuOpen, setMenuOpen] = useState<"file" | "view" | false>(false);
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!menuOpen) return;
+    const menu = (menuOpen === "file" ? menuRef : viewMenuRef).current;
+    const items = () => [...menu?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:enabled') ?? []]
+      .filter(item => item.getClientRects().length);
     const close = (event: MouseEvent) => {
       if (!menuRef.current?.contains(event.target as Node) && !viewMenuRef.current?.contains(event.target as Node)) setMenuOpen(false);
     };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
+    const navigate = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMenuOpen(false);
+        menu?.querySelector("button")?.focus();
+        return;
+      }
+      const buttons = items();
+      const index = buttons.findIndex(button => button === document.activeElement);
+      if (!buttons.length || (event.key !== "ArrowDown" && event.key !== "ArrowUp" &&
+        event.key !== "Home" && event.key !== "End")) return;
+      event.preventDefault();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+        : index < 0 ? (event.key === "ArrowDown" ? 0 : buttons.length - 1)
+        : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+      buttons[next]?.focus();
     };
     window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", escape);
+    window.addEventListener("keydown", navigate);
     return () => {
       window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", escape);
+      window.removeEventListener("keydown", navigate);
     };
   }, [menuOpen]);
 
@@ -77,6 +95,10 @@ export function TopBar({
         </button>
         {menuOpen === "file" && (
           <div className="menu__dropdown" role="menu">
+            <button type="button" className="menu__compact" role="menuitem" disabled={!state?.canUndo || busy}
+              onClick={() => { setMenuOpen(false); void actions.undo(); }}>Undo</button>
+            <button type="button" className="menu__compact" role="menuitem" disabled={!state?.canRedo || busy}
+              onClick={() => { setMenuOpen(false); void actions.redo(); }}>Redo</button>
             <button
               type="button"
               role="menuitem"
@@ -158,9 +180,15 @@ export function TopBar({
           onClick={() => setMenuOpen(open => open === "view" ? false : "view")}>View</button>
         {menuOpen === "view" && (
           <div className="menu__dropdown" role="menu" aria-label="Viewport renderer">
+            <button type="button" className="menu__compact" role="menuitemcheckbox" aria-checked={compactTreeOpen}
+              disabled={!state} onClick={() => { onCompactTree(); setMenuOpen(false); }}>
+              {workspace === "scene" ? "Objects" : "Layers"}
+            </button>
+            <button type="button" role="menuitemcheckbox" aria-checked={sidebarOpen} disabled={!state}
+              onClick={() => { onSidebar(); setMenuOpen(false); }}>Properties</button>
             <span className="menu__heading">Viewport renderer</span>
             {([
-              ["auto", "Auto"], ["forge3d-web", "forge3d-web"], ["three", "three.js"],
+              ["auto", "Auto"], ["forge3d-web", "forge3d-web"],
               ["compatibility", "Compatibility editor"],
             ] as const).map(([value, label]) => (
               <button key={value} type="button" role="menuitemradio" aria-checked={renderer === value}
@@ -170,23 +198,45 @@ export function TopBar({
               </button>
             ))}
             <div className="menu__separator" />
-            <button type="button" role="menuitemcheckbox" aria-checked={compatibilityFallback}
-              onClick={() => { onCompatibilityFallback(!compatibilityFallback); setMenuOpen(false); }}>
-              Use Compatibility editor for fallback
-              {compatibilityFallback && <kbd aria-hidden="true">✓</kbd>}
-            </button>
             <button type="button" role="menuitem" disabled={!state}
               onClick={() => { onRetryWebGpu(); setMenuOpen(false); }}>
               Retry WebGPU
+            </button>
+            <div className="menu__separator" />
+            <span className="menu__heading">Performance</span>
+            <p className="menu__profile-detail">
+              {tier === "auto" ? "Auto uses High while device qualification is pending." :
+                tier === "eco" ? "Eco selected for previews." : "High selected for previews."}
+              {" "}Preview limits are {budget.maxDpr}× DPR and {budget.drape}px drapes.
+            </p>
+            {(["auto", "eco", "high"] as const).map(item =>
+              <button key={item} role="menuitemradio" aria-checked={tier === item}
+                data-agent-id={"profile-"+item} onClick={() => { setTier(item); setMenuOpen(false); }}>
+                {{ auto: "Auto (High)", eco: "Eco · lower memory", high: "High" }[item]}
+                {tier === item && <kbd aria-hidden="true">✓</kbd>}
+              </button>)}
+            <button role="menuitemcheckbox" aria-checked={showHints} onClick={onHints}>
+              Show parameter hints {showHints && <kbd aria-hidden="true">✓</kbd>}
             </button>
           </div>
         )}
       </div>
 
-      <div className="segmented" role="tablist" aria-label="Workspace">
+      <div className="segmented" role="tablist" aria-label="Workspace" ref={workspaceRef}
+        onKeyDown={event => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          const next = event.key === "Home" ? "scene" : event.key === "End" ? "cartography"
+            : workspace === "scene" ? "cartography" : "scene";
+          onWorkspace(next);
+          workspaceRef.current?.querySelector<HTMLButtonElement>("#workspace-tab-" + next)?.focus();
+        }}>
         <button
           type="button"
           role="tab"
+          id="workspace-tab-scene"
+          aria-controls={state ? "workspace-panel" : undefined}
+          tabIndex={workspace === "scene" ? 0 : -1}
           aria-selected={workspace === "scene"}
           className={workspace === "scene" ? "is-active" : ""}
           onClick={() => onWorkspace("scene")}
@@ -196,6 +246,9 @@ export function TopBar({
         <button
           type="button"
           role="tab"
+          id="workspace-tab-cartography"
+          aria-controls={state ? "workspace-panel" : undefined}
+          tabIndex={workspace === "cartography" ? 0 : -1}
           aria-selected={workspace === "cartography"}
           className={workspace === "cartography" ? "is-active" : ""}
           onClick={() => onWorkspace("cartography")}
@@ -204,6 +257,9 @@ export function TopBar({
         </button>
       </div>
 
+      <button type="button" className="command-trigger" aria-label="Command Forge" aria-keyshortcuts="Control+k /" data-agent-id="open-command-forge" onClick={onCommand}>
+        <span aria-hidden="true" className="mono">&gt;_</span><span>Command Forge</span><kbd>Ctrl K</kbd>
+      </button>
       <div className="project-identity">
         {project ? (
           <>
@@ -223,6 +279,7 @@ export function TopBar({
         <button
           type="button"
           className="icon-button"
+          aria-label="Undo"
           disabled={!state?.canUndo || busy}
           title={state?.canUndo ? `Undo ${state.undoLabel} (Ctrl+Z)` : "Nothing to undo"}
           onClick={() => void actions.undo()}
@@ -232,6 +289,7 @@ export function TopBar({
         <button
           type="button"
           className="icon-button"
+          aria-label="Redo"
           disabled={!state?.canRedo || busy}
           title={state?.canRedo ? `Redo ${state.redoLabel} (Ctrl+Shift+Z)` : "Nothing to redo"}
           onClick={() => void actions.redo()}
@@ -240,7 +298,7 @@ export function TopBar({
         </button>
         <button
           type="button"
-          className="button button--render"
+          className="button button--render" data-agent-id="render-still"
           disabled={!state || busy}
           title="Render a full-resolution still — choose where to save it"
           onClick={() => void actions.renderStill()}
@@ -249,7 +307,7 @@ export function TopBar({
         </button>
         <button
           type="button"
-          className="button button--primary"
+          className="button" data-agent-id="save-project"
           disabled={!state || busy}
           title={saveRequiresCopy ? "Save as… (Ctrl+Shift+S)" : "Save (Ctrl+S)"}
           onClick={() => void actions.saveProject(saveRequiresCopy)}

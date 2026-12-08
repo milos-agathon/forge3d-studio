@@ -418,6 +418,7 @@ export interface DatasetInfo {
 
 /** One frame of an offline sequence export. */
 export interface AnimationFrameRequest {
+  expectedSequence?: number;
   sessionId: number;
   frame: number;
   width: number;
@@ -429,6 +430,7 @@ export interface AnimationFrameRequest {
 
 /** One rendered frame of a sequence. */
 export interface WrittenFrame {
+  outputFiles?: string[];
   path: string;
   ms: number;
   /** The clamped timeline frame actually rendered. */
@@ -605,6 +607,8 @@ export interface EngineStatus {
 
 /** A starter scene offered when creating a project. */
 export interface ScenePreset {
+  downloadBytes?: number | null;
+  reason?: string | null;
   id: string;
   name: string;
   description: string;
@@ -634,12 +638,12 @@ export interface RenderView {
 }
 
 export interface RenderFrame {
+  outputFiles?: string[];
   width: number;
   height: number;
   /** Render time in milliseconds. */
   ms: number;
-  /** Which engine path made the frame: `concordia` (the quality surface, with
-   *  the screen-space effects) or `plain` (the AOV renderer). */
+  /** Current renderer reports the MapScene recipe for both previews and finals. */
   renderPath: string;
   /** Whether the frame is temporally filtered (the engine's TAA): the quality
    *  surface's frame is the converged one, not byte-stable. */

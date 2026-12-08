@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SessionSnapshots } from "./sessionSnapshots.ts";
+import * as sessionReads from "./sessionSnapshots.ts";
 
 // The two files deliberately share all persisted IDs, and a reopen resets revision.
 const a = { sessionId: 1, selectionOrder: 0, project: { id: "shared", selection: [], scene: {objects: [{id:"cube"},{id:"terrain"}]} }, path: "a.studio3d", revision: 0, snapshotSequence: 0 };
@@ -12,6 +13,24 @@ function start() {
   snapshots.replace(a);
   return { snapshots, published, request: snapshots.forSession(a.sessionId) };
 }
+
+test("overlapping autosave status refreshes publish only the newest live reply", async () => {
+  const first = Promise.withResolvers(), latest = Promise.withResolvers(), oldSession = Promise.withResolvers();
+  const replies = [first, latest, oldSession];
+  const published = [];
+  const refresh = sessionReads.autosaveStatusReader(() => replies.shift().promise, status => published.push(status));
+  const older = refresh.read();
+  const newer = refresh.read();
+  latest.resolve("current");
+  await newer;
+  first.resolve("older");
+  await older;
+  const pending = refresh.read();
+  refresh.dispose();
+  oldSession.resolve("closed project");
+  await pending;
+  assert.deepEqual(published, ["current"]);
+});
 
 test("queued history keeps input order across rejection and project replacement", async () => {
   const { snapshots } = start();

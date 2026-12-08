@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 112" fill="none" role="img" aria-label="Anvil Peak">
+<defs>
+<linearGradient id="crest" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#ffe5a2"/><stop offset=".46" stop-color="#ffb34b"/><stop offset="1" stop-color="#f57b18"/></linearGradient>
+<linearGradient id="iron" x2=".7" y2="1"><stop stop-color="#ffd072"/><stop offset=".6" stop-color="#f08a24"/><stop offset="1" stop-color="#bf4e12"/></linearGradient>
+</defs>
+<path fill="#bc5019" d="M15 51 46 21 54 28 67 7 55 36 43 31 29 51Z"/>
+<path fill="#ffbf57" d="M16 51 46 20 54 27 67 6 46 47 43 37 31 51Z"/>
+<path fill="url(#crest)" d="M37 51 67 6 103 51 88 51 68 22 72 38 64 33 54 51Z"/>
+<path fill="#ee7b1c" d="m67 6 21 21 6-5 24 29H99Z"/>
+<path fill="#ffd782" d="m88 27 6-5 24 29-18-15-3 5Z"/>
+<path fill="#d15612" d="m60 51 6-11 15 11Z"/>
+<path fill="url(#iron)" d="M2 56H126V69H110Q88 69 88 84Q88 94 104 97L109 106H33L38 97Q54 93 54 82Q54 74 45 72Q15 71 2 56Z"/>
+<path fill="#ffcf70" d="M2 56H126V60H6Z"/>
+<path fill="#76310f" d="M51 72 98 66 84 73 61 77 52 83Q56 76 51 72ZM54 89 78 81 90 80 89 84 81 85 47 96Z"/>
+<path fill="#ffb544" d="M38 97 81 90 101 97 76 95 33 106Z"/>
+<path fill="#ffe19d" d="m67 6-4 21-9 12-10 12h-7Z"/>
+</svg>

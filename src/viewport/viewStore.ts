@@ -1,4 +1,4 @@
-import type { RenderView, Transform } from "../bridge/types";
+import type { RenderView, SessionState, Transform } from "../bridge/types";
 
 /**
  * The viewport's live camera state, published every frame.
@@ -11,8 +11,10 @@ import type { RenderView, Transform } from "../bridge/types";
  * pose on screen rather than a reconstruction.
  */
 export const viewStore: {
+  navigate: ((move: import("../state/agentCommands").CameraMove) => boolean) | null;
+  capture: ((sessionId: number, projectSequence: number) => Promise<SessionState> | null) | null;
   resolve: (() => Promise<RenderView | undefined>) | null;
   cameraTransform: Transform | null;
   /** End a local gesture before an editor action can change its starting pose. */
   cancelTransformPreview: (() => void) | null;
-} = { resolve: null, cameraTransform: null, cancelTransformPreview: null };
+} = { navigate: null, capture: null, resolve: null, cameraTransform: null, cancelTransformPreview: null };

@@ -398,24 +398,58 @@ background, the IBL lighting and the Material preview's orientation all agree.
 Z-up terrain directions are permuted into that frame for the sky pass only; the
 terrain shading and its Z-up hash are untouched.
 
+## Command Forge
+
+Open the palette with **Ctrl+K** or **/** outside a text field. Use the arrow keys to browse syntax. Enter inserts a highlighted suggestion. Enter with no suggestion selected runs the line. Escape closes the palette.
+
+On Windows, choose **Standard** for the smaller download or **Offline** for a machine without internet access. Both require a separately installed native rendering engine.
+
+- **Standard** downloads the WebView2 bootstrapper if the runtime is missing. On the launch screen or in New Project, select a missing starter to download its files. Select it again to open it. Empty scene works without starter data. Commands never initiate a starter download.
+- **Offline** bundles the WebView2 installer and all eight data files for the five terrain starters. Building this edition requires real Git LFS objects.
+- Standard uses Windows system curl over HTTPS to fetch pinned files from GitHub. Studio checks byte counts and SHA-256 before publishing files under `%LOCALAPPDATA%\dev.forge3d.studio\starter-data\v1`. Already verified files are reused across scenes. Retry a failed transfer by selecting the download again. Keep this cache if saved projects reference its files.
+
+On Windows x64, run `npm run package:windows` for both named installers and SHA-256 sidecars in `output/windows`. Use `npm run package:windows:standard` or `npm run package:windows:offline` to build just one. The default Windows Tauri configuration builds Standard.
+
+Try `new bryce; sun 315 22; zscale 1.8; cam orbit 315 25` once the Bryce files are available. The two model edits form one undo step. The camera move changes the free view. The editor checks the whole line for syntax errors before running it. If a later operation fails, earlier groups stay committed. Choose **Atomic** to accept only a single group of model edits.
+
+| Operation | Syntax |
+|---|---|
+| Start or open | `new bryce`, `new swiss`, `new swiss-landcover`, `new luxembourg-rail`, `new fuji-labels`, `new empty`, `open "D:\Maps\ridge.studio3d"` |
+| Save or close | `save`, `save "D:\Maps\copy.studio3d"`, `close` |
+| Set a look | `preset outdoor-sun`, `preset rainier-showcase`, `preset rainier-relief`, `preset studio-pbr`, `preset toon-viz` |
+| Edit | `sun azimuth elevation [intensity]` in degrees, `zscale 0.1–50`, `mode solid`, `mode material`, `mode rendered` |
+| Output and atmosphere | `size 1920 1080`, `exposure 1.2`, `shadows on`, `fog off`, `water on`, `clouds off` |
+| Navigate | `cam snap iso`, `cam snap top`, `cam snap nw` or any compass point, `cam fit`, `cam orbit bearing tilt [distance]`, `cam zoom 1.25` |
+| History and output | `undo`, `redo`, `render`, `render "D:\Maps\ridge.png"` |
+| Interface | `tab 1` through `tab 7` or a tab ID, `perf auto`, `perf eco`, `perf high`, `hibernate` |
+
+Separate up to 32 steps with semicolons. The line may contain up to 8 KiB of UTF-8. Quote paths with spaces or semicolons. Double a quote to include it inside a quoted value. Select a directional light or terrain when more than one is available. The palette runs inside Studio and exposes no remote command endpoint. Orbit bearings wrap around north, so `cam orbit -45 25` and `cam orbit 315 25` face the same way.
+
+If a grouped edit fails, **uncommitted** identifies the other edits in that group. **Skipped** means Studio never attempted the step. Earlier successful groups remain in effect. Check the receipt before running a line again. Each deliberate Run is a fresh request.
+
+Use **Save** in the File menu for an interactive file picker. A pathless palette save needs an existing writable project. Explicit command destinations require new local files in an existing directory on a filesystem supporting hard links. For an unsaved project, a pathless render goes to Studio’s temporary renders folder. For a saved project it goes to the project’s renders folder. Check the queue for completion and the final path. A stale queued render can fail if its project has changed.
+
+Choose unused output names for stills and an unused frame range for animation. The menu and command palette preserve existing outputs. Use a local filesystem that supports hard links. Studio checks the image, metadata and requested companion files before publishing the main PNG. A race or disk error can leave some companions or earlier frames on disk. Check the job error and output directory before retrying. Changing the project during a sequence can stop it at the next frame.
+
+### Performance profiles
+
+Use **View** to choose a profile. **Auto** currently uses High settings. **Eco** requests a low-power GPU, caps display scale at 1, reduces terrain and imagery previews, and uses smaller compatibility frames during movement. It releases an idle native renderer after 30 seconds outside Rendered mode. **Hibernate** requests immediate release when no job or preview owns the renderer. These preferences are local and leave final output settings unchanged. No automatic adapter classification or performance guarantee is implied.
+
 ## Properties sidebar
 
-The right side is a Blender-style properties panel: a vertical tab rail and a
-stack of collapsible sections, toggled with **N** (the workspace gives the
-viewport the extra width when it is hidden).
+Press **N** to show or hide the sidebar. **Alt+1** through **Alt+7** open the matching tab. Use the arrow keys, Home or End while a tab has focus. Cartography switches the left pane to layers and selects Map on entry. All seven tabs remain available in both workspaces. Use **View** to toggle parameter hints.
 
-| Tab | What lives there |
+| Tab | Controls |
 |---|---|
-| **Render** | output size, exposure, shadows (filter + map size), quality (final AO), still extras (AOV, denoise) |
-| **Scene** | project and scene facts, the asset list with relinking |
-| **Lighting** | the sun (type, intensity, linear colour, pitch/yaw/roll, solar placement), the sky (model, turbidity, ground albedo, exposure) and the environment (IBL intensity, HDRI map, backdrop intensity) |
-| **Object** | the selected object: identity, transform, and its kind-specific editors |
+| **1 Render** | Look presets, output dimensions, exposure, shadows and still options |
+| **2 Scene** | Project details, assets and relinking |
+| **3 Light** | Sun, solar placement, sky and environment |
+| **4 Atmos** | Fog, water and cloud shadows |
+| **5 Map** | Relief, imagery, colormap and cartography |
+| **6 Object** | Selection, transforms and object settings |
+| **7 Anim** | Timeline, keyframes, recording and sequence export |
 
-Sections remember whether they were open, and the panel remembers its tab,
-between runs (`localStorage`) — a settings panel whose sections forget their
-state is one you re-open by hand every time. Settings stay one command per
-edit (`setRenderSettings` with the whole object), so undo is one step per
-change, not one per keystroke.
+Studio remembers the active tab and open sections locally.
 
 ### Sky vs environment
 
@@ -737,8 +771,9 @@ feature content, and round-trips them through save/load.
 `src-tauri/icons/` (regenerate with `scripts/make_icons.py`). The release build
 is gated in CI: `.github/workflows/studio-tauri.yml` runs fmt, clippy, `tsc`,
 the node tests, both Rust suites on every pull request, and builds + uploads the
-deb on pushes to `main`. Windows and macOS installers are not configured yet;
-their bundle config needs a signing/notarisation decision.
+deb on pushes to `main`. Windows x64 uses NSIS. Build Standard and Offline locally with
+`npm run package:windows`. Windows release signing remains open. The macOS
+installer and notarisation are still pending.
 
 ## Roadmap: the rest of the engine
 

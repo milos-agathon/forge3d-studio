@@ -33,8 +33,7 @@ pub struct RenderFrame {
     pub width: u32,
     pub height: u32,
     pub ms: f64,
-    /// Which engine path made the frame: `concordia` (the quality surface,
-    /// with the screen-space effects) or `plain` (the AOV renderer).
+    /// The renderer reports the MapScene recipe for both previews and finals.
     pub render_path: String,
     /// Whether the frame is temporally filtered (the engine's TAA): the
     /// quality surface's frame is the converged one, not byte-stable.
@@ -43,6 +42,8 @@ pub struct RenderFrame {
     pub png: String,
     /// Where a still was written, when it was written to disk.
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<String>,
     /// The scene and terrain selected for a viewport preview.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<RenderFrameSource>,
@@ -68,6 +69,7 @@ struct Session {
     stdin: ChildStdin,
     dem: String,
     z_scale: f64,
+    low_ram: bool,
     half_relief: Option<f64>,
     python: String,
     python_path: Option<String>,
@@ -100,7 +102,27 @@ impl Shared {
     }
 }
 
+#[derive(Default)]
+struct Activity {
+    epoch: u64,
+    requests: u32,
+    reserved: bool,
+    low_ram: bool,
+    idle_since: Option<Instant>,
+}
+
+struct RequestLease<'a>(&'a Mutex<Activity>);
+impl Drop for RequestLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut status) = self.0.lock() {
+            status.requests -= 1;
+            status.idle_since = Some(Instant::now());
+        }
+    }
+}
+
 pub struct RenderState {
+    activity: Mutex<Activity>,
     session: Mutex<Option<Session>>,
     shared: Arc<Shared>,
     /// One request at a time. The service is a single-threaded stdio loop, and
@@ -124,6 +146,7 @@ impl RenderState {
             session: Mutex::new(None),
             shared: Arc::new(Shared::new()),
             request: Mutex::new(()),
+            activity: Mutex::default(),
             generation: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
         }
@@ -149,6 +172,36 @@ impl RenderState {
         }
     }
 
+    pub fn configure(&self, low_ram: bool, reserved: bool) -> Result<u64, String> {
+        let mut activity = self.activity.lock().map_err(lock_error)?;
+        activity.low_ram = low_ram;
+        activity.reserved = reserved;
+        activity.epoch += 1;
+        activity.idle_since = Some(Instant::now());
+        Ok(activity.epoch)
+    }
+
+    /// Admission and retirement share one lock. A new request cannot slip
+    /// between the eligibility check and retiring the previous child.
+    pub fn hibernate(&self, epoch: u64, manual: bool) -> Result<bool, String> {
+        let activity = self.activity.lock().map_err(lock_error)?;
+        if activity.epoch != epoch
+            || activity.reserved
+            || activity.requests != 0
+            || (!manual
+                && (!activity.low_ram
+                    || activity
+                        .idle_since
+                        .is_none_or(|at| at.elapsed() < Duration::from_secs(30))))
+        {
+            return Ok(false);
+        }
+        if self.status().running {
+            self.stop();
+        }
+        Ok(true)
+    }
+
     /// Render one frame for `dem`, starting the service on first use.
     ///
     /// Blocks. Every caller runs on a worker thread (the commands are `async`
@@ -162,6 +215,12 @@ impl RenderState {
     ) -> Result<RenderFrame, String> {
         // Serialise first, then start the clock: a viewport frame queued behind
         // a still must not spend the still's time against its own deadline.
+        let low_ram = {
+            let mut activity = self.activity.lock().map_err(lock_error)?;
+            activity.requests += 1;
+            activity.low_ram
+        };
+        let _lease = RequestLease(&self.activity);
         let _request = self.request.lock().map_err(lock_error)?;
         // The service configures itself from its header line; the render key is
         // (dem, zScale) and both can change without a session restart.
@@ -170,7 +229,7 @@ impl RenderState {
             .and_then(|value| value.as_f64())
             .unwrap_or(1.0)
             .clamp(0.1, 50.0);
-        self.ensure_session(engine, dem, z_scale)?;
+        self.ensure_session(engine, dem, z_scale, low_ram)?;
         let generation = self.generation.load(Ordering::SeqCst);
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -220,6 +279,7 @@ impl RenderState {
                 .to_owned());
         }
         Ok(RenderFrame {
+            output_files: Vec::new(),
             width: reply.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             height: reply.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             ms: reply.get("ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
@@ -273,11 +333,13 @@ impl RenderState {
         engine: &crate::forge3d::EngineStatus,
         dem: &str,
         z_scale: f64,
+        low_ram: bool,
     ) -> Result<(), String> {
         {
             let guard = self.session.lock().map_err(lock_error)?;
             if let Some(session) = guard.as_ref() {
-                if session.dem == dem
+                if session.low_ram == low_ram
+                    && session.dem == dem
                     && session.z_scale == z_scale
                     && session.python == engine.python
                     && session.python_path == engine.python_path
@@ -329,15 +391,20 @@ impl RenderState {
             .take()
             .ok_or_else(|| "the renderer has no stderr".to_owned())?;
 
-        writeln!(stdin, "{}", json!({ "dem": dem, "zScale": z_scale }))
-            .and_then(|_| stdin.flush())
-            .map_err(|error| format!("could not configure the renderer: {error}"))?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "dem": dem, "zScale": z_scale, "lowRam": low_ram })
+        )
+        .and_then(|_| stdin.flush())
+        .map_err(|error| format!("could not configure the renderer: {error}"))?;
 
         {
             let mut guard = self.session.lock().map_err(lock_error)?;
             *guard = Some(Session {
                 child,
                 stdin,
+                low_ram,
                 half_relief: None,
                 dem: dem.to_owned(),
                 z_scale,
@@ -924,10 +991,22 @@ impl RenderRequest {
 mod tests {
     use super::*;
 
+    fn test_python(root: &std::path::Path) -> std::path::PathBuf {
+        std::env::var_os("FORGE3D_STUDIO_PYTHON")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                root.join(if cfg!(windows) {
+                    ".venv/Scripts/python.exe"
+                } else {
+                    ".venv/bin/python"
+                })
+            })
+    }
+
     fn engine(python: &std::path::Path) -> crate::forge3d::EngineStatus {
         crate::forge3d::engine_status_from_probe(
             python.to_str().expect("utf-8 python path"),
-            None,
+            std::env::var("PYTHONPATH").ok(),
             &serde_json::json!({"ok": true, "detail": "test engine"}),
         )
     }
@@ -1308,17 +1387,16 @@ mod tests {
     /// up as "the render looks different from the preview".
     /// End-to-end through the real service: spawn the engine Python, render one
     /// frame over stdio, and stop. Ignored by default because it needs the
-    /// checkout's `.venv` and a GPU; run with
+    /// configured Studio interpreter or checkout venv and a GPU; run with
     /// `cargo test -p forge3d-studio-shell the_session_renders -- --ignored`.
     #[test]
     #[ignore = "spawns the engine Python session and the GPU"]
     fn the_session_renders_a_frame_and_stops_cleanly() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let python = root.join(".venv/bin/python");
+        let python = test_python(&root);
         let dem = root.join("assets/tif/Bryce_Canyon_1024.tif");
         if !python.exists() || !dem.exists() {
-            eprintln!("skipping: this checkout has no .venv/engine DEM pair");
-            return;
+            panic!("GPU test requires a Python interpreter and DEM fixture");
         }
 
         let state = RenderState::new();
@@ -1357,11 +1435,10 @@ mod tests {
     #[ignore = "spawns the engine Python session and the GPU"]
     fn the_new_settings_reach_the_pixels() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let python = root.join(".venv/bin/python");
+        let python = test_python(&root);
         let dem = root.join("assets/tif/Bryce_Canyon_1024.tif");
         if !python.exists() || !dem.exists() {
-            eprintln!("skipping: this checkout has no .venv/engine DEM pair");
-            return;
+            panic!("GPU test requires a Python interpreter and DEM fixture");
         }
 
         let state = RenderState::new();
@@ -1439,12 +1516,11 @@ mod tests {
     #[ignore = "spawns the engine Python session and the GPU"]
     fn the_vector_layer_reaches_the_pixels() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let python = root.join(".venv/bin/python");
+        let python = test_python(&root);
         let dem = root.join("assets/tif/luxembourg_dem.tif");
         let rail = root.join("assets/gpkg/luxembourg_rail.gpkg");
         if !python.exists() || !dem.exists() || !rail.exists() {
-            eprintln!("skipping: this checkout has no .venv/engine DEM/rail trio");
-            return;
+            panic!("GPU test requires a Python interpreter, DEM and rail fixture");
         }
 
         let state = RenderState::new();
@@ -1494,12 +1570,11 @@ mod tests {
     #[ignore = "spawns the engine Python session and the GPU"]
     fn the_vector_labels_reach_the_pixels() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let python = root.join(".venv/bin/python");
+        let python = test_python(&root);
         let dem = root.join("assets/tif/Mount_Fuji_30m.tif");
         let places = root.join("assets/gpkg/Mount_Fuji_places.gpkg");
         if !python.exists() || !dem.exists() || !places.exists() {
-            eprintln!("skipping: this checkout has no .venv/engine DEM/places trio");
-            return;
+            panic!("GPU test requires a Python interpreter, DEM and places fixture");
         }
 
         let state = RenderState::new();
@@ -1570,11 +1645,10 @@ mod tests {
     #[ignore = "spawns the engine Python session and the GPU"]
     fn the_clouds_reach_the_pixels() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let python = root.join(".venv/bin/python");
+        let python = test_python(&root);
         let dem = root.join("assets/tif/Mount_Fuji_30m.tif");
         if !python.exists() || !dem.exists() {
-            eprintln!("skipping: this checkout has no .venv/engine DEM pair");
-            return;
+            panic!("GPU test requires a Python interpreter and DEM fixture");
         }
 
         let state = RenderState::new();
@@ -1612,7 +1686,8 @@ mod tests {
             plain.png, cloudy.png,
             "the cloud shadows must reach the pixels"
         );
-        assert_eq!(plain.render_path, "concordia");
+        assert_eq!(plain.render_path, "mapscene");
+        assert_eq!(cloudy.render_path, "mapscene");
 
         state.stop();
     }
@@ -1636,6 +1711,21 @@ mod tests {
             WaitOutcome::Reply(reply) => assert_eq!(reply["width"], 4),
             other => panic!("expected a reply, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hibernation_respects_queue_epoch_and_request_leases() {
+        let render = RenderState::new();
+        let first = render.configure(true, false).unwrap();
+        assert!(!render.hibernate(first, false).unwrap());
+        let busy = render.configure(true, true).unwrap();
+        assert!(!render.hibernate(busy, true).unwrap());
+        let idle = render.configure(true, false).unwrap();
+        assert!(!render.hibernate(first, true).unwrap());
+        render.activity.lock().unwrap().requests = 1;
+        assert!(!render.hibernate(idle, true).unwrap());
+        drop(RequestLease(&render.activity));
+        assert!(render.hibernate(idle, true).unwrap());
     }
 
     #[test]

@@ -19,7 +19,7 @@ export const invoke = (cdp, name, args = {}) => cdp.evaluate(`__TAURI_INTERNALS_
 function observeViewport(blockWebgl, rejectWebGpu, packaged) {
   performance.setResourceTimingBufferSize(4000);
   const glNames = ["webgl", "webgl2", "experimental-webgl"];
-  const owners = new Map(), contexts = [];
+  const owners = new Map(), contexts = [], rendererTransitions = [];
   const requests = [], uncaught = [];
   const opened = window.releaseOpenResults = [];
   const native = window.releaseRenderCalls = [];
@@ -82,7 +82,8 @@ function observeViewport(blockWebgl, rejectWebGpu, packaged) {
     const getContext = prototype.getContext;
     prototype.getContext = function(name, ...options) {
       const context = blockWebgl && glNames.includes(name) ? null : getContext.call(this, name, ...options);
-      if (glNames.includes(name) || name === "webgpu") {
+      const compatibility = name === "2d" && this.classList?.contains("viewport-canvas--compatibility");
+      if (glNames.includes(name) || name === "webgpu" || compatibility) {
         if (context && !owners.has(context)) owners.set(context, { id: owners.size + 1, canvas: this, type: name });
         contexts.push({ name, result: context?.constructor.name ?? null, id: owners.get(context)?.id ?? null,
           canvas: this.className ?? "offscreen", at: performance.now() });
@@ -90,6 +91,40 @@ function observeViewport(blockWebgl, rejectWebGpu, packaged) {
       return context;
     };
   }
+  const live = () => [...owners].flatMap(([context, { id, canvas, type }]) => {
+    const active = type === "webgpu" ? context.getConfiguration() : type === "2d" || !context.isContextLost();
+    return active && (canvas.isConnected || canvas instanceof OffscreenCanvas)
+      ? [{ id, type, canvas: canvas.className ?? "offscreen" }] : [];
+  });
+  const canvases = () => [...document.querySelectorAll(".viewport canvas")].map(canvas => ({ name: canvas.className, hidden: canvas.hidden }));
+  let previousState;
+  function recordRendererTransition(trigger) {
+    const snapshot = { status: document.querySelector("[data-viewport-backend]")?.textContent ?? "",
+      active: live(), visible: canvases().filter(canvas => !canvas.hidden).map(canvas => canvas.name) };
+    const key = JSON.stringify(snapshot);
+    if (key === previousState) return;
+    previousState = key;
+    rendererTransitions.push({ trigger, timeMs: performance.now(), ...snapshot });
+  }
+  for (const method of ["configure", "unconfigure"]) {
+    if (!window.GPUCanvasContext) break;
+    const change = GPUCanvasContext.prototype[method];
+    GPUCanvasContext.prototype[method] = function(...args) {
+      const result = change.apply(this, args);
+      recordRendererTransition(method);
+      return result;
+    };
+  }
+  new MutationObserver(records => {
+    const relevant = records.some(({ target, addedNodes, removedNodes }) => {
+      const element = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+      return element?.closest("[data-viewport-backend], canvas.viewport-canvas") ||
+        [...addedNodes, ...removedNodes].some(node => node.matches?.(".viewport, .viewport-terrain-surface, canvas.viewport-canvas") ||
+          node.querySelector?.(".viewport canvas.viewport-canvas"));
+    });
+    if (relevant) recordRendererTransition("viewport");
+  }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"], characterData: true });
+
   if (rejectWebGpu && navigator.gpu) {
     navigator.gpu.requestAdapter = async () => { requests.push({ api: "requestAdapter", denied: true }); return null; };
   }
@@ -97,12 +132,7 @@ function observeViewport(blockWebgl, rejectWebGpu, packaged) {
     if (event.error || event.message) uncaught.push(String(event.error?.stack ?? event.message));
   });
   window.addEventListener("unhandledrejection", event => { uncaught.push(String(event.reason?.stack ?? event.reason)); });
-  window.releaseViewport = () => ({ contexts, requests, uncaught, native,
-    live: [...owners].flatMap(([context, { id, canvas, type }]) => {
-      const active = type === "webgpu" ? context.getConfiguration() : !context.isContextLost();
-      return active && (canvas.isConnected || canvas instanceof OffscreenCanvas) ? [{ id, type, canvas: canvas.className ?? "offscreen" }] : [];
-    }),
-    canvases: [...document.querySelectorAll(".viewport canvas")].map(canvas => ({ name: canvas.className, hidden: canvas.hidden })),
+  window.releaseViewport = () => ({ contexts, requests, uncaught, native, rendererTransitions, live: live(), canvases: canvases(),
     imports: performance.getEntriesByType("resource").map(entry => entry.name).filter(url => /\.(?:[cm]?js|tsx?|wasm)(?:\?|$)/.test(url)),
   });
 }
@@ -124,6 +154,25 @@ export function attachTrace(cdp, { blockWebgl = false, rejectWebGpu = false, pac
       source: `(${observeViewport})(${blockWebgl}, ${rejectWebGpu}, ${packaged}); (${instrument})();` });
     return async () => ({ ...(await cdp.evaluate("releaseViewport()")), network, errors });
   })();
+}
+
+export function assertRetiredEditor(trace) {
+  const retired = /threeEditor|three\.module|OrbitControls|TransformControls|editorPicking|editorMapComposite/i;
+  const scripts = [...trace.imports, ...trace.network.flatMap(entry => entry.url ?? [])];
+  assert.deepEqual([...new Set(scripts.filter(url => retired.test(url)))], [], "The retired editor was loaded");
+  assert.deepEqual(trace.contexts.filter(call => call.name.includes("webgl")), [], "The retired renderer requested a context");
+  assert.ok(trace.rendererTransitions.length, "Renderer ownership was not observed");
+  for (const transition of trace.rendererTransitions) {
+    assert.ok(transition.active.length <= 1 && transition.visible.length <= 1, JSON.stringify(transition));
+  }
+  assert.deepEqual(trace.uncaught, []);
+  assert.deepEqual(trace.errors, []);
+}
+
+export function assertViewportOwner(trace, type) {
+  const name = `viewport-canvas viewport-canvas--${type === "webgpu" ? "terrain" : "compatibility"}`;
+  assert.deepEqual(trace.canvases.filter(canvas => !canvas.hidden), [{ name, hidden: false }]);
+  assert.deepEqual(trace.live.map(({ type, canvas }) => ({ type, canvas })), [{ type, canvas: name }]);
 }
 
 export async function activate(cdp, expression) {
@@ -223,7 +272,7 @@ export async function rotateAndScaleCube(cdp, cubeId, probe = diagnostic) {
     await until(cdp, `!!${shape}`);
     const [from, to] = await cdp.evaluate(`(() => {
       const { points, ringRadius } = ${shape};
-      const { left, top } = document.querySelector(".viewport-canvas--terrain").getBoundingClientRect();
+      const { left, top } = document.querySelector(".viewport canvas.viewport-canvas:not([hidden])").getBoundingClientRect();
       const [x, y] = points[0];
       if (ringRadius) return [[left + x + ringRadius, top + y],
         [left + x + ringRadius * Math.cos(.55), top + y + ringRadius * Math.sin(.55)]];

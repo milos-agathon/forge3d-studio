@@ -47,6 +47,9 @@ jobs:
       - name: studio-core tests
         run: cargo test -p studio-core
 
+      - name: Large-scene transaction stress
+        run: cargo test -p studio-core -- --ignored --test-threads=1
+
       - name: Shell unit tests (render payload, view override)
         run: cargo test -p forge3d-studio-shell --lib
 
@@ -62,6 +65,12 @@ jobs:
 
       - name: Rust cap test on Windows
         run: cargo test -p forge3d-studio-shell --lib mesh_import_accepts_above_the_old_cap_and_rejects_oversized_before_reading
+
+      - name: Windows project, transaction and output protection
+        run: |
+          cargo test -p studio-core --locked --test terrain_compatibility --test rev3_transactions
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p forge3d-studio-shell --locked --lib commands::tests
 
   studio-python:
     name: Python suites — render service, mesh composite, surface audit

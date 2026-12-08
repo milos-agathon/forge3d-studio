@@ -1,8 +1,11 @@
+import type { PerformanceTier, Budget } from "./performanceProfile";
 import { createContext, useContext } from "react";
 
 import type { SelectionInput } from "./sessionSnapshots";
 import type { RenderJob } from "./renderQueue";
 import type { RecipeId } from "./recipes";
+import type { ImportKind, LayerCommand } from "./agentCommands";
+import type { DatasetKind } from "./datasets";
 import type {
   Applied,
   AssetIntegrity,
@@ -66,9 +69,27 @@ export interface SessionApi {
   /** Offline render jobs: stills and frame sequences, FIFO. */
   renderJobs: RenderJob[];
   /** Starter scenes for the New Project dialog (empty until probed). */
+  tier: PerformanceTier;
+  setTier(tier: PerformanceTier): void;
+  budget: Budget;
+  hibernate(): Promise<void>;
   presets: ScenePreset[];
+  starterTransfer: { id: string; pending: boolean; message: string } | null;
+  downloadStarter(id: string): Promise<void>;
   newProjectOpen: boolean;
+  awaitingReplacementDecision: boolean;
   actions: {
+    commandProject(action: "new" | "open" | "close" | "save", value?: string): Promise<SessionState | null>;
+    readCommandState(): Promise<SessionState | null>;
+    commandEdit(command: Command, expectedSequence: number): Promise<(Applied & { projectSequence: number; snapshot: SessionState }) | null>;
+    commandImport(kind: ImportKind, path: string, expectedSequence: number): Promise<SessionState | null>;
+    commandRelink(target: string, path: string, expectedSequence: number): Promise<SessionState | null>;
+    commandDataset(kind: DatasetKind, name: string, expectedSequence: number): Promise<SessionState | null>;
+    commandLayer(command: LayerCommand, expectedSequence: number): Promise<SessionState | null>;
+    commandObject(action: "delete" | "duplicate", target: string, name: string | undefined, expectedSequence: number): Promise<SessionState | null>;
+    commandMapLook(target: string, expectedSequence: number): Promise<SessionState>;
+    commandHistory(action: "undo" | "redo"): Promise<SessionState>;
+    commandStill(requestKey: string, path?: string): Promise<string>;
     requestNewProject(): void;
     dismissNewProject(): void;
     createProject(presetId: string | null): Promise<void>;
@@ -77,7 +98,7 @@ export interface SessionApi {
     saveProject(saveAs?: boolean): Promise<void>;
     closeProject(): Promise<void>;
     /** Repeated viewport nudges can depend on the preceding native acknowledgement. */
-    apply(command: Command, expectedSequence?: number | Promise<number | null>): Promise<(Applied & { projectSequence: number }) | null>;
+    apply(command: Command, expectedSequence?: number | Promise<number | null>): Promise<(Applied & { projectSequence: number; snapshot: SessionState }) | null>;
     undo(): Promise<void>;
     redo(): Promise<void>;
     select(ids: SelectionInput, toggle?: boolean): Promise<void>;
@@ -90,6 +111,7 @@ export interface SessionApi {
       latitude: number,
       longitude: number,
       datetimeUtc: string,
+      expectedSequence?: number,
     ): Promise<SolarResult | null>;
     addPrimitive(shape: PrimitiveShape): Promise<void>;
     duplicateSelection(): Promise<void>;
@@ -155,7 +177,7 @@ export interface SessionApi {
     /** Stop the running frame-sequence export between frames. */
     cancelExport(): void;
     /** Cancel one queued job, or stop a running sequence between frames. */
-    cancelRenderJob(id: string): void;
+    cancelRenderJob(id: string): boolean;
     /** Drop done/failed/cancelled jobs from the list. */
     clearFinishedJobs(): void;
     restoreRecovery(id: string): Promise<void>;

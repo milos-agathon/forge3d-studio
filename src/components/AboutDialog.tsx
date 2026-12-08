@@ -1,6 +1,6 @@
 import { engineVersionLabel } from "../state/engineLabel";
 import { useSession } from "../state/session-context";
-import { CloseIcon } from "./icons";
+import { CloseIcon, ForgeMark } from "./icons";
 
 /**
  * About Forge3D Studio.
@@ -11,6 +11,8 @@ import { CloseIcon } from "./icons";
 const LICENSE = "Apache-2.0 OR MIT";
 
 const SHORTCUTS: Array<{ keys: string; action: string }> = [
+  { keys: "Ctrl+K or /", action: "Open Command Forge" },
+  { keys: "Alt+1–7", action: "Open a properties tab" },
   { keys: "V / G / R / S", action: "Select, move, rotate, scale" },
   { keys: "X or Del", action: "Delete selection" },
   { keys: "Shift+D", action: "Duplicate selection" },
@@ -39,7 +41,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
     >
       <div className="modal modal--about">
         <header className="modal__header">
-          <h2>About Forge3D Studio</h2>
+          <h2><ForgeMark size={28} /> About Forge3D Studio</h2>
           <button
             type="button"
             className="icon-button"

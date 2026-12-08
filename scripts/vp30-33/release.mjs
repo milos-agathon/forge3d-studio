@@ -1,14 +1,33 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { launchStudio } from "../vp03/desktop.mjs";
 import { nativeSourceHash, sha256 } from "../vp03/identity.mjs";
 import { until } from "../viewport-desktop.mjs";
-import { attachTrace, invoke } from "./page.mjs";
+import { assertRetiredEditor, attachTrace, invoke } from "./page.mjs";
 
 export const releaseProbe = "window.vpReleaseViewport";
 
-export async function desktopRelease({ root, field, out, report, values, role, blockWebgl = role === "candidate", rejectWebGpu = false,
+export function productionFrontend(root) {
+  return resolve(root, process.env.FORGE3D_STUDIO_REPLAY_FRONTEND || "dist");
+}
+
+export async function releaseSource(root) {
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  const files = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+    "src", "src-tauri", "crates", "public", "vendor", "scripts", "samples", "docs/vp18-fixtures", "docs/vp18-results.json",
+    "package.json", "package-lock.json", "Cargo.toml", "Cargo.lock", "index.html", "vite.config.ts", "tsconfig.json")
+    .split("\0").filter(Boolean);
+  const inputs = {};
+  for (const path of [...new Set(files)].sort()) {
+    try { inputs[path] = sha256(await readFile(join(root, path))); }
+    catch (error) { if (error.code === "ENOENT") inputs[path] = null; else throw error; }
+  }
+  return { base: git("rev-parse", "HEAD").trim(), sourceSha256: sha256(JSON.stringify(inputs)), inputs };
+}
+
+export async function desktopRelease({ root, field, out, report, values, role, blockWebgl = role !== "field", rejectWebGpu = false,
   beforeReload }, run) {
   const option = role === "field" ? "field-shell" : "shell";
   assert.ok(values[option], `Pass the packaged release executable with --${option}`);
@@ -35,14 +54,15 @@ export async function desktopRelease({ root, field, out, report, values, role, b
     assert.equal(new URL(url).origin, origin);
     const evidence = report[`${role}Shell`] = { path: shell, sha256: sha256(await readFile(shell)), pid: app.pid, origin,
       flags: app.flags, webView: await cdp.send("Browser.getVersion"), entry: { url, sha256: sha256(text) } };
-    const buildRoot = role === "field" ? field : root;
-    const builtEntry = await readFile(join(buildRoot, "dist", "assets", basename(new URL(url).pathname)));
+    const frontend = role === "field" ? join(field, "dist") : productionFrontend(root);
+    const builtEntry = await readFile(join(frontend, "assets", basename(new URL(url).pathname)));
     assert.equal(evidence.entry.sha256, sha256(builtEntry), "The packaged entry must match the checkout's production output");
     if (role !== "field") {
       evidence.nativeSourceSha256 = (await invoke(cdp, "shell_info")).nativeSourceSha256;
       assert.equal(evidence.nativeSourceSha256, await nativeSourceHash(root), "Rebuild the candidate release executable for this source");
     }
     await run(cdp, { trace, entry: { url, text } });
+    if (role !== "field" && blockWebgl) assertRetiredEditor(await trace());
   } finally {
     try { if (trace) report[`${role}Trace`] = await trace(); }
     finally { await app.close(); }
@@ -56,7 +76,7 @@ export async function observeReleaseViewport(cdp, entry, field) {
   const { text } = entry;
   const draw = field
     ? /(?<runtime>[\w$]+)\.needsRender=!1,(?<draw>[\w$]+)\.render\([\w$]+,[\w$]+\),\k<runtime>\.glProbed/.exec(text)
-    : /(?<model>[\w$]+)\.setCamera\([\w$]+\(\)\),.{10,550}?(?<terrain>[\w$]+)\.prepare\([\w$]+\),[\w$]+=[\w$]+&&!\w+\.runtimePending/.exec(text);
+    : /(?<model>[\w$]+)\.setCamera\([\w$]+\(\)\)[,;].{10,550}?(?<terrain>[\w$]+)\.prepare\([\w$]+\)[,;]/.exec(text);
   assert.ok(draw, `Could not find the packaged ${field ? "Field" : "candidate"} viewport draw`);
   let bindings;
   if (field) {
@@ -66,16 +86,12 @@ export async function observeReleaseViewport(cdp, entry, field) {
     bindings = `{ runtime: ${draw.groups.runtime}, RenderTarget: ${target}, MeshBasicMaterial: ${white} }`;
   } else {
     const navigation = /&&([\w$]+)\.damping\|\|[\w$]+==="fly"/.exec(text)?.[1];
-    const beforeDraw = text.slice(draw.index - 850, draw.index);
-    const runtime = /(?<local>[\w$]+)=(?<ref>[\w$]+)\.current;if\(\k<local>&&\k<local>\.syncedObjects/.exec(beforeDraw)?.groups.ref;
-    const grips = /!([\w$]+)\.active&&[\w$]+\?\.update\(\)/.exec(beforeDraw)?.[1];
-    assert.ok(navigation && runtime && grips, "Could not locate the candidate navigation, controls and editor owners");
+    const grips = /if\(([\w$]+)\.active\)\{[\w$]+\.lost\(\)\|\|\1\.finish\(/.exec(text)?.[1];
+    assert.ok(navigation && grips, "Could not locate the candidate navigation and transform controls");
     const { model, terrain } = draw.groups;
-    bindings = `{ terrain: ${terrain}, get runtime() { return ${runtime}.current; },
+    bindings = `{ terrain: ${terrain},
       get frame() { return ${model}.current; }, get transformRig() { return ${grips}.diagnosticRig; }, setPose(eye, aim) {
         ${navigation}.setPose(eye, aim);
-        const editor = ${runtime}.current;
-        if (editor) { editor.orbit.target.fromArray(aim); editor.orbit.update(); }
         ${terrain}.invalidate();
       } }`;
   }

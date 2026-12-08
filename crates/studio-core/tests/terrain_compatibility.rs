@@ -15,6 +15,66 @@ fn write_fixture(dir: &Path, data: &[u8]) -> PathBuf {
 }
 
 #[test]
+fn protected_file_identity_survives_a_hard_link_and_the_original_being_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = write_fixture(dir.path(), A);
+    let alias = dir.path().join("alias.studio3d");
+    fs::hard_link(&original, &alias).unwrap();
+    let mut session = Session::new();
+    let before = session.open_project(&original).unwrap();
+    assert!(session.save_project(Some(alias.clone())).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), A);
+    assert_eq!(fs::read(&original).unwrap(), A);
+    let moved = dir.path().join("moved.studio3d");
+    fs::rename(&original, &moved).unwrap();
+    for target in [&moved, &alias] {
+        assert!(session.save_project(Some(target.clone())).is_err());
+        assert_eq!(fs::read(target).unwrap(), A);
+    }
+    assert_eq!(
+        session.state().unwrap().snapshot_sequence,
+        before.snapshot_sequence
+    );
+}
+
+#[test]
+fn exclusive_save_distinguishes_protected_originals_from_an_occupied_copy_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = write_fixture(dir.path(), A);
+    let alias = dir.path().join("alias.studio3d");
+    let occupied = dir.path().join("existing.studio3d");
+    fs::hard_link(&original, &alias).unwrap();
+    fs::write(&occupied, b"existing output").unwrap();
+
+    let mut session = Session::new();
+    let opened = session.open_project(&original).unwrap();
+    let before = serde_json::to_value(opened).unwrap();
+    for path in [&original, &alias] {
+        let error = session
+            .save_with_policy(Some(path.to_path_buf()), true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Use Save As to preserve the original file"),
+            "{error}"
+        );
+        assert_eq!(fs::read(path).unwrap(), A);
+    }
+
+    let error = session
+        .save_with_policy(Some(occupied.clone()), true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Output already exists"), "{error}");
+    assert_eq!(fs::read(occupied).unwrap(), b"existing output");
+    assert_eq!(
+        serde_json::to_value(session.state().unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
 fn legacy_sources_require_save_as_and_stay_protected_after_saving_a_copy() {
     for (data, reason) in [(A, MultipleTerrains), (B, TerrainTransform)] {
         let dir = tempfile::tempdir().unwrap();

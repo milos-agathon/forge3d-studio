@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 
 import { EmptyState } from "./components/EmptyState";
 import { LayerStack } from "./components/Cartography";
-import { SettingsSidebar } from "./components/Sidebar";
+import { CommandForge } from "./components/CommandForge";
+import { TABS, SettingsSidebar, type PropsTab } from "./components/Sidebar";
 import { NewProjectDialog } from "./components/NewProjectDialog";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import { RenderQueue } from "./components/RenderQueue";
@@ -16,44 +17,40 @@ import { CloseIcon } from "./components/icons";
 import { useSession } from "./state/session-context";
 import { terrainCompatibilityMessages } from "./state/terrainCompatibility";
 
+const rendererPreferenceKey = "studio.viewport.renderer";
+
 export default function App() {
-  const { state, error, notice, actions } = useSession();
+  const { state, error, notice, actions, budget } = useSession();
   const compatibility = state?.terrainCompatibility;
   // Properties sidebar visibility (N). UI state, like the timeline.
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [compactTreeOpen, setCompactTreeOpen] = useState(false);
   // The two workspaces: the scene (objects, materials, light) and the
   // cartography (the map's layer stack and the layer being edited).
   const [workspace, setWorkspace] = useState<"scene" | "cartography">("scene");
   const [rendererPreference, setRendererPreference] = useState<RendererPreference>(() => {
     try {
-      const saved = localStorage.getItem("studio.viewport.renderer");
-      if (saved === "three" || saved === "forge3d-web" || saved === "compatibility") return saved;
+      const saved = localStorage.getItem(rendererPreferenceKey);
+      if (saved === "three") return "compatibility";
+      if (saved === "forge3d-web" || saved === "compatibility") return saved;
     } catch { /* Storage may be disabled. */ }
     return "auto";
   });
-  const [compatibilityFallback, setCompatibilityFallback] = useState(() => {
-    try { return localStorage.getItem("studio.viewport.compatibilityFallback") === "1"; }
-    catch { return false; }
-  });
-  const [retryUsesCompatibility, setRetryUsesCompatibility] = useState(false);
-  const preferCompatibilityFallback = compatibilityFallback || retryUsesCompatibility;
-  const chooseCompatibilityFallback = (enabled: boolean) => {
-    setRetryUsesCompatibility(false);
-    setCompatibilityFallback(enabled);
-    try { localStorage.setItem("studio.viewport.compatibilityFallback", enabled ? "1" : "0"); }
-    catch { /* Session preference still applies. */ }
-  };
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(rendererPreferenceKey) === "three") {
+        localStorage.setItem(rendererPreferenceKey, "compatibility");
+      }
+    } catch { /* Session preference still applies. */ }
+  }, []);
   const [rendererStatus, setRendererStatus] = useState("");
   const [webGpuRetry, setWebGpuRetry] = useState(0);
-  const chooseRenderer = (value: RendererPreference, fromCompatibility = false) => {
-    setRetryUsesCompatibility(fromCompatibility);
+  const chooseRenderer = (value: RendererPreference) => {
     setRendererPreference(value);
-    try { localStorage.setItem("studio.viewport.renderer", value); } catch { /* Session preference still applies. */ }
+    try { localStorage.setItem(rendererPreferenceKey, value); } catch { /* Session preference still applies. */ }
   };
   const retryWebGpu = () => {
-    if (rendererPreference === "three" || rendererPreference === "compatibility") {
-      chooseRenderer("forge3d-web", rendererPreference === "compatibility");
-    }
+    if (rendererPreference === "compatibility") chooseRenderer("forge3d-web");
     setWebGpuRetry(retry => retry + 1);
   };
   const cartography = workspace === "cartography";
@@ -62,12 +59,34 @@ export default function App() {
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const dismissRecovery = () => setRecoveryDismissed(true);
 
-  useKeyboardShortcuts({ sidebarOpen, setSidebarOpen });
+  const [palette, setPalette] = useState(false);
+  const [shown, setShown] = useState<PropsTab>(() => {
+    try { return TABS.find(t => t.id === localStorage.getItem("studio.propsTab"))?.id ?? "render"; }
+    catch { return "render"; }
+  });
+  const [showHints, setShowHints] = useState(() => {
+    try { return localStorage.getItem("studio.ui.hints") !== "off"; } catch { return true; }
+  });
+  const selectTab = (tab: PropsTab) => {
+    setShown(tab);
+    setSidebarOpen(true);
+    try { localStorage.setItem("studio.propsTab", tab); } catch { /* Optional preference. */ }
+  };
+  const openPalette = () => setPalette(true);
+  useKeyboardShortcuts({ sidebarOpen, setSidebarOpen, selectTab, openPalette });
 
   return (
-    <div className="app">
-      <TopBar workspace={workspace} onWorkspace={setWorkspace} renderer={rendererPreference} onRenderer={chooseRenderer}
-        compatibilityFallback={compatibilityFallback} onCompatibilityFallback={chooseCompatibilityFallback}
+    <div className={showHints ? "app" : "app app--quiet"} data-profile={budget.eco ? "eco" : "high"}>
+      <TopBar workspace={workspace} onWorkspace={next => {
+        if (next !== workspace && next === "cartography") selectTab("map");
+        setWorkspace(next);
+        if (window.matchMedia("(max-width: 760px)").matches) setCompactTreeOpen(true);
+      }} onCommand={openPalette} showHints={showHints} onHints={() => {
+        setShowHints(!showHints);
+        try { localStorage.setItem("studio.ui.hints", showHints ? "off" : "on"); } catch { /* Optional preference. */ }
+      }} sidebarOpen={sidebarOpen} onSidebar={() => setSidebarOpen(open => !open)}
+        compactTreeOpen={compactTreeOpen} onCompactTree={() => setCompactTreeOpen(open => !open)}
+        renderer={rendererPreference} onRenderer={chooseRenderer}
         onRetryWebGpu={retryWebGpu} />
 
       <main
@@ -77,31 +96,24 @@ export default function App() {
       >
         {state ? (
           <>
-            <aside className="workspace__panel workspace__panel--left">
+            <aside className={"workspace__panel workspace__panel--left" + (compactTreeOpen ? " workspace__panel--compact-open" : "")}
+              id="workspace-panel" role="tabpanel" aria-labelledby={"workspace-tab-" + workspace}>
               {cartography ? <LayerStack /> : <SceneTree />}
             </aside>
             <section className="workspace__center">
               <RecoveryBanner dismissed={recoveryDismissed} onDismiss={dismissRecovery} />
               {compatibility && (
                 <div className="terrain-compatibility" role="status" data-terrain-compatibility={compatibility.reason}>
-                  <span>{rendererPreference === "compatibility" || (preferCompatibilityFallback && rendererPreference !== "three")
-                    ? terrainCompatibilityMessages[compatibility.reason].notice.replace("three.js compatibility mode", "compatibility mode")
-                    : terrainCompatibilityMessages[compatibility.reason].notice}
+                  <span>{terrainCompatibilityMessages[compatibility.reason].notice}
                     {compatibility.saveRequiresCopy && " Use Save As to preserve the original file."}</span>
                 </div>
               )}
-              <Viewport3D preference={rendererPreference} compatibilityFallback={preferCompatibilityFallback}
-                webGpuRetry={webGpuRetry} onBackend={setRendererStatus} />
+              <Viewport3D preference={rendererPreference} webGpuRetry={webGpuRetry} onBackend={setRendererStatus} />
               <RenderQueue />
             </section>
             {sidebarOpen && (
               <aside className="workspace__panel workspace__panel--right">
-                <SettingsSidebar
-                  fixedTab={cartography ? "map" : undefined}
-                  // The map's own settings belong to the cartography
-                  // workspace: the Map tab is the layer stack's properties.
-                  hiddenTabs={cartography ? [] : ["map"]}
-                />
+                <SettingsSidebar shown={shown} select={selectTab} />
               </aside>
             )}
           </>
@@ -110,13 +122,14 @@ export default function App() {
           // squeezed into a narrow strip beside the card.
           <div className="empty-stack">
             <RecoveryBanner dismissed={recoveryDismissed} onDismiss={dismissRecovery} />
-            <EmptyState />
+            <EmptyState onCommand={openPalette} />
           </div>
         )}
       </main>
 
       <StatusBar viewport={state ? rendererStatus : ""} />
       <NewProjectDialog />
+      {palette && <CommandForge close={() => setPalette(false)} selectTab={selectTab} />}
 
       <div className="toast-stack">
         {error && (
@@ -140,8 +153,10 @@ export default function App() {
 
 function useKeyboardShortcuts({
   sidebarOpen,
-  setSidebarOpen,
+  setSidebarOpen, selectTab, openPalette,
 }: {
+  selectTab(tab: PropsTab): void;
+  openPalette(): void;
   sidebarOpen: boolean;
   setSidebarOpen: (open: boolean) => void;
 }) {
@@ -156,7 +171,25 @@ function useKeyboardShortcuts({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isEditable(event.target)) return;
+      if (event.defaultPrevented || event.isComposing ||
+          document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
+      const editing = isEditable(event.target);
+      if (!event.altKey && !event.shiftKey && ((event.ctrlKey || event.metaKey)
+          ? event.key.toLowerCase() === "k" : !editing && event.key === "/")) {
+        event.preventDefault();
+        openPalette();
+        return;
+      }
+      if (editing) return;
+      if (event.altKey) {
+        if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[1-7]$/.test(event.key)) {
+          event.preventDefault();
+          const tab = TABS[Number(event.key)-1].id;
+          selectTab(tab);
+          requestAnimationFrame(() => document.getElementById("props-tab-" + tab)?.focus());
+        }
+        return;
+      }
 
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
@@ -245,6 +278,6 @@ function useKeyboardShortcuts({
     flyMode,
     setFlyMode,
     sidebarOpen,
-    setSidebarOpen,
+    setSidebarOpen, selectTab, openPalette,
   ]);
 }

@@ -106,6 +106,15 @@ const ordinary = renderJobFailure({ ...still, status: "running" }, 1, false, new
 equal("ordinary failure stays failed", ordinary.status, "failed");
 equal("ordinary failure keeps its message", ordinary.error, "renderer crashed");
 
+const partiallyPublished = renderJobFailure(
+  { ...sequence, status: "running", outputFiles: ["/r/frame_0000.png"] },
+  1, false,
+  { message: "Disk full", outputFiles: ["/r/frame_0001_depth.png"] },
+);
+equal("partial publication retains the native failure message", partiallyPublished.error, "Disk full");
+equal("partial publication retains earlier frames", partiallyPublished.outputFiles?.join(","),
+  "/r/frame_0000.png,/r/frame_0001_depth.png");
+
 // --- summary and clearing -------------------------------------------
 const mixed = [
   still,

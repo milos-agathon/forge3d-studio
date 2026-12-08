@@ -1,3 +1,4 @@
+import { resolveBudget, type Budget } from "../state/performanceProfile";
 import { addMapStrokes, type MapStrokeLayer } from "./mapStrokes";
 import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
@@ -74,7 +75,6 @@ interface View {
   mapTerrain?: ViewportTerrain;
   mapGridOn: boolean;
   preference: RendererPreference;
-  compatibilityFallback?: boolean;
   compatibilityReady?: boolean;
   compatibilityError?: string;
   background: THREE.Color;
@@ -84,8 +84,6 @@ interface View {
   selection: readonly string[];
   objectPreview?: Pick<ViewportObject, "id" | "translation" | "rotationDeg" | "scale">;
   sampling: { terrainResolution: number; remoteRung: number };
-  editorReady: boolean;
-  editorError?: string;
   readMesh: ReadMesh;
 }
 
@@ -487,7 +485,29 @@ export class ForgeTerrainViewport {
     private onStatus: (value: string, problem?: string) => void,
     private onPresentationInterrupted: () => void,
     private onAdmittedGrid: (source: ViewportTerrain, resolution: number, heights: Float32Array, owner: ViewportReadback) => void,
-    private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void) {}
+    private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void,
+    private budget: Budget = resolveBudget("auto")) {}
+
+  setBudget(next: Budget) {
+    if (this.budget === next) return;
+    this.release();
+    this.budget = next;
+    this.retryWebGpu();
+  }
+
+  fitBounds() {
+    const frame = this.submitted;
+    if (!frame || !this.submissionCurrent(frame) ||
+        (!frame.terrain && frame.source.objects.some(o => o.visible && o.kind.type === "terrain"))) return;
+    const bounds = frame.terrain ? terrainBounds(frame.terrain) : new THREE.Box3();
+    for (const [id, record] of frame.scene.records) {
+      if (frame.visibleIds.includes(id) && record.bounds) bounds.union(record.bounds);
+    }
+    if (bounds.isEmpty()) return;
+    const a = runtimeToStudio(bounds.min.toArray(), frame.placement);
+    const b = runtimeToStudio(bounds.max.toArray(), frame.placement);
+    return new THREE.Box3().setFromPoints([new THREE.Vector3(...a), new THREE.Vector3(...b)]);
+  }
 
   private report(value: string, problem?: string) {
     if (!this.mounted) return;
@@ -607,10 +627,10 @@ export class ForgeTerrainViewport {
       if (!current()) return;
       const { r, g, b } = new THREE.Color(0x14181b);
       const web = await module.Forge3DRuntime.create(this.canvas, {
-        width, height, devicePixelRatio: 1, powerPreference: "high-performance",
+        width, height, devicePixelRatio: 1, powerPreference: this.budget.power,
         // W12 allocates full-size vector depth, colour and pick attachments.
         // A 3840 x 2160 Solid frame requires about 680 MiB before readback.
-        memoryBudgetBytes: 1024 ** 3, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
+        memoryBudgetBytes: this.budget.runtimeBytes, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
         transmissionPreview: { backgroundColor: [r, g, b], exposureScale: 2 ** .75 },
       });
       try {
@@ -744,7 +764,7 @@ export class ForgeTerrainViewport {
     this.drape = source;
     const { decodePng, decodeOverlayImage } = this.module!;
     this.loadDrapeLevel(source, 0, async () => {
-      const { base64 } = await bridge.rasterPreview(imagery.asset.path, 2048);
+      const { base64 } = await bridge.rasterPreview(imagery.asset.path, this.budget.drape);
       if (!this.drapeCurrent(source)) return;
       // Decode straight RGBA to retain the PNG's row order and RGB under nodata alpha.
       const image = await decodeOverlayImage(decodePng(new Uint8Array(base64ToArrayBuffer(base64))));
@@ -865,9 +885,9 @@ export class ForgeTerrainViewport {
   backend(view: View) {
     return viewportTerrainBackend(view.frame, view.preference, {
       gpu: !!(navigator as Navigator & { gpu?: unknown }).gpu,
-      failure: this.failure?.reason,
+      failure: this.failure?.inputs === undefined ? this.failure?.reason : undefined,
+      presentationFailure: this.failure?.inputs !== undefined ? this.failure.reason : undefined,
       failedTerrains: view.failedTerrains,
-      compatibilityFallback: view.compatibilityFallback,
     });
   }
 
@@ -888,16 +908,13 @@ export class ForgeTerrainViewport {
     return this.mounted && (runtime === this.readback || runtime === this.#web) && !!this.readback?.live;
   }
 
-  private fallback(view: View, backend: "three" | "compatibility", reason: string, previewError?: string) {
-    const compatibility = backend === "compatibility";
-    const label = compatibility ? "compatibility editor" : "three.js";
-    const message = compatibility ? compatibilityReason(reason) : reason;
-    const ready = compatibility ? view.compatibilityReady : view.editorReady;
-    const error = compatibility ? view.compatibilityError : view.editorError;
-    if (ready) this.report(`Viewport ${label} · ${message}`, previewError);
-    else if (!error) this.report(`Viewport ${label} · Starting compatibility renderer · ${message}`, previewError);
-    else {
-      const problem = `${message} · ${error}`;
+  private fallback(view: View, reason: string, previewError?: string) {
+    const message = compatibilityReason(reason);
+    if (view.compatibilityReady) this.report(`Viewport compatibility editor · ${message}`, previewError);
+    else if (!view.compatibilityError) {
+      this.report(`Viewport compatibility editor · Starting compatibility renderer · ${message}`, previewError);
+    } else {
+      const problem = `${message} · ${view.compatibilityError}`;
       this.report(`Viewport unavailable · ${problem}`, problem);
     }
   }
@@ -1273,8 +1290,12 @@ export class ForgeTerrainViewport {
       this.report("Viewport native · Rendered mode");
       return;
     }
-    if (backend === "three" || backend === "compatibility") {
-      this.fallback(view, backend, reason, previewError);
+    if (backend === "compatibility") {
+      this.fallback(view, reason, previewError);
+      return;
+    }
+    if (backend === "unavailable") {
+      this.report(`Viewport unavailable · ${reason}`, reason);
       return;
     }
     const { camera, dimensions, settings } = frame;
@@ -1564,8 +1585,9 @@ export class ForgeTerrainViewport {
     this.recovery = undefined;
     this.release();
     this.onPresentationInterrupted();
-    const { backend } = this.backend(view);
-    if (backend === "three" || backend === "compatibility") this.fallback(view, backend, this.failure.reason);
+    const choice = this.backend(view);
+    if (choice.backend === "compatibility") this.fallback(view, choice.reason);
+    else if (choice.backend === "unavailable") this.report(`Viewport unavailable · ${choice.reason}`, choice.reason);
     this.invalidate();
   }
 

@@ -3,7 +3,7 @@
  *
  * `tests/fixtures/lighting-rig.json` is read by this test and by
  * `src-tauri/src/render.rs`. The Rust side asserts the payload the engine
- * receives; this side asserts the numbers the viewport hands to three.js.
+ * receives; this side asserts the lighting values carried by the viewport frame.
  * Same file, same scene — so a fudge factor, an sRGB conversion or a dropped
  * exposure in either renderer fails here instead of showing up as "the render
  * looks different from the preview".
@@ -13,7 +13,7 @@
  */
 import { DataUtils, Vector3 } from "three";
 import { diffuseEnvironment } from "./polygonEnvironment.ts";
-import { lightingRig } from "./lighting.ts";
+import { ViewportModel } from "./viewportState.ts";
 import fixtureJson from "../../tests/fixtures/lighting-rig.json" with { type: "json" };
 import type { Project, RenderSettings } from "../bridge/types";
 
@@ -55,6 +55,7 @@ function near(name: string, actual: number, expected: number, tolerance = 1e-4):
 function projectFromFixture(): Project {
   return {
     assets: [],
+    viewport: { mode: "solid", gridVisible: false },
     scene: {
       objects: [
         {
@@ -73,7 +74,7 @@ function projectFromFixture(): Project {
   } as unknown as Project;
 }
 
-const rig = lightingRig(projectFromFixture());
+const rig = new ViewportModel(projectFromFixture()).current.settings;
 
 if (!rig.sun) throw new Error("FAIL sun: the fixture scene has a directional light");
 const [dirX, dirY, dirZ] = rig.sun.direction;
@@ -90,21 +91,21 @@ near("sun.color.r", rig.sun.color[0], fixture.expected.sun.color[0]);
 near("sun.color.g", rig.sun.color[1], fixture.expected.sun.color[1]);
 near("sun.color.b", rig.sun.color[2], fixture.expected.sun.color[2]);
 near("exposure", rig.exposure, fixture.expected.exposure);
-if (rig.environment !== fixture.expected.environment) {
+if ((rig.environmentAssetId ?? null) !== fixture.expected.environment) {
   failures += 1;
-  console.error(`FAIL environment: got ${rig.environment}, want ${fixture.expected.environment}`);
+  console.error(`FAIL environment: got ${rig.environmentAssetId}, want ${fixture.expected.environment}`);
 }
-if (rig.shadows.enabled !== fixture.expected.shadows.enabled) {
+if (rig.sunShadows !== fixture.expected.shadows.enabled) {
   failures += 1;
-  console.error(`FAIL shadows.enabled: got ${rig.shadows.enabled}`);
+  console.error(`FAIL shadows.enabled: got ${rig.sunShadows}`);
 }
-if (rig.shadows.technique !== fixture.expected.shadows.technique) {
+if (rig.shadowTechnique !== fixture.expected.shadows.technique) {
   failures += 1;
   console.error(
-    `FAIL shadows.technique: got ${rig.shadows.technique}, want ${fixture.expected.shadows.technique}`,
+    `FAIL shadows.technique: got ${rig.shadowTechnique}, want ${fixture.expected.shadows.technique}`,
   );
 }
-near("shadows.resolution", rig.shadows.resolution, fixture.expected.shadows.resolution, 0);
+near("shadows.resolution", rig.shadowResolution, fixture.expected.shadows.resolution, 0);
 
 // The direction is the light's travel vector: unit length, pointing down.
 const [dx, dy, dz] = rig.sun.direction;
@@ -131,9 +132,9 @@ red.parent = parent.id; red.transform.rotationDeg = {x:0,y:0,z:0};
 blue.id = "second sun";
 if (blue.kind.type === "light") blue.kind.color = [0,0,1];
 parented.scene.objects = [red,blue,parent];
-near("parented ray X",lightingRig(parented).sun!.direction[0],-1);
+near("parented ray X",new ViewportModel(parented).current.settings.sun!.direction[0],-1);
 parent.visible = false;
-near("first effectively visible sun",lightingRig(parented).sun!.color[2],1);
+near("first effectively visible sun",new ViewportModel(parented).current.settings.sun!.color[2],1);
 
 if (failures > 0) {
   throw new Error(`${failures} lighting-rig assertion(s) failed`);
