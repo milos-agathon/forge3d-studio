@@ -238,8 +238,16 @@ def test_b03_final_output_boundary_refuses_unrendered_mesh_with_zero_files(tmp_p
             "meshes": [{"objectId": "obj-missing", "name": "MissingModel", "path": str(tmp_path / "nope.glb"), "transform": ident, "node": None}],
             "output": str(target),
         }
-        with pytest.raises(RuntimeError, match="mesh_missing_or_failed"):
+        with pytest.raises(service.StructuredRenderError, match="mesh_missing_or_failed") as exc_info:
             r.render(req)
+
+        exc = exc_info.value
+        assert exc.code == "mesh_missing_or_failed"
+        assert exc.mesh_report is not None
+        assert exc.mesh_report["requestedIds"] == ["obj-missing"]
+        assert exc.mesh_report["renderedIds"] == []
+        assert exc.mesh_report["dispositions"][0]["objectId"] == "obj-missing"
+        assert exc.mesh_report["dispositions"][0]["disposition"] == "failed_import"
 
         assert list(out_dir.iterdir()) == [], "zero output files may be written when mesh fails"
         # Also verify req_dir (including the simulated EXR) was completely cleaned up (B04)!
@@ -395,44 +403,120 @@ time.sleep(60)
         else:
             redirected.unlink()
 
-    # Concurrent identical-basename isolation: two renderers writing map.png into
-    # different directories; cancelling one must leave the other byte-identical.
+    # Concurrent identical-basename isolation with REAL StudioRenderer renders:
+    # render a control Bryce_Canyon still first, then launch two concurrent
+    # child renderers writing identical basename `map.png` into dir_a and dir_b
+    # under the same scratch root. Kill dir_b mid-render; dir_a MUST finish
+    # byte-identical to the control, and similarly named sentinels MUST survive.
+    dem = REPO / "assets" / "tif" / "Bryce_Canyon_1024.tif"
+    assert dem.is_file(), f"missing DEM fixture: {dem}"
+    ctrl_dir = tmp_path / "control"
     dir_a = tmp_path / "run_a"
     dir_b = tmp_path / "run_b"
-    dir_a.mkdir()
-    dir_b.mkdir()
+    for d in (ctrl_dir, dir_a, dir_b):
+        d.mkdir()
+    ctrl_png = ctrl_dir / "map.png"
     out_a = dir_a / "map.png"
     out_b = dir_b / "map.png"
+    similar_out_sentinel = dir_a / "map_sentinel.png"
+    similar_out_sentinel.write_bytes(b"SENTINEL-OUT-KEEP")
+    similar_scratch_sentinel = scratch / "map.png.sentinel"
+    similar_scratch_sentinel.write_bytes(b"SENTINEL-SCRATCH-KEEP")
 
-    s1 = service._OwnedScratchSession(scratch_root=scratch)
-    s2 = service._OwnedScratchSession(scratch_root=scratch)
-    errors: list[Exception] = []
+    render_req_json = json.dumps(
+        {
+            "width": 128,
+            "height": 96,
+            "camera": {
+                "phiDeg": 90.0,
+                "thetaDeg": 45.0,
+                "radius": 6000.0,
+                "target": [0.0, 0.0, 0.0],
+                "fovDeg": 45.0,
+            },
+            "sun": {
+                "azimuthDeg": 135.0,
+                "elevationDeg": 35.0,
+                "intensity": 3.0,
+                "color": [1.0, 0.97, 0.92],
+            },
+            "exposure": 1.35,
+            "quality": {
+                "shadows": False,
+                "aov": {"albedo": False, "normal": False, "depth": False},
+                "denoise": False,
+            },
+        }
+    )
+
+    worker_script = f"""
+import importlib.util, json, os, sys
+from pathlib import Path
+sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
+os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{scratch}"
+spec = importlib.util.spec_from_file_location("sr", r"{SERVICE_PATH}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+out_path = sys.argv[1]
+req = json.loads(sys.argv[2])
+req["output"] = out_path
+renderer = mod.StudioRenderer(r"{dem}", z_scale=1.0)
+print("STARTED", renderer._scratch_session.dir, flush=True)
+try:
+    renderer.render(req)
+    print("DONE", flush=True)
+finally:
+    renderer.close()
+"""
+    # 1. Control render
+    ctrl_proc = subprocess.run(
+        [sys.executable, "-c", worker_script, str(ctrl_png), render_req_json],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    assert "DONE" in ctrl_proc.stdout
+    ctrl_bytes = ctrl_png.read_bytes()
+    assert len(ctrl_bytes) > 500
+
+    # 2. Launch two concurrent real renders with identical basename `map.png`
+    proc_a = subprocess.Popen(
+        [sys.executable, "-c", worker_script, str(out_a), render_req_json],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc_b = subprocess.Popen(
+        [sys.executable, "-c", worker_script, str(out_b), render_req_json],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
-        def _worker_ok():
-            with s1.request_dir() as req_dir:
-                tmp_png = req_dir / "map.png"
-                tmp_png.write_bytes(b"IDENTICAL-CONTROL-BYTES")
-                time.sleep(0.05)
-                out_a.write_bytes(tmp_png.read_bytes())
-
-        def _worker_cancel():
-            try:
-                with s2.request_dir() as req_dir:
-                    (req_dir / "map.png").write_bytes(b"CANCELLED-BYTES")
-                    raise RuntimeError("cancelled")
-            except RuntimeError:
-                pass
-
-        t1 = threading.Thread(target=_worker_ok)
-        t2 = threading.Thread(target=_worker_cancel)
-        t1.start()
-        t2.start()
-        t1.join(timeout=10)
-        t2.join(timeout=10)
-        assert not errors
-        assert out_a.read_bytes() == b"IDENTICAL-CONTROL-BYTES"
-        assert not out_b.exists()
+        started_a = proc_a.stdout.readline().strip()
+        started_b = proc_b.stdout.readline().strip()
+        assert started_a.startswith("STARTED ")
+        assert started_b.startswith("STARTED ")
+        # Cancel/kill process B mid-render while process A runs to completion
+        proc_b.kill()
+        proc_b.wait(timeout=10)
+        rest_a, err_a = proc_a.communicate(timeout=120)
+        assert proc_a.returncode == 0, f"proc_a failed: {err_a}"
+        assert "DONE" in rest_a
     finally:
-        s1.close()
-        s2.close()
+        for p in (proc_a, proc_b):
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
+
+    assert out_a.read_bytes() == ctrl_bytes, "surviving concurrent render drifted from control"
+    assert similar_out_sentinel.read_bytes() == b"SENTINEL-OUT-KEEP"
+    assert similar_scratch_sentinel.read_bytes() == b"SENTINEL-SCRATCH-KEEP"
+    assert sentinel.read_text(encoding="utf-8") == "sentinel-intact"
+
+    # Reclaim process B's abandoned scratch session; sentinels must survive
+    reclaim_b = service.reclaim_abandoned_scratch_dirs(scratch)
+    assert len(reclaim_b["reclaimed"]) >= 1 or not Path(started_b.split(" ", 1)[1]).exists()
+    assert similar_scratch_sentinel.read_bytes() == b"SENTINEL-SCRATCH-KEEP"
     assert sentinel.read_text(encoding="utf-8") == "sentinel-intact"

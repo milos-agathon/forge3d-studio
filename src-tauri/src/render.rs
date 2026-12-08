@@ -170,6 +170,66 @@ pub struct RenderFrameSource {
     pub terrain_id: studio_core::ids::ObjectId,
 }
 
+/// Structured error returned by the Python render service so failure receipts
+/// retain typed `errorCode` and `meshReport` dispositions (B03).
+#[derive(Debug, Clone)]
+pub struct RenderCallError {
+    pub message: String,
+    pub error_code: Option<String>,
+    pub mesh_report: Option<Box<MeshReport>>,
+}
+
+impl RenderCallError {
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            error_code: None,
+            mesh_report: None,
+        }
+    }
+}
+
+impl std::fmt::Display for RenderCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for RenderCallError {
+    fn from(message: String) -> Self {
+        Self::plain(message)
+    }
+}
+
+impl From<&str> for RenderCallError {
+    fn from(message: &str) -> Self {
+        Self::plain(message)
+    }
+}
+
+/// Parse an `ok: false` reply from `studio_render.py`, preserving `errorCode`
+/// and any structured `meshReport` for failure receipts (B03).
+pub fn parse_error_reply(reply: &serde_json::Value) -> RenderCallError {
+    let message = reply
+        .get("error")
+        .and_then(|error| error.as_str())
+        .unwrap_or("the renderer reported a failure")
+        .to_owned();
+    let error_code = reply
+        .get("errorCode")
+        .and_then(|code| code.as_str())
+        .map(str::to_owned);
+    let mesh_report = parse_mesh_report_value(reply.get("meshReport"))
+        .ok()
+        .flatten()
+        .map(Box::new);
+    RenderCallError {
+        message,
+        error_code,
+        mesh_report,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderStatus {
@@ -328,6 +388,19 @@ impl RenderState {
         payload: &mut serde_json::Value,
         timeout: Duration,
     ) -> Result<RenderFrame, String> {
+        self.render_structured(engine, dem, payload, timeout)
+            .map_err(|err| err.message)
+    }
+
+    /// Render one frame while preserving structured failure metadata (`errorCode`
+    /// and `meshReport`) for final export failure receipts (B03).
+    pub fn render_structured(
+        &self,
+        engine: &crate::forge3d::EngineStatus,
+        dem: &str,
+        payload: &mut serde_json::Value,
+        timeout: Duration,
+    ) -> Result<RenderFrame, RenderCallError> {
         // Serialise first, then start the clock: a viewport frame queued behind
         // a still must not spend the still's time against its own deadline.
         let low_ram = {
@@ -378,20 +451,24 @@ impl RenderState {
 
         let reply = match wait_for_reply(&self.shared, &self.generation, generation, id, timeout) {
             WaitOutcome::Reply(reply) => reply,
-            WaitOutcome::Stopped => return Err("the render was stopped".to_owned()),
+            WaitOutcome::Stopped => {
+                return Err(RenderCallError {
+                    message: "the render was stopped".to_owned(),
+                    error_code: Some("cancelled".to_owned()),
+                    mesh_report: None,
+                })
+            }
             WaitOutcome::TimedOut => {
                 // A hung render must not wedge the session.
                 self.stop();
-                return Err("the renderer did not answer in time".to_owned());
+                return Err(RenderCallError::plain(
+                    "the renderer did not answer in time",
+                ));
             }
         };
 
         if reply.get("ok").and_then(|ok| ok.as_bool()) != Some(true) {
-            return Err(reply
-                .get("error")
-                .and_then(|error| error.as_str())
-                .unwrap_or("the renderer reported a failure")
-                .to_owned());
+            return Err(parse_error_reply(&reply));
         }
         let mesh_report = parse_mesh_report_value(reply.get("meshReport"))?;
         Ok(RenderFrame {
@@ -3179,5 +3256,80 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b03_error_reply_preserves_structured_mesh_report_into_receipt() {
+        let reply = serde_json::json!({
+            "id": 42,
+            "ok": false,
+            "errorCode": "mesh_missing_or_failed",
+            "error": "mesh_missing_or_failed: requested mesh(es) did not render: Tower (obj-2: failed_import - missing file)",
+            "meshReport": {
+                "requestedIds": ["obj-1", "obj-2"],
+                "renderedIds": ["obj-1"],
+                "dispositions": [
+                    { "objectId": "obj-1", "name": "Hut", "disposition": "rendered" },
+                    { "objectId": "obj-2", "name": "Tower", "disposition": "failed_import", "reason": "missing file" }
+                ],
+                "meshesRendered": 1,
+                "meshesSkipped": ["Tower (missing file)"]
+            }
+        });
+        let err = parse_error_reply(&reply);
+        assert_eq!(err.error_code.as_deref(), Some("mesh_missing_or_failed"));
+        let report = err
+            .mesh_report
+            .clone()
+            .map(|b| *b)
+            .expect("structured meshReport must survive ok:false service reply");
+        assert_eq!(report.requested_ids, vec!["obj-1", "obj-2"]);
+        assert_eq!(report.rendered_ids, vec!["obj-1"]);
+        assert_eq!(report.dispositions.len(), 2);
+        assert_eq!(
+            report.dispositions[1].disposition,
+            MeshDisposition::FailedImport
+        );
+
+        let eng = crate::forge3d::engine_status_from_probe(
+            "python",
+            None,
+            &serde_json::json!({"ok": true, "readiness": "verified", "version": "1.49.0"}),
+        );
+        let ctx = ReceiptContext {
+            job_id: "job-b03".to_owned(),
+            request_id: "req-b03".to_owned(),
+            session_id: 1,
+            revision: 3,
+            sequence: 5,
+            kind: "still".to_owned(),
+            sequence_id: None,
+            frame_index: None,
+            expected_files: vec!["still.png".to_owned()],
+        };
+        let receipt = build_job_receipt(
+            &ctx,
+            &eng,
+            vec![
+                "render.terrain_still".to_owned(),
+                "mesh.camera_projection".to_owned(),
+            ],
+            Vec::new(),
+            "failed",
+            err.mesh_report.map(|b| *b),
+            Some(RenderErrorInfo {
+                code: "mesh_missing_or_failed".to_owned(),
+                message: err.message,
+                retryable: false,
+                missing_capabilities: None,
+                remediation: None,
+            }),
+        );
+        let rec_mesh = receipt
+            .mesh_report
+            .expect("JobReceipt must carry structured meshReport on failure");
+        assert_eq!(rec_mesh.requested_ids, vec!["obj-1", "obj-2"]);
+        assert_eq!(rec_mesh.rendered_ids, vec!["obj-1"]);
+        assert_eq!(rec_mesh.dispositions[1].object_id, "obj-2");
     }
 }

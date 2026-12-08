@@ -71,6 +71,7 @@ export function deriveRequiredCapabilities(
   kind: "preview" | "still" | "keyed-frame",
   quality: RenderQuality = kind === "preview" ? "preview" : "final",
 ): string[] {
+  const effectiveQuality: RenderQuality = kind === "preview" ? quality : "final";
   const caps = new Set<string>(["render.terrain_still"]);
   if (kind === "keyed-frame") {
     caps.add("render.keyed_frame");
@@ -100,7 +101,7 @@ export function deriveRequiredCapabilities(
     caps.add("lighting.ibl_intensity");
   }
 
-  if (quality === "final") {
+  if (effectiveQuality === "final") {
     if (render.stillAov.albedo) {
       caps.add("frame.in_memory_aov");
       caps.add("aov.albedo");
@@ -330,7 +331,11 @@ export function renderJobFailure(
     detail && typeof detail.receipt === "object" && detail.receipt !== null
       ? (detail.receipt as JobReceipt)
       : null;
-  const meshReport = receipt?.meshReport ?? null;
+  const meshReport =
+    receipt?.meshReport ??
+    (detail && typeof detail.meshReport === "object" && detail.meshReport !== null
+      ? (detail.meshReport as MeshReport)
+      : null);
   const staleEngine = errorCode === "stale_session_or_engine";
   const staleProject =
     !staleEngine &&

@@ -910,6 +910,7 @@ dependencies = [
  "glob",
  "libc",
  "log",
+ "png",
  "serde",
  "serde_json",
  "sha2",

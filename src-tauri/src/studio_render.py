@@ -357,6 +357,21 @@ def reclaim_abandoned_scratch_dirs(scratch_root: Optional[Path] = None) -> Dict[
     return report
 
 
+class StructuredRenderError(RuntimeError):
+    """Typed render error carrying structured errorCode and optional meshReport (B03)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        mesh_report: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.mesh_report = mesh_report
+
+
 class _OwnedScratchSession:
     """Process-owned scratch session with exclusive lease and per-request subdirs."""
 
@@ -1551,8 +1566,10 @@ class StudioRenderer:
                         f"{d.get('name') or d.get('objectId')} ({d.get('objectId')}: {d.get('disposition')} - {d.get('reason') or 'skipped'})"
                         for d in unfulfilled
                     )
-                    raise RuntimeError(
-                        f"mesh_missing_or_failed: requested mesh(es) did not render: {details}"
+                    raise StructuredRenderError(
+                        "mesh_missing_or_failed",
+                        f"mesh_missing_or_failed: requested mesh(es) did not render: {details}",
+                        mesh_report=mesh_report,
                     )
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
                 if want_aov and aov_frame is not None:
@@ -3797,6 +3814,16 @@ def main() -> int:
                 result = renderer.render(request)
                 result.update({"id": request_id, "ok": True, "ms": round((time.perf_counter() - started) * 1000.0, 1)})
                 emit(result)
+            except StructuredRenderError as exc:
+                err_reply: Dict[str, Any] = {
+                    "id": request_id,
+                    "ok": False,
+                    "error": str(exc),
+                    "errorCode": exc.code,
+                }
+                if exc.mesh_report is not None:
+                    err_reply["meshReport"] = exc.mesh_report
+                emit(err_reply)
             except Exception as exc:  # noqa: BLE001
                 emit({"id": request_id, "ok": False, "error": str(exc)})
     finally:

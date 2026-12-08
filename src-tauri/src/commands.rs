@@ -1742,6 +1742,29 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
         .collect()
 }
 
+/// Enforce allowed `(kind, quality)` pairs at the native IPC boundary (B02).
+/// File-export kinds (`still`, `keyed-frame`) strictly require `"final"` so a
+/// crafted IPC cannot pass `"preview"` to suppress AOV, denoise, or plate
+/// requirements while still writing output files.
+fn validate_render_quality(kind: &str, quality: Option<&str>) -> Result<&'static str, String> {
+    match kind {
+        "still" | "keyed-frame" => match quality {
+            None | Some("final") => Ok("final"),
+            Some(other) => Err(format!(
+                "malformed_reply: file export '{kind}' requires quality='final' (got '{other}'); cannot suppress AOV, denoise, or plate requirements"
+            )),
+        },
+        "preview" => match quality {
+            None | Some("preview") => Ok("preview"),
+            Some("final") => Ok("final"),
+            Some(other) => Err(format!(
+                "malformed_reply: unsupported render quality '{other}' for preview"
+            )),
+        },
+        other => Err(format!("malformed_reply: unsupported render kind '{other}'")),
+    }
+}
+
 /// Shared native render admission check (B02): derives capabilities from the
 /// exact frozen project request and checks them against the verified live
 /// engine identity before enqueueing or dispatching.
@@ -1789,13 +1812,7 @@ pub fn check_render_admission(
         None,
         meshes,
     )?;
-    let quality = quality.unwrap_or_else(|| {
-        if kind == "preview" {
-            "preview".to_owned()
-        } else {
-            "final".to_owned()
-        }
-    });
+    let quality = validate_render_quality(&kind, quality.as_deref())?;
     let ctx = crate::render::ReceiptContext {
         job_id: job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string()),
         request_id: request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string()),
@@ -1815,7 +1832,7 @@ pub fn check_render_admission(
                 &engine,
                 &request,
                 &kind,
-                &quality,
+                quality,
                 expected_engine_fingerprint.as_deref(),
                 &ctx,
             ));
@@ -1825,7 +1842,7 @@ pub fn check_render_admission(
         &engine,
         &request,
         &kind,
-        &quality,
+        quality,
         expected_engine_fingerprint.as_deref(),
         &ctx,
     ))
@@ -1892,7 +1909,7 @@ pub fn render_frame(
         view.as_ref(),
         meshes,
     )?;
-    let quality = quality.unwrap_or_else(|| "final".to_owned());
+    let quality = validate_render_quality("preview", quality.as_deref().or(Some("final")))?;
     let ctx = crate::render::ReceiptContext {
         job_id: studio_core::ids::new_id().to_string(),
         request_id: studio_core::ids::new_id().to_string(),
@@ -1905,7 +1922,7 @@ pub fn render_frame(
         expected_files: Vec::new(),
     };
     let admission =
-        crate::render::admit_render_request(&engine, &request, "preview", &quality, None, &ctx);
+        crate::render::admit_render_request(&engine, &request, "preview", quality, None, &ctx);
     if !admission.admitted {
         let err = admission
             .error
@@ -1917,7 +1934,7 @@ pub fn render_frame(
     let mut frame = render.render(
         &engine,
         &request.dem,
-        &mut request.to_payload(&quality, None),
+        &mut request.to_payload(quality, None),
         crate::render::PREVIEW_TIMEOUT,
     )?;
     if let Err((code, msg)) = crate::render::validate_mesh_report_for_request(
@@ -2122,8 +2139,9 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Validate a staged PNG signature, IHDR CRC, dimensions, channel encoding and
-/// IEND trailer before publication (B05 DoD #1).
+/// Validate a staged PNG's signature, chunk CRCs, IDAT presence, full zlib
+/// pixel decode, dimensions, channel encoding, and IEND trailer before
+/// publication (B05 DoD #1).
 fn validate_png_artifact(
     path: &Path,
     expected_dims: Option<(u32, u32)>,
@@ -2145,46 +2163,10 @@ fn validate_png_artifact(
             path.display()
         ));
     }
-    let stored_crc = u32::from_be_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]);
-    let computed_crc = crc32_ieee(&bytes[12..29]);
-    if stored_crc != computed_crc {
-        return Err(format!(
-            "Corrupt PNG IHDR CRC in staged file {}",
-            path.display()
-        ));
-    }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    let bit_depth = bytes[24];
-    let color_type = bytes[25];
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return Err(format!(
-            "Invalid PNG dimensions {width}x{height} in {}",
-            path.display()
-        ));
-    }
-    if let Some((exp_w, exp_h)) = expected_dims {
-        if width != exp_w || height != exp_h {
-            return Err(format!(
-                "PNG dimension mismatch in {}: expected {exp_w}x{exp_h}, got {width}x{height}",
-                path.display()
-            ));
-        }
-    }
-    let depth_ok = matches!(bit_depth, 8 | 16);
-    let color_ok = if allow_grayscale {
-        matches!(color_type, 0 | 2 | 4 | 6)
-    } else {
-        matches!(color_type, 2 | 6)
-    };
-    if !depth_ok || !color_ok {
-        return Err(format!(
-            "Unsupported PNG channel encoding (bitDepth={bit_depth}, colorType={color_type}) in {}",
-            path.display()
-        ));
-    }
-    // Walk chunk framing to confirm an intact IEND trailer (prevents truncated PNGs).
+    // Walk every chunk, verifying CRC32, requiring at least one non-empty IDAT
+    // chunk before a valid 0-length IEND trailer with no truncated chunks.
     let mut offset: usize = 8;
+    let mut saw_idat = false;
     let mut saw_iend = false;
     while offset + 12 <= bytes.len() {
         let len = u32::from_be_bytes([
@@ -2201,17 +2183,107 @@ fn validate_png_artifact(
         if next > bytes.len() {
             return Err(format!("Truncated PNG chunk in {}", path.display()));
         }
+        let crc_start = offset + 8 + len;
+        let stored_crc = u32::from_be_bytes([
+            bytes[crc_start],
+            bytes[crc_start + 1],
+            bytes[crc_start + 2],
+            bytes[crc_start + 3],
+        ]);
+        let computed_crc = crc32_ieee(&bytes[offset + 4..crc_start]);
+        if stored_crc != computed_crc {
+            return Err(format!(
+                "Corrupt PNG chunk CRC ({}) in staged file {}",
+                String::from_utf8_lossy(kind),
+                path.display()
+            ));
+        }
+        if kind == b"IDAT" && len > 0 {
+            saw_idat = true;
+        }
         if kind == b"IEND" {
+            if len != 0 {
+                return Err(format!(
+                    "Malformed non-empty PNG IEND chunk in {}",
+                    path.display()
+                ));
+            }
             saw_iend = true;
             break;
         }
         offset = next;
+    }
+    if !saw_idat {
+        return Err(format!(
+            "Malformed PNG missing IDAT image data in {}",
+            path.display()
+        ));
     }
     if !saw_iend {
         return Err(format!(
             "Malformed PNG missing IEND trailer in {}",
             path.display()
         ));
+    }
+
+    // Full PNG decode (decompresses IDAT zlib stream & validates scanline filters).
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+    decoder.ignore_checksums(false);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("Malformed PNG header/chunks in {}: {err}", path.display()))?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!(
+            "Invalid PNG dimensions {width}x{height} in {}",
+            path.display()
+        ));
+    }
+    if let Some((exp_w, exp_h)) = expected_dims {
+        if width != exp_w || height != exp_h {
+            return Err(format!(
+                "PNG dimension mismatch in {}: expected {exp_w}x{exp_h}, got {width}x{height}",
+                path.display()
+            ));
+        }
+    }
+    let depth_ok = matches!(
+        info.bit_depth,
+        png::BitDepth::Eight | png::BitDepth::Sixteen
+    );
+    let color_ok = if allow_grayscale {
+        matches!(
+            info.color_type,
+            png::ColorType::Grayscale
+                | png::ColorType::Rgb
+                | png::ColorType::GrayscaleAlpha
+                | png::ColorType::Rgba
+        )
+    } else {
+        matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba)
+    };
+    if !depth_ok || !color_ok {
+        return Err(format!(
+            "Unsupported PNG channel encoding (bitDepth={:?}, colorType={:?}) in {}",
+            info.bit_depth,
+            info.color_type,
+            path.display()
+        ));
+    }
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| format!("Invalid PNG output buffer size in {}", path.display()))?;
+    let mut buf = vec![0u8; buf_size];
+    let frame_info = reader.next_frame(&mut buf).map_err(|err| {
+        format!(
+            "Corrupt or truncated PNG image data in {}: {err}",
+            path.display()
+        )
+    })?;
+    if frame_info.width != width || frame_info.height != height || frame_info.buffer_size() == 0 {
+        return Err(format!("Decoded PNG frame mismatch in {}", path.display()));
     }
     Ok(())
 }
@@ -2260,6 +2332,8 @@ pub struct StructuredOutputFailure {
     pub missing_capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    #[serde(rename = "meshReport", skip_serializing_if = "Option::is_none")]
+    pub mesh_report: Option<crate::render::MeshReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<crate::render::JobReceipt>,
 }
@@ -2492,7 +2566,7 @@ fn structured_output_failure(
         required_capabilities,
         published_files.clone(),
         status,
-        mesh_report,
+        mesh_report.clone(),
         Some(err_info),
     );
     OutputFailure::Structured(Box::new(StructuredOutputFailure {
@@ -2502,6 +2576,7 @@ fn structured_output_failure(
         output_files: published_files,
         missing_capabilities,
         remediation,
+        mesh_report,
         receipt: Some(receipt),
     }))
 }
@@ -2602,6 +2677,7 @@ pub fn render_still(
                     output_files: Vec::new(),
                     missing_capabilities: admission.missing_capabilities,
                     remediation: err.remediation,
+                    mesh_report: None,
                     receipt: admission.receipt,
                 },
             )));
@@ -2637,6 +2713,7 @@ pub fn render_still(
                 output_files: Vec::new(),
                 missing_capabilities: admission.missing_capabilities,
                 remediation: err.remediation,
+                mesh_report: None,
                 receipt: admission.receipt,
             },
         )));
@@ -2691,7 +2768,7 @@ pub fn render_still(
         .root
         .join(target.file_name().ok_or("Missing file name")?);
     let mut payload = request.to_payload("final", Some(&output.to_string_lossy()));
-    let mut frame = match render.render(
+    let mut frame = match render.render_structured(
         &engine,
         &request.dem,
         &mut payload,
@@ -2699,14 +2776,12 @@ pub fn render_still(
     ) {
         Ok(frame) => frame,
         Err(err) => {
-            let code = if err.contains("mesh_missing_or_failed") {
-                "mesh_missing_or_failed"
-            } else if err.contains("malformed_reply") {
-                "malformed_reply"
-            } else if err.contains("stopped") {
-                "cancelled"
-            } else {
-                "renderer_failed"
+            let code = match err.error_code.as_deref() {
+                Some(explicit) => explicit,
+                None if err.message.contains("mesh_missing_or_failed") => "mesh_missing_or_failed",
+                None if err.message.contains("malformed_reply") => "malformed_reply",
+                None if err.message.contains("stopped") => "cancelled",
+                None => "renderer_failed",
             };
             let status = if code == "cancelled" {
                 "cancelled"
@@ -2721,11 +2796,11 @@ pub fn render_still(
                 required_capabilities,
                 status,
                 code,
-                err,
+                err.message,
                 Vec::new(),
                 Vec::new(),
                 None,
-                None,
+                err.mesh_report.map(|b| *b),
             ));
         }
     };
@@ -2994,7 +3069,6 @@ pub fn render_animation_frame(
         scene_meshes(&project),
     )?;
 
-    let quality = quality.unwrap_or_else(|| "final".to_owned());
     let job_id = job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
     let request_id = request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
     let sequence_id = sequence_id.unwrap_or_else(|| job_id.clone());
@@ -3010,6 +3084,25 @@ pub fn render_animation_frame(
         frame_index: Some(frame_index),
         expected_files: Vec::new(),
     };
+    let quality = match validate_render_quality("keyed-frame", quality.as_deref()) {
+        Ok(q) => q,
+        Err(msg) => {
+            let engine = forge.probe(false);
+            let req_caps = request.required_capabilities("keyed-frame", "final");
+            return Err(structured_output_failure(
+                &pre_ctx,
+                &engine,
+                req_caps,
+                "malformed",
+                "malformed_reply",
+                msg,
+                Vec::new(),
+                Vec::new(),
+                Some("Exported animation frames must use quality='final'.".to_owned()),
+                None,
+            ));
+        }
+    };
     let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint.as_deref()) {
         Ok(engine) => engine,
         Err(boxed) => {
@@ -3018,7 +3111,7 @@ pub fn render_animation_frame(
                 &engine,
                 &request,
                 "keyed-frame",
-                &quality,
+                quality,
                 expected_engine_fingerprint.as_deref(),
                 &pre_ctx,
             );
@@ -3031,6 +3124,7 @@ pub fn render_animation_frame(
                     output_files: Vec::new(),
                     missing_capabilities: admission.missing_capabilities,
                     remediation: err.remediation,
+                    mesh_report: None,
                     receipt: admission.receipt,
                 },
             )));
@@ -3040,7 +3134,7 @@ pub fn render_animation_frame(
         &engine,
         &request,
         "keyed-frame",
-        &quality,
+        quality,
         expected_engine_fingerprint.as_deref(),
         &pre_ctx,
     );
@@ -3054,6 +3148,7 @@ pub fn render_animation_frame(
                 output_files: Vec::new(),
                 missing_capabilities: admission.missing_capabilities,
                 remediation: err.remediation,
+                mesh_report: None,
                 receipt: admission.receipt,
             },
         )));
@@ -3068,7 +3163,7 @@ pub fn render_animation_frame(
     }
 
     validate_destination(&target, "png")?;
-    let manifest = OutputManifest::for_render(&target, &request, false, quality == "final")?;
+    let manifest = OutputManifest::for_render(&target, &request, false, true)?;
     let ctx = crate::render::ReceiptContext {
         job_id: job_id.clone(),
         request_id: request_id.clone(),
@@ -3132,22 +3227,20 @@ pub fn render_animation_frame(
     let output_path = staged
         .root
         .join(target.file_name().ok_or("Missing file name")?);
-    let written = match render.render(
+    let written = match render.render_structured(
         &engine,
         &request.dem,
-        &mut request.to_payload(&quality, Some(&output_path.to_string_lossy())),
+        &mut request.to_payload(quality, Some(&output_path.to_string_lossy())),
         crate::render::FRAME_TIMEOUT,
     ) {
         Ok(frame) => frame,
         Err(err) => {
-            let code = if err.contains("mesh_missing_or_failed") {
-                "mesh_missing_or_failed"
-            } else if err.contains("malformed_reply") {
-                "malformed_reply"
-            } else if err.contains("stopped") {
-                "cancelled"
-            } else {
-                "renderer_failed"
+            let code = match err.error_code.as_deref() {
+                Some(explicit) => explicit,
+                None if err.message.contains("mesh_missing_or_failed") => "mesh_missing_or_failed",
+                None if err.message.contains("malformed_reply") => "malformed_reply",
+                None if err.message.contains("stopped") => "cancelled",
+                None => "renderer_failed",
             };
             let status = if code == "cancelled" {
                 "cancelled"
@@ -3162,11 +3255,11 @@ pub fn render_animation_frame(
                 required_capabilities,
                 status,
                 code,
-                err,
+                err.message,
                 Vec::new(),
                 Vec::new(),
                 None,
-                None,
+                err.mesh_report.map(|b| *b),
             ));
         }
     };
@@ -4242,6 +4335,43 @@ mod tests {
     }
 
     fn make_valid_png(width: u32, height: u32, color_type: u8, bit_depth: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        let ct = match color_type {
+            0 => png::ColorType::Grayscale,
+            2 => png::ColorType::Rgb,
+            4 => png::ColorType::GrayscaleAlpha,
+            6 => png::ColorType::Rgba,
+            other => panic!("unsupported test color_type {other}"),
+        };
+        let bd = match bit_depth {
+            8 => png::BitDepth::Eight,
+            16 => png::BitDepth::Sixteen,
+            other => panic!("unsupported test bit_depth {other}"),
+        };
+        let channels: usize = match ct {
+            png::ColorType::Grayscale => 1,
+            png::ColorType::Rgb => 3,
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Rgba => 4,
+            _ => unreachable!(),
+        };
+        let bytes_per_sample: usize = if bit_depth == 16 { 2 } else { 1 };
+        let mut pixels =
+            vec![0u8; (width as usize) * (height as usize) * channels * bytes_per_sample];
+        for (idx, b) in pixels.iter_mut().enumerate() {
+            *b = ((idx * 37 + 13) % 251) as u8;
+        }
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(ct);
+            encoder.set_depth(bd);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+        }
+        out
+    }
+
+    fn make_idatless_png_45b(width: u32, height: u32, color_type: u8, bit_depth: u8) -> Vec<u8> {
         let mut out = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
         let mut ihdr = Vec::with_capacity(17);
         ihdr.extend_from_slice(b"IHDR");
@@ -4249,9 +4379,9 @@ mod tests {
         ihdr.extend_from_slice(&height.to_be_bytes());
         ihdr.push(bit_depth);
         ihdr.push(color_type);
-        ihdr.push(0); // compression
-        ihdr.push(0); // filter
-        ihdr.push(0); // interlace
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
         let ihdr_crc = crc32_ieee(&ihdr);
         out.extend_from_slice(&13u32.to_be_bytes());
         out.extend_from_slice(&ihdr);
@@ -4289,8 +4419,8 @@ mod tests {
             plate: Some(plate.clone()),
         };
         let validation = StagedValidation {
-            expected_width: 320,
-            expected_height: 240,
+            expected_width: 32,
+            expected_height: 24,
             expected_job_id: "job-b05",
             expected_request_id: "req-b05",
             expected_session_id: 7,
@@ -4304,61 +4434,81 @@ mod tests {
             "sessionId": 7,
             "revision": 4,
             "sequence": 9,
-            "width": 320,
-            "height": 240,
+            "width": 32,
+            "height": 24,
         });
 
+        let beauty_bytes = make_valid_png(32, 24, 2, 8);
+        let sidecar_bytes = serde_json::to_vec(&valid_sidecar).unwrap();
+        let albedo_bytes = make_valid_png(32, 24, 2, 8);
+        let normal_bytes = make_valid_png(32, 24, 2, 8);
+        let depth_bytes = make_valid_png(32, 24, 0, 16);
+        let plate_bytes = make_valid_png(48, 36, 2, 8);
+        let expected_by_name: std::collections::HashMap<&str, &[u8]> =
+            std::collections::HashMap::from([
+                ("still.png", beauty_bytes.as_slice()),
+                ("still.json", sidecar_bytes.as_slice()),
+                ("still_albedo.png", albedo_bytes.as_slice()),
+                ("still_normal.png", normal_bytes.as_slice()),
+                ("still_depth.png", depth_bytes.as_slice()),
+                ("still_plate.png", plate_bytes.as_slice()),
+            ]);
+
         let populate = |stage: &StillOutput| {
-            std::fs::write(stage.root.join("still.png"), make_valid_png(320, 240, 2, 8)).unwrap();
-            std::fs::write(
-                stage.root.join("still.json"),
-                serde_json::to_vec(&valid_sidecar).unwrap(),
-            )
-            .unwrap();
-            std::fs::write(
-                stage.root.join("still_albedo.png"),
-                make_valid_png(320, 240, 2, 8),
-            )
-            .unwrap();
-            std::fs::write(
-                stage.root.join("still_normal.png"),
-                make_valid_png(320, 240, 2, 8),
-            )
-            .unwrap();
-            std::fs::write(
-                stage.root.join("still_depth.png"),
-                make_valid_png(320, 240, 0, 16),
-            )
-            .unwrap();
-            std::fs::write(
-                stage.root.join("still_plate.png"),
-                make_valid_png(480, 360, 2, 8),
-            )
-            .unwrap();
+            std::fs::write(stage.root.join("still.png"), &beauty_bytes).unwrap();
+            std::fs::write(stage.root.join("still.json"), &sidecar_bytes).unwrap();
+            std::fs::write(stage.root.join("still_albedo.png"), &albedo_bytes).unwrap();
+            std::fs::write(stage.root.join("still_normal.png"), &normal_bytes).unwrap();
+            std::fs::write(stage.root.join("still_depth.png"), &depth_bytes).unwrap();
+            std::fs::write(stage.root.join("still_plate.png"), &plate_bytes).unwrap();
         };
 
-        // 1. Corrupt PNG signature rejected before publishing anything
+        // 1a. Corrupt PNG signature rejected before publishing anything
         let stage = StillOutput::create(&target).unwrap();
         populate(&stage);
         std::fs::write(stage.root.join("still_albedo.png"), b"not a png").unwrap();
         assert!(stage.publish_validated(&manifest, &validation).is_err());
         assert!(!target.exists() && !sidecar.exists());
 
+        // 1b. Malformed 45-byte IHDR+IEND-only PNG (missing IDAT) MUST BE REJECTED
+        let idatless = make_idatless_png_45b(32, 24, 2, 8);
+        assert_eq!(idatless.len(), 45);
+        std::fs::write(stage.root.join("still_albedo.png"), &idatless).unwrap();
+        let err_idat = stage.publish_validated(&manifest, &validation).unwrap_err();
+        assert!(
+            format!("{err_idat:?}").contains("IDAT"),
+            "expected IDAT rejection, got {err_idat:?}"
+        );
+        assert!(!target.exists());
+
+        // 1c. Truncated / corrupt IDAT payload MUST BE REJECTED
+        let mut corrupt_idat = albedo_bytes.clone();
+        let mid = corrupt_idat.len() / 2;
+        corrupt_idat[mid] ^= 0xFF;
+        std::fs::write(stage.root.join("still_albedo.png"), &corrupt_idat).unwrap();
+        assert!(stage.publish_validated(&manifest, &validation).is_err());
+        assert!(!target.exists());
+
+        // 1d. Grayscale rejected on beauty/albedo (only depth allows grayscale)
+        std::fs::write(
+            stage.root.join("still_albedo.png"),
+            make_valid_png(32, 24, 0, 8),
+        )
+        .unwrap();
+        assert!(stage.publish_validated(&manifest, &validation).is_err());
+        assert!(!target.exists());
+
         // 2. Wrong dimensions on beauty/AOV rejected before publication
         std::fs::write(
             stage.root.join("still_albedo.png"),
-            make_valid_png(640, 480, 2, 8),
+            make_valid_png(64, 48, 2, 8),
         )
         .unwrap();
         assert!(stage.publish_validated(&manifest, &validation).is_err());
         assert!(!target.exists());
 
         // 3. Mismatched sidecar identity rejected before publication
-        std::fs::write(
-            stage.root.join("still_albedo.png"),
-            make_valid_png(320, 240, 2, 8),
-        )
-        .unwrap();
+        std::fs::write(stage.root.join("still_albedo.png"), &albedo_bytes).unwrap();
         std::fs::write(
             stage.root.join("still.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -4368,8 +4518,8 @@ mod tests {
                 "sessionId": 7,
                 "revision": 4,
                 "sequence": 9,
-                "width": 320,
-                "height": 240,
+                "width": 32,
+                "height": 24,
             }))
             .unwrap(),
         )
@@ -4378,60 +4528,177 @@ mod tests {
         assert!(!target.exists());
         drop(stage);
 
-        // 4. Inject collision/I/O error at EVERY publication index 0..6
-        for fail_idx in 0..6usize {
-            let sub = root.join(format!("idx-{fail_idx}"));
-            std::fs::create_dir_all(&sub).unwrap();
-            let sub_target = sub.join("still.png");
-            let sub_manifest = OutputManifest {
-                required: vec![
-                    sub.join("still.png"),
-                    sub.join("still.json"),
-                    sub.join("still_albedo.png"),
-                    sub.join("still_normal.png"),
-                    sub.join("still_depth.png"),
-                    sub.join("still_plate.png"),
-                ],
-                plate: Some(sub.join("still_plate.png")),
-            };
-            let st = StillOutput::create(&sub_target).unwrap();
-            populate(&st);
-            let call = std::cell::Cell::new(0usize);
-            let err = st
-                .publish_validated_with(&sub_manifest, Some(&validation), |src, dst| {
-                    let current = call.get();
-                    call.set(current + 1);
-                    if current == fail_idx {
-                        std::fs::write(dst, b"pre-existing-sentinel")?;
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            "injected collision",
-                        ));
-                    }
-                    std::fs::hard_link(src, dst)
-                })
-                .unwrap_err();
-            if fail_idx == 0 {
-                assert!(matches!(err, OutputFailure::Message(_)));
-            } else {
-                let OutputFailure::Partial { output_files, .. } = err else {
-                    panic!("expected Partial at index {fail_idx}");
+        // 4. Inject BOTH AlreadyExists collision AND independent I/O error at EVERY index 0..6,
+        //    verifying exact published prefix and byte-exact hash preservation of both
+        //    pre-existing sentinels and every already-published file.
+        let sha256_bytes = |data: &[u8]| -> String {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(data);
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let sentinel_bytes = b"pre-existing-sentinel-must-never-change";
+        let sentinel_hash = sha256_bytes(sentinel_bytes);
+
+        for (mode, err_kind) in [
+            ("collision", std::io::ErrorKind::AlreadyExists),
+            ("io-denied", std::io::ErrorKind::PermissionDenied),
+        ] {
+            for fail_idx in 0..6usize {
+                let sub = root.join(format!("{mode}-idx-{fail_idx}"));
+                std::fs::create_dir_all(&sub).unwrap();
+                let sub_target = sub.join("still.png");
+                let sub_manifest = OutputManifest {
+                    required: vec![
+                        sub.join("still.png"),
+                        sub.join("still.json"),
+                        sub.join("still_albedo.png"),
+                        sub.join("still_normal.png"),
+                        sub.join("still_depth.png"),
+                        sub.join("still_plate.png"),
+                    ],
+                    plate: Some(sub.join("still_plate.png")),
                 };
-                assert_eq!(output_files.len(), fail_idx);
-                for f in &output_files {
-                    assert!(Path::new(f).is_file(), "published file must survive: {f}");
+                let st = StillOutput::create(&sub_target).unwrap();
+                populate(&st);
+                let call = std::cell::Cell::new(0usize);
+                let colliding_dst = std::cell::RefCell::new(None::<PathBuf>);
+                let err = st
+                    .publish_validated_with(&sub_manifest, Some(&validation), |src, dst| {
+                        let current = call.get();
+                        call.set(current + 1);
+                        if current == fail_idx {
+                            if err_kind == std::io::ErrorKind::AlreadyExists {
+                                std::fs::write(dst, sentinel_bytes)?;
+                                *colliding_dst.borrow_mut() = Some(dst.to_path_buf());
+                            }
+                            return Err(std::io::Error::new(
+                                err_kind,
+                                format!("injected {mode} at {fail_idx}"),
+                            ));
+                        }
+                        std::fs::hard_link(src, dst)
+                    })
+                    .unwrap_err();
+                if fail_idx == 0 {
+                    assert!(matches!(err, OutputFailure::Message(_)));
+                } else {
+                    let OutputFailure::Partial { output_files, .. } = err else {
+                        panic!("expected Partial at {mode} index {fail_idx}");
+                    };
+                    assert_eq!(output_files.len(), fail_idx);
+                    for f in &output_files {
+                        let fname = Path::new(f).file_name().unwrap().to_str().unwrap();
+                        let on_disk = std::fs::read(f).unwrap();
+                        assert_eq!(
+                            sha256_bytes(&on_disk),
+                            sha256_bytes(expected_by_name[fname]),
+                            "already-published file hash drifted at {mode} idx={fail_idx} file={fname}"
+                        );
+                    }
                 }
+                if err_kind == std::io::ErrorKind::AlreadyExists {
+                    let colliding_path = colliding_dst
+                        .borrow()
+                        .clone()
+                        .expect("collision path recorded");
+                    let actual_sentinel = std::fs::read(&colliding_path).unwrap();
+                    assert_eq!(
+                        sha256_bytes(&actual_sentinel),
+                        sentinel_hash,
+                        "pre-existing sentinel was modified at idx={fail_idx}"
+                    );
+                }
+                drop(st);
+            }
+        }
+
+        // 5. Later sequence frame failure preserves earlier published frames byte-for-byte
+        let seq_dir = root.join("sequence-later-frame");
+        std::fs::create_dir_all(&seq_dir).unwrap();
+        let mut prior_frame_hashes: Vec<(PathBuf, String)> = Vec::new();
+        for frame_no in 0..2u32 {
+            let f_png = seq_dir.join(format!("frame_{frame_no:04}.png"));
+            let f_albedo = seq_dir.join(format!("frame_{frame_no:04}_albedo.png"));
+            let f_manifest = OutputManifest {
+                required: vec![f_png.clone(), f_albedo.clone()],
+                plate: None,
+            };
+            let st = StillOutput::create(&f_png).unwrap();
+            std::fs::write(
+                st.root.join(format!("frame_{frame_no:04}.png")),
+                &beauty_bytes,
+            )
+            .unwrap();
+            std::fs::write(
+                st.root.join(format!("frame_{frame_no:04}_albedo.png")),
+                &albedo_bytes,
+            )
+            .unwrap();
+            let published = st.publish_validated(&f_manifest, &validation).unwrap();
+            assert_eq!(published.len(), 2);
+            for p in &published {
+                let pb = PathBuf::from(p);
+                prior_frame_hashes.push((pb.clone(), sha256_bytes(&std::fs::read(&pb).unwrap())));
             }
             drop(st);
         }
+        // Frame 2 fails on companion AOV index 1 with an I/O error
+        let f2_png = seq_dir.join("frame_0002.png");
+        let f2_albedo = seq_dir.join("frame_0002_albedo.png");
+        let f2_manifest = OutputManifest {
+            required: vec![f2_png.clone(), f2_albedo.clone()],
+            plate: None,
+        };
+        let st2 = StillOutput::create(&f2_png).unwrap();
+        std::fs::write(st2.root.join("frame_0002.png"), &beauty_bytes).unwrap();
+        std::fs::write(st2.root.join("frame_0002_albedo.png"), &albedo_bytes).unwrap();
+        let call2 = std::cell::Cell::new(0usize);
+        let err2 = st2
+            .publish_validated_with(&f2_manifest, Some(&validation), |src, dst| {
+                let c = call2.get();
+                call2.set(c + 1);
+                if c == 1 {
+                    return Err(std::io::Error::other("simulated disk full on frame 2"));
+                }
+                std::fs::hard_link(src, dst)
+            })
+            .unwrap_err();
+        let OutputFailure::Partial { output_files, .. } = err2 else {
+            panic!("expected Partial on later sequence frame 2");
+        };
+        // Companions publish before the primary beauty target so beauty never appears incomplete.
+        assert_eq!(output_files, vec![f2_albedo.to_string_lossy().into_owned()]);
+        assert_eq!(
+            sha256_bytes(&std::fs::read(&f2_albedo).unwrap()),
+            sha256_bytes(&albedo_bytes)
+        );
+        assert!(!f2_png.exists());
+        // Earlier frames 0 and 1 must be byte-identical
+        for (p, expected_hash) in &prior_frame_hashes {
+            let actual_hash = sha256_bytes(&std::fs::read(p).unwrap());
+            assert_eq!(
+                &actual_hash,
+                expected_hash,
+                "earlier sequence frame mutated: {}",
+                p.display()
+            );
+        }
+        drop(st2);
 
-        // 5. Full valid publication succeeds with all 6 files
+        // 6. Full valid publication succeeds with all 6 real PNG + sidecar files
         let final_stage = StillOutput::create(&target).unwrap();
         populate(&final_stage);
         let published = final_stage
             .publish_validated(&manifest, &validation)
             .unwrap();
         assert_eq!(published.len(), 6);
+        for p in &published {
+            let fname = Path::new(p).file_name().unwrap().to_str().unwrap();
+            assert_eq!(
+                sha256_bytes(&std::fs::read(p).unwrap()),
+                sha256_bytes(expected_by_name[fname])
+            );
+        }
         drop(final_stage);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -4495,6 +4762,161 @@ mod tests {
                 .args(["/c", "rmdir", junction.to_str().unwrap()])
                 .status();
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b02_native_admission_blocks_crafted_ipc_and_preserves_directory_and_revision() {
+        // 1. Crafted IPC quality downgrades on file exports MUST be rejected
+        assert!(validate_render_quality("keyed-frame", Some("preview")).is_err());
+        assert!(validate_render_quality("still", Some("preview")).is_err());
+        assert!(validate_render_quality("keyed-frame", Some("bogus")).is_err());
+        assert!(validate_render_quality("unknown", None).is_err());
+        assert_eq!(
+            validate_render_quality("keyed-frame", None).unwrap(),
+            "final"
+        );
+        assert_eq!(
+            validate_render_quality("keyed-frame", Some("final")).unwrap(),
+            "final"
+        );
+        assert_eq!(
+            validate_render_quality("preview", Some("preview")).unwrap(),
+            "preview"
+        );
+
+        // 2. Native session + frozen request + output directory invariance on public 1.53.1
+        let root =
+            std::env::temp_dir().join(format!("studio-b02-native-{}", studio_core::ids::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sentinel = root.join("keep-sentinel.txt");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let before_dir: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+
+        let mut session = studio_core::Session::new();
+        let seed = studio_core::TerrainSeed {
+            title: Some("Bryce".to_owned()),
+            name: "Bryce".to_owned(),
+            path: root.join("dem.tif").to_string_lossy().into_owned(),
+            byte_size: 4096,
+            overlay: None,
+            dimensions: Some([64, 64]),
+            elevation_range: Some([0.0, 100.0]),
+            world_origin_xz: Some([0.0, 0.0]),
+            world_span_xz: Some([400.0, 400.0]),
+            span_metres_per_unit: None,
+        };
+        session.new_project_seeded(Some("B02 Test".to_owned()), Some(seed));
+        let snap_before = session.state().unwrap();
+        let rev_before = snap_before.revision;
+        let seq_before = snap_before.project_sequence;
+
+        let public_1531 = crate::forge3d::engine_status_from_probe(
+            "python.exe",
+            None,
+            &serde_json::json!({
+                "ok": true,
+                "readiness": "limited",
+                "version": "1.53.1",
+                "adapter": "RTX 3070",
+                "backend": "Vulkan",
+                "capabilities": {
+                    "render.terrain_still": { "status": "verified", "probeKind": "import_and_gpu_device", "detail": "ok" },
+                    "render.keyed_frame": { "status": "verified", "probeKind": "contract_policy", "detail": "ok" },
+                    "frame.terrain_projection": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                    "mesh.camera_projection": { "status": "unsupported", "probeKind": "signature_and_behavior", "detail": "no camera" },
+                    "io.write_hdr": { "status": "unsupported", "probeKind": "symbol_and_bytes", "detail": "absent" },
+                    "sky.hdri_backdrop": { "status": "unsupported", "probeKind": "validation_and_behavior", "detail": "no hdri" },
+                    "lighting.ibl_intensity": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "hardcoded 1.0" },
+                    "frame.in_memory_aov": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                    "aov.albedo": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                    "aov.normal": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                    "aov.depth": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                    "denoise.oidn_runtime": { "status": "unsupported", "probeKind": "runtime_probe", "detail": "absent" }
+                }
+            }),
+        );
+
+        // Basic qualified terrain still is admitted on public 1.53.1
+        let handoff = studio_core::workspace::handoff(
+            &snap_before.project,
+            snap_before.revision,
+            Workspace::Forge3d,
+        );
+        let mut req = build_request(
+            &handoff,
+            &snap_before.project.render,
+            320,
+            240,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let ctx = crate::render::ReceiptContext {
+            job_id: "job-b02".to_owned(),
+            request_id: "req-b02".to_owned(),
+            session_id: snap_before.session_id,
+            revision: rev_before,
+            sequence: seq_before,
+            kind: "still".to_owned(),
+            sequence_id: None,
+            frame_index: None,
+            expected_files: vec![root.join("out.png").to_string_lossy().into_owned()],
+        };
+        let admitted = crate::render::admit_render_request(
+            &public_1531,
+            &req,
+            "still",
+            "final",
+            public_1531.fingerprint(),
+            &ctx,
+        );
+        assert!(admitted.admitted, "basic terrain still must pass on 1.53.1");
+
+        // Requesting AOVs / denoise / engine-switch MUST be rejected with zero filesystem or revision side effects
+        req.still_denoise = true;
+        let denied = crate::render::admit_render_request(
+            &public_1531,
+            &req,
+            "keyed-frame",
+            "final",
+            public_1531.fingerprint(),
+            &ctx,
+        );
+        assert!(!denied.admitted);
+        assert_eq!(denied.status, "unsupported");
+        assert!(denied.receipt.is_some());
+        assert_eq!(denied.receipt.as_ref().unwrap().published_files.len(), 0);
+
+        let stale = crate::render::admit_render_request(
+            &public_1531,
+            &req,
+            "still",
+            "final",
+            Some("stale-engine-fingerprint"),
+            &ctx,
+        );
+        assert!(!stale.admitted);
+        assert_eq!(stale.status, "stale");
+        assert_eq!(
+            stale.error.as_ref().unwrap().code,
+            "stale_session_or_engine"
+        );
+
+        // Verify directory inventory and project revision are completely unchanged
+        let snap_after = session.state().unwrap();
+        assert_eq!(snap_after.revision, rev_before);
+        assert_eq!(snap_after.project_sequence, seq_before);
+        let after_dir: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(before_dir, after_dir);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

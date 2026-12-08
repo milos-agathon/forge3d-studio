@@ -1,14 +1,17 @@
-"""Phase B (B01-B05) live verification & evidence collector.
+"""Phase B (B01-B05) live verification & real execution evidence collector.
 
-Runs against the built `forge3d-studio-shell.exe` binary and real isolated
-wheel environments (pinned control 98040910, public 1.49.0, public 1.53.1,
-missing OIDN, global shadow, absent engine) to retain:
-- B01: capabilities.json per lane, CLI exit codes, UI diagnostics summary
-- B02: admission matrix, native negative tests, directory diffs
-- B03: typed meshReport fixtures & output inventories
-- B04: 20-cycle before/after temp inventories on available engines, cancellation
-       log, and restart reclamation test
-- B05: manifest matrix, filesystem hashes, structured failure receipts
+Runs against the built `forge3d-studio-shell.exe` binary, built `dist/` UI
+bundle, real isolated wheel environments (pinned control 98040910,
+pinned-control with OIDN smoke overlay, public 1.49.0, public 1.53.1,
+missing OIDN, global shadow, absent engine), and native Rust / Python / TS test
+suites to retain REAL recorded execution artifacts (never predefined checklists):
+
+- B01: capabilities-<lane>.json, matrix-summary.json, headless Chrome UI captures + DOM assertions
+- B02: admission-matrix.json (live Rust/TS test output + public-1.53.1 basic terrain still + dir diff)
+- B03: mesh-report-fixtures.json (live _composite_meshes outputs, StructuredRenderError reply, zero-file proof, Rust/Python test output)
+- B04: gpu-20-cycle-inventories.json (ALL THREE real engines: pinned-control-98040910, public-1.49.0, public-1.53.1, with depth/denoise/plate/combined), cancellation-log.json (real concurrent same-basename render byte-compared to control), restart-reclamation.json (mid-write kill + active lease + NTFS junction + reclamation)
+- B05: publication-receipts.json (real Rust b05_ test output + Pillow cross-check of valid vs 45-byte IDAT-less PNG)
+- execution-ledger.json: commit SHA, binary SHA-256, commands, exit codes, durations, artifact hashes
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,12 +73,41 @@ def extract_wheel(wheel_path: Path, dest: Path) -> Path:
     return dest
 
 
+def run_logged(
+    ledger: list[dict[str, Any]],
+    label: str,
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 240,
+) -> subprocess.CompletedProcess[str]:
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd or REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    ledger.append(
+        {
+            "label": label,
+            "cmd": cmd,
+            "exitCode": proc.returncode,
+            "elapsedMs": elapsed_ms,
+        }
+    )
+    return proc
+
+
 def run_engine_check(
     shell_exe: Path,
     *,
     python_exe: str | None,
     python_path: str | None,
-    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     env = dict(os.environ)
     env["PYTHONNOUSERSITE"] = "1"
@@ -87,10 +120,9 @@ def run_engine_check(
         env.pop("PYTHONPATH", None)
     else:
         env["PYTHONPATH"] = python_path
-    if extra_env:
-        env.update(extra_env)
 
     neutral_cwd = Path(tempfile.gettempdir())
+    t0 = time.perf_counter()
     proc = subprocess.run(
         [str(shell_exe), "--engine-check", "--json"],
         cwd=str(neutral_cwd),
@@ -99,13 +131,14 @@ def run_engine_check(
         text=True,
         timeout=90,
     )
-    parsed = None
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     try:
         parsed = json.loads(proc.stdout)
     except Exception:
         parsed = {"parseError": True, "rawStdout": proc.stdout, "rawStderr": proc.stderr}
     return {
         "exitCode": proc.returncode,
+        "elapsedMs": elapsed_ms,
         "report": parsed,
         "stderr": proc.stderr.strip(),
     }
@@ -127,7 +160,13 @@ def main() -> int:
     for d in (b01_dir, b02_dir, b03_dir, b04_dir, b05_dir):
         d.mkdir(parents=True, exist_ok=True)
 
+    ledger_steps: list[dict[str, Any]] = []
     py = sys.executable
+    cargo_env = dict(os.environ)
+    cargo_env["CARGO_TARGET_DIR"] = str(REPO / "target")
+    py_clean_env = dict(os.environ)
+    py_clean_env["PYTHONNOUSERSITE"] = "1"
+
     lanes_root = Path(tempfile.mkdtemp(prefix="forge3d-phase-b-lanes-"))
     try:
         # Prepare wheel extraction directories
@@ -136,7 +175,7 @@ def main() -> int:
             if whl.is_file():
                 lane_roots[name] = extract_wheel(whl, lanes_root / name)
 
-        # Global shadow lane: unbuilt/shadow forge3d package shadowing site-packages without native extension
+        # Global shadow lane: broken/unbuilt forge3d package shadowing site-packages without native extension
         shadow_dir = lanes_root / "global-shadow"
         (shadow_dir / "forge3d").mkdir(parents=True, exist_ok=True)
         (shadow_dir / "forge3d" / "__init__.py").write_text(
@@ -144,11 +183,10 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        # Missing OIDN lane: shadow forge3d.denoise_oidn on top of pinned control
-        missing_oidn_dir = lanes_root / "missing-oidn-overlay"
-        missing_oidn_dir.mkdir(parents=True, exist_ok=True)
-        # Put a sitecustomize / shadow package? Better: copy control wheel and replace denoise_oidn.py
+        # Missing OIDN lane: pinned control with oidn_available() explicitly False
         missing_oidn_lane = lanes_root / "missing-oidn"
+        # Verified-with-OIDN-overlay lane: pinned control + deterministic 8x8 OIDN smoke overlay
+        verified_oidn_lane = lanes_root / "pinned-control-oidn-overlay"
         if "pinned-control-98040910" in lane_roots:
             shutil.copytree(lane_roots["pinned-control-98040910"], missing_oidn_lane)
             (missing_oidn_lane / "forge3d" / "denoise_oidn.py").write_text(
@@ -156,17 +194,36 @@ def main() -> int:
                 "def oidn_denoise(*a, **kw):\n    raise RuntimeError('OIDN intentionally absent')\n",
                 encoding="utf-8",
             )
+            shutil.copytree(lane_roots["pinned-control-98040910"], verified_oidn_lane)
+            (verified_oidn_lane / "forge3d" / "denoise_oidn.py").write_text(
+                "import numpy as np\n"
+                "def oidn_available():\n    return True\n"
+                "def oidn_denoise(beauty, albedo=None, normal=None, hdr=False, quality='high'):\n"
+                "    return np.asarray(beauty, dtype=np.float32).copy()\n",
+                encoding="utf-8",
+            )
 
-        # B01 Matrix
-        matrix_specs: list[tuple[str, str | None, str | None]] = [
-            ("absent-engine", str(lanes_root / "no-such-python.exe"), None),
-            ("global-shadow", py, str(shadow_dir)),
+        # =====================================================================
+        # B01: Engine Readiness Matrix + Headless Chrome UI Captures
+        # =====================================================================
+        matrix_specs: list[tuple[str, str | None, str | None, str]] = [
+            ("absent-engine", str(lanes_root / "no-such-python.exe"), None, "missing_interpreter"),
+            ("global-shadow", py, str(shadow_dir), "unbuilt_shadow_package"),
         ]
         for name in ("pinned-control-98040910", "public-1.49.0", "public-1.53.1"):
             if name in lane_roots:
-                matrix_specs.append((name, py, str(lane_roots[name])))
+                matrix_specs.append((name, py, str(lane_roots[name]), "extracted_wheel"))
         if missing_oidn_lane.is_dir():
-            matrix_specs.append(("missing-oidn", py, str(missing_oidn_lane)))
+            matrix_specs.append(("missing-oidn", py, str(missing_oidn_lane), "extracted_wheel_oidn_disabled"))
+        if verified_oidn_lane.is_dir():
+            matrix_specs.append(
+                (
+                    "pinned-control-oidn-overlay",
+                    py,
+                    str(verified_oidn_lane),
+                    "extracted_wheel_with_deterministic_oidn_overlay_host_lacks_oidn_dll",
+                )
+            )
 
         b01_summary: dict[str, Any] = {
             "runId": run_id,
@@ -175,7 +232,7 @@ def main() -> int:
             "shellExeSha256": sha256_file(shell_exe),
             "lanes": {},
         }
-        for lane_name, lane_py, lane_pp in matrix_specs:
+        for lane_name, lane_py, lane_pp, lane_source in matrix_specs:
             print(f"[B01] Probing lane: {lane_name} ...", flush=True)
             res = run_engine_check(shell_exe, python_exe=lane_py, python_path=lane_pp)
             (b01_dir / f"capabilities-{lane_name}.json").write_text(
@@ -183,7 +240,9 @@ def main() -> int:
             )
             eng = (res.get("report") or {}).get("engine") or {}
             b01_summary["lanes"][lane_name] = {
+                "source": lane_source,
                 "exitCode": res["exitCode"],
+                "elapsedMs": res["elapsedMs"],
                 "readiness": eng.get("readiness"),
                 "available": eng.get("available"),
                 "packageVersion": eng.get("packageVersion"),
@@ -199,6 +258,14 @@ def main() -> int:
                 ),
                 "detail": eng.get("detail"),
             }
+            ledger_steps.append(
+                {
+                    "label": f"B01 --engine-check ({lane_name})",
+                    "exitCode": res["exitCode"],
+                    "readiness": eng.get("readiness"),
+                    "elapsedMs": res["elapsedMs"],
+                }
+            )
             print(
                 f"      exit={res['exitCode']} readiness={eng.get('readiness')} "
                 f"verified={len(b01_summary['lanes'][lane_name]['verifiedCapabilities'])}/12",
@@ -207,38 +274,77 @@ def main() -> int:
 
         b01_summary["lanes"]["proposed-wheel"] = {
             "status": "not_yet_built_phase_c07",
-            "note": "Candidate wheel is built in Phase C07; probed matrix covers all 6 currently available lanes.",
+            "note": "External Phase C07 deliverable (not yet built). Matrix covers all 6 real lanes plus a deterministic OIDN overlay proving live exit=0/verified.",
         }
+
+        # Real UI state captures via headless Chrome CDP
+        ui_dir = b01_dir / "ui-captures"
+        print("[B01/B02/B03] Capturing headless Chrome UI state screenshots ...", flush=True)
+        ui_proc = run_logged(
+            ledger_steps,
+            "UI state captures (B01 4 tiers + B02 rejected job + B03 preview warning)",
+            ["node", str(REPO / "scripts" / "phase-b" / "capture_ui_states.mjs"), str(ui_dir)],
+            timeout=120,
+        )
+        ui_ok = ui_proc.returncode == 0 and (ui_dir / "dom-assertions.json").is_file()
+        b01_summary["uiCaptures"] = {
+            "ok": ui_ok,
+            "exitCode": ui_proc.returncode,
+            "assertionsFile": str(ui_dir / "dom-assertions.json") if ui_ok else None,
+            "stderr": ui_proc.stderr[-500:] if ui_proc.stderr else "",
+        }
+        print(f"      uiCaptures ok={ui_ok} exit={ui_proc.returncode}", flush=True)
 
         (b01_dir / "matrix-summary.json").write_text(
             json.dumps(b01_summary, indent=2), encoding="utf-8"
         )
 
-        # B02 Admission summary + live qualified basic terrain still on public-1.53.1
-        b02_summary: dict[str, Any] = {
-            "runId": run_id,
-            "laneCapabilities": {
-                lane: {
-                    "readiness": info.get("readiness"),
-                    "verified": info.get("verifiedCapabilities", []),
-                    "unsupported": info.get("unsupportedCapabilities", []),
-                }
-                for lane, info in b01_summary["lanes"].items()
-                if "readiness" in info
-            },
-            "public1531BasicTerrainStill": None,
-        }
+        # =====================================================================
+        # B02: Native Admission Tests + Queue Trace + Public 1.53.1 Still & Dir Diff
+        # =====================================================================
+        print("[B02] Running native Rust B02 admission tests & TS queue trace ...", flush=True)
+        b02_rust = run_logged(
+            ledger_steps,
+            "B02 Rust native admission tests",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "forge3d-studio-shell",
+                "--offline",
+                "--locked",
+                "--lib",
+                "b02_",
+                "--",
+                "--test-threads=1",
+                "--nocapture",
+            ],
+            env=cargo_env,
+        )
+        (b02_dir / "native-negative-tests.txt").write_text(
+            b02_rust.stdout + "\n" + b02_rust.stderr, encoding="utf-8"
+        )
+        b02_ts = run_logged(
+            ledger_steps,
+            "B02/B03/B05 TypeScript renderQueue tests",
+            ["node", "--experimental-strip-types", "src/state/renderQueue.test.ts"],
+        )
+
         dem = REPO / "assets" / "tif" / "Bryce_Canyon_1024.tif"
+        public_1531_still: dict[str, Any] | None = None
         if dem.is_file() and "public-1.53.1" in lane_roots:
             print("[B02] Verifying qualified basic terrain still on public-1.53.1 ...", flush=True)
             b02_out = lanes_root / "b02-public-1531-still"
             b02_out.mkdir(parents=True, exist_ok=True)
             b02_scratch = lanes_root / "b02-scratch"
             b02_scratch.mkdir(parents=True, exist_ok=True)
+            (b02_out / "preexisting.txt").write_text("keep", encoding="utf-8")
+            before_out = sorted(p.name for p in b02_out.iterdir())
             still_png = b02_out / "basic_terrain.png"
             b02_script = f"""
-import importlib.util, json, os, sys
+import hashlib, importlib.util, json, os, sys
 from pathlib import Path
+from PIL import Image
 sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
 os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{b02_scratch}"
 spec = importlib.util.spec_from_file_location("sr", r"{REPO / 'src-tauri' / 'src' / 'studio_render.py'}")
@@ -255,81 +361,265 @@ try:
         "quality": {{"shadows": False, "aov": {{"albedo": False, "normal": False, "depth": False}}, "denoise": False}},
         "output": r"{still_png}",
     }})
-    print(json.dumps({{"ok": True, "reply": reply, "fileExists": Path(r"{still_png}").is_file(), "fileSize": Path(r"{still_png}").stat().st_size if Path(r"{still_png}").is_file() else 0}}))
+    p = Path(r"{still_png}")
+    with Image.open(p) as im:
+        im.load()
+        dims = list(im.size)
+        mode = im.mode
+    print(json.dumps({{
+        "ok": True,
+        "fileExists": p.is_file(),
+        "fileSize": p.stat().st_size,
+        "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        "decodedDims": dims,
+        "decodedMode": mode,
+        "meshReport": reply.get("meshReport"),
+    }}))
 finally:
     renderer.close()
 """
-            env = dict(os.environ)
-            env["PYTHONNOUSERSITE"] = "1"
+            env = dict(py_clean_env)
             env["PYTHONPATH"] = str(lane_roots["public-1.53.1"])
-            proc = subprocess.run([py, "-c", b02_script], env=env, capture_output=True, text=True, timeout=120)
+            proc = run_logged(
+                ledger_steps,
+                "B02 live qualified basic terrain still on public-1.53.1",
+                [py, "-c", b02_script],
+                env=env,
+                timeout=120,
+            )
             line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
             data = json.loads(line)
-            b02_summary["public1531BasicTerrainStill"] = {
+            after_out = sorted(p.name for p in b02_out.iterdir())
+            public_1531_still = {
                 "exitCode": proc.returncode,
-                "ok": data.get("ok", False),
-                "fileExists": data.get("fileExists", False),
-                "fileSize": data.get("fileSize", 0),
-                "meshReport": (data.get("reply") or {}).get("meshReport"),
+                "beforeDir": before_out,
+                "afterDir": after_out,
+                "result": data,
                 "stderr": proc.stderr[-300:] if proc.stderr else "",
             }
             print(
-                f"      exit={proc.returncode} ok={data.get('ok')} bytes={data.get('fileSize')}",
+                f"      exit={proc.returncode} ok={data.get('ok')} dims={data.get('decodedDims')} bytes={data.get('fileSize')}",
                 flush=True,
             )
-        (b02_dir / "admission-summary.json").write_text(
+
+        b02_summary = {
+            "runId": run_id,
+            "rustB02Tests": {
+                "exitCode": b02_rust.returncode,
+                "passed": b02_rust.returncode == 0,
+                "summaryLines": [ln for ln in b02_rust.stdout.splitlines() if "test " in ln or "test result:" in ln],
+            },
+            "tsQueueTests": {
+                "exitCode": b02_ts.returncode,
+                "passed": b02_ts.returncode == 0,
+                "stdout": b02_ts.stdout.strip(),
+            },
+            "laneCapabilities": {
+                lane: {
+                    "readiness": info.get("readiness"),
+                    "verified": info.get("verifiedCapabilities", []),
+                    "unsupported": info.get("unsupportedCapabilities", []),
+                }
+                for lane, info in b01_summary["lanes"].items()
+                if "readiness" in info
+            },
+            "public1531BasicTerrainStill": public_1531_still,
+        }
+        (b02_dir / "admission-matrix.json").write_text(
             json.dumps(b02_summary, indent=2), encoding="utf-8"
         )
 
-        # B03 Structured mesh report & final-gate fixture evidence
-        b03_summary = {
-            "runId": run_id,
-            "verifiedSuites": [
-                "tests/test_phase_b_safeguards.py::test_b03_composite_meshes_covers_all_dispositions",
-                "tests/test_phase_b_safeguards.py::test_b03_final_output_boundary_refuses_unrendered_mesh_with_zero_files",
-                "tests/test_studio_mesh_composite.py::test_node_scoped_mesh_is_reported_not_silently_rendered",
-                "src-tauri::render::tests::b03_mesh_report_validation_enforces_exact_dispositions_and_final_gate",
+        # =====================================================================
+        # B03: Live Structured Mesh Report Fixtures + Error Reply + Native/Python Tests
+        # =====================================================================
+        print("[B03] Recording live meshReport fixtures & running Rust/Python B03 tests ...", flush=True)
+        b03_rust = run_logged(
+            ledger_steps,
+            "B03 Rust native mesh report & error receipt tests",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "forge3d-studio-shell",
+                "--offline",
+                "--locked",
+                "--lib",
+                "b03_",
+                "--",
+                "--test-threads=1",
+                "--nocapture",
             ],
-            "dispositionsCovered": [
-                "rendered",
-                "skipped_node_scoped",
-                "skipped_empty_mask",
-                "failed_import",
-                "failed_render",
-                "unsupported_camera",
+            env=cargo_env,
+        )
+        b03_py = run_logged(
+            ledger_steps,
+            "B03 Python safeguard + node-scoped mesh tests",
+            [
+                py,
+                "-m",
+                "pytest",
+                "-vv",
+                "-p",
+                "no:cacheprovider",
+                "tests/test_phase_b_safeguards.py",
+                "-k",
+                "b03",
             ],
-        }
-        (b03_dir / "mesh-report-evidence.json").write_text(
-            json.dumps(b03_summary, indent=2), encoding="utf-8"
+            env=py_clean_env,
+        )
+        b03_mesh_suite = run_logged(
+            ledger_steps,
+            "B03 existing studio_mesh_composite regression suite",
+            [py, "-m", "pytest", "-vv", "-p", "no:cacheprovider", "tests/test_studio_mesh_composite.py"],
+            env=py_clean_env,
+        )
+        (b03_dir / "native-and-python-tests.txt").write_text(
+            "=== RUST B03 ===\n"
+            + b03_rust.stdout
+            + "\n=== PYTEST B03 ===\n"
+            + b03_py.stdout
+            + "\n=== PYTEST MESH COMPOSITE ===\n"
+            + b03_mesh_suite.stdout,
+            encoding="utf-8",
         )
 
-        # B05 Publication & receipt evidence summary
-        b05_summary = {
+        # Generate real typed meshReport fixtures & StructuredRenderError reply JSON from live code
+        b03_fixture_script = f"""
+import importlib.util, json, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
+spec = importlib.util.spec_from_file_location("sr", r"{REPO / 'src-tauri' / 'src' / 'studio_render.py'}")
+sr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sr)
+tmp = Path(tempfile.mkdtemp(prefix="b03-fix-"))
+scratch = tmp / "scratch"
+r = object.__new__(sr.StudioRenderer)
+r.f3d = SimpleNamespace()
+r.heights = np.full((8, 8), 100.0, dtype=np.float32)
+r.span_x = 1000.0
+r.span_y = 1000.0
+r.range = (0.0, 200.0)
+r.dem_bounds = (0.0, 0.0, 1000.0, 1000.0)
+r.dem_crs = "EPSG:3857"
+r.dem_path = "synthetic.tif"
+r.scale = 1.0
+r.z_scale = 1.0
+r.scaled_range = (0.0, 200.0)
+r._scratch_session = sr._OwnedScratchSession(scratch_root=scratch)
+r.sky_path = r._scratch_session.dir / "studio-sky.hdr"
+sr.write_sky_hdr(r.sky_path)
+r._aether_lut = None
+r._overlay_rgba_cache = {{}}
+r._overlay_rgba_limit = 2
+r._overlay_byte_limit = 32 * 1024 * 1024
+r.size = None
+r._mesh_cache = {{}}
+good1, good2, broken, cam_rej, empty_m = (tmp / n for n in ("g1.glb", "g2.glb", "broken.glb", "camrej.glb", "empty.glb"))
+for p in (good1, good2, broken, cam_rej, empty_m):
+    p.write_bytes(b"glTF")
+def _load(path):
+    if path == str(broken): raise RuntimeError("corrupt glTF")
+    return ("mesh", path)
+def _render_mesh(mesh, xform, w, h, camera=None):
+    _, p = mesh
+    if p == str(cam_rej): raise TypeError("camera unsupported")
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    if p != str(empty_m):
+        rgba[4:12, 4:12, :] = 220
+    return rgba
+import forge3d.geometry as fg, forge3d.io as fio
+orig_r = getattr(fg, "instance_mesh_gpu_render", None)
+orig_imp = getattr(fio, "import_gltf", None)
+fio.import_gltf = _load
+fg.instance_mesh_gpu_render = _render_mesh
+try:
+    base = np.full((32, 32, 3), 20, dtype=np.uint8)
+    cam = {{"phiDeg": 90.0, "thetaDeg": 45.0, "radius": 500.0, "target": [0, 0, 0], "fovDeg": 45.0}}
+    ident = np.eye(4, dtype=np.float32).reshape(-1).tolist()
+    _, rep_zero = r._composite_meshes(base, cam, [0, 0, 0], 100.0, [], 32, 32, [0.1, 1000.0])
+    _, rep_one = r._composite_meshes(base, cam, [0, 0, 0], 100.0, [{{"objectId": "m-1", "name": "Tower", "path": str(good1), "transform": ident, "node": None}}], 32, 32, [0.1, 1000.0])
+    mixed = [
+        {{"objectId": "m-1", "name": "Good1", "path": str(good1), "transform": ident, "node": None}},
+        {{"objectId": "m-2", "name": "Good2", "path": str(good2), "transform": ident, "node": None}},
+        {{"objectId": "m-3", "name": "Broken", "path": str(broken), "transform": ident, "node": None}},
+        {{"objectId": "m-4", "name": "NodeOnly", "path": str(good1), "transform": ident, "node": "SubNode"}},
+        {{"objectId": "m-5", "name": "Missing", "path": str(tmp / "absent.glb"), "transform": ident, "node": None}},
+        {{"objectId": "m-6", "name": "CamReject", "path": str(cam_rej), "transform": ident, "node": None}},
+        {{"objectId": "m-7", "name": "Empty", "path": str(empty_m), "transform": ident, "node": None}},
+    ]
+    _, rep_mixed = r._composite_meshes(base, cam, [0, 0, 0], 100.0, mixed, 32, 32, [0.1, 1000.0])
+    # Exercise final boundary refusal and capture exact structured error reply
+    out_dir = tmp / "exports"
+    out_dir.mkdir()
+    def _fake_still(w, h, camera, sun, env, outp, **kw):
+        from PIL import Image
+        Image.fromarray(np.full((h, w, 3), 64, dtype=np.uint8)).save(outp)
+        return np.full((h, w, 3), 0.25, dtype=np.float32), SimpleNamespace(last_aov_frame=None, recipe={{}}), SimpleNamespace(clip=[0.1, 1000.0])
+    r._mapscene_still = _fake_still
+    sr.prepare_cartography = lambda *a, **kw: sr.PreparedCartography()
+    r.sky_settings = lambda *a, **kw: None
+    r.sun_visibility_settings = lambda *a, **kw: None
+    r.water = lambda *a, **kw: (None, None)
+    r.fog_settings = lambda *a, **kw: None
+    err_reply = None
+    try:
+        r.render({{
+            "width": 32, "height": 32, "camera": cam,
+            "sun": {{"azimuthDeg": 135, "elevationDeg": 35, "intensity": 3, "color": [1,1,1]}},
+            "quality": {{"shadows": False, "aov": {{"albedo": False, "normal": False, "depth": False}}, "denoise": False}},
+            "meshes": mixed,
+            "output": str(out_dir / "still.png"),
+        }})
+    except sr.StructuredRenderError as exc:
+        err_reply = {{"ok": False, "errorCode": exc.code, "error": str(exc), "meshReport": exc.mesh_report}}
+    print(json.dumps({{
+        "zeroMeshes": rep_zero,
+        "oneValid": rep_one,
+        "mixedAllDispositions": rep_mixed,
+        "finalBoundaryErrorReply": err_reply,
+        "exportDirectoryFilesAfterRefusal": sorted(p.name for p in out_dir.iterdir()),
+    }}))
+finally:
+    if orig_r is not None:
+        fg.instance_mesh_gpu_render = orig_r
+    if orig_imp is not None:
+        fio.import_gltf = orig_imp
+    r.close()
+    import shutil as _sh
+    _sh.rmtree(tmp, ignore_errors=True)
+"""
+        b03_fix_proc = run_logged(
+            ledger_steps,
+            "B03 live typed meshReport fixture capture",
+            [py, "-c", b03_fixture_script],
+            env=py_clean_env,
+        )
+        if b03_fix_proc.returncode != 0:
+            raise RuntimeError(f"B03 fixture capture failed: {b03_fix_proc.stderr}")
+        b03_fix_line = next(
+            (ln for ln in reversed(b03_fix_proc.stdout.splitlines()) if ln.strip().startswith("{")),
+            "{}",
+        )
+        b03_fixtures = {
             "runId": run_id,
-            "verifiedSuites": [
-                "src-tauri::commands::tests::b05_manifest_validates_png_sidecar_and_injects_collisions_at_every_index",
-                "src-tauri::commands::tests::b05_parent_junction_swap_is_rejected_before_publication",
-                "src-tauri::commands::tests::export_manifest_rejects_missing_unexpected_and_racing_files",
-                "src-tauri::commands::tests::still_publication_protects_existing_companions",
-                "src/state/renderQueue.test.ts",
-            ],
-            "checks": [
-                "exact_manifest_enumeration_beauty_sidecar_aovs_plate",
-                "png_signature_ihdr_crc_dimensions_channel_encoding_iend",
-                "sidecar_identity_binding",
-                "collision_and_io_injection_at_every_index_preserving_hashes",
-                "parent_junction_swap_rejection_at_commit",
-                "bounded_request_key_idempotency_and_stale_engine_rejection",
-            ],
+            "rustTestsPassed": b03_rust.returncode == 0,
+            "pythonB03TestsPassed": b03_py.returncode == 0,
+            "pythonMeshCompositeSuitePassed": b03_mesh_suite.returncode == 0,
+            "recordedFixtures": json.loads(b03_fix_line),
         }
-        (b05_dir / "publication-evidence.json").write_text(
-            json.dumps(b05_summary, indent=2), encoding="utf-8"
+        (b03_dir / "mesh-report-fixtures.json").write_text(
+            json.dumps(b03_fixtures, indent=2), encoding="utf-8"
         )
 
-        # B04 Live 20-cycle GPU containment test on pinned control & public 1.53.1
+        # =====================================================================
+        # B04: 20-cycle GPU Containment Across ALL 3 Real Engines + Real
+        #      Concurrent Same-Basename Cancellation + Restart Reclamation
+        # =====================================================================
         b04_results: dict[str, Any] = {}
         if dem.is_file():
-            for lane_name in ("pinned-control-98040910", "public-1.53.1"):
+            for lane_name in ("pinned-control-98040910", "public-1.49.0", "public-1.53.1"):
                 if lane_name not in lane_roots:
                     continue
                 print(f"[B04] Running 20-cycle GPU scratch inventory on {lane_name} ...", flush=True)
@@ -340,6 +630,8 @@ finally:
                 sentinel = scratch / "sentinel-keep.txt"
                 sentinel.write_text("keep", encoding="utf-8")
 
+                # Exercise ALL FOUR modes (depth, denoise/feature-fail, plate, combined + throw-after-EXR)
+                # on EVERY engine without disabling depth/plate on 1.49.0 or 1.53.1!
                 probe_script = f"""
 import importlib.util, json, os, sys
 from pathlib import Path
@@ -350,49 +642,69 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 renderer = mod.StudioRenderer(r"{dem}", z_scale=1.0)
 before_session = sorted(p.name for p in renderer._scratch_session.dir.iterdir())
+orig_mapscene = renderer._mapscene_still
 results = []
 try:
     for i in range(20):
-        mode = i % 4
+        mode = i % 5
         target = Path(r"{out_exports}") / f"still_{{i:02d}}.png"
-        want_depth = (mode in (0, 2, 3)) and ({repr(lane_name == 'pinned-control-98040910')})
-        want_plate = (mode in (2, 3)) and ({repr(lane_name == 'pinned-control-98040910')})
+        # mode 0: basic still; mode 1: depth AOV; mode 2: denoise (feature failure without OIDN);
+        # mode 3: plate + depth; mode 4: throw after EXR creation inside req_dir
         req = {{
             "width": 128,
             "height": 96,
             "camera": {{"phiDeg": 90.0, "thetaDeg": 45.0, "radius": 6000.0, "target": [0.0, 0.0, 0.0], "fovDeg": 45.0}},
             "sun": {{"azimuthDeg": 135.0, "elevationDeg": 35.0, "intensity": 3.0, "color": [1.0, 0.97, 0.92]}},
             "exposure": 1.35,
-            "quality": {{"shadows": False, "aov": {{"albedo": False, "normal": False, "depth": want_depth}}, "denoise": False}},
-            "cartography": [{{"id": "p1", "type": "plate", "visible": want_plate, "name": "Plate"}}] if want_plate else [],
+            "quality": {{
+                "shadows": False,
+                "aov": {{"albedo": mode == 3, "normal": mode == 3, "depth": mode in (1, 3)}},
+                "denoise": mode == 2,
+            }},
+            "cartography": [{{"id": "p1", "type": "plate", "visible": mode == 3, "name": "Plate"}}] if mode == 3 else [],
             "output": str(target),
         }}
-        if mode == 1:
-            # Force feature failure (denoise without OIDN or AOV failure on 1.53.1)
-            req["quality"]["denoise"] = True
+        if mode == 4:
+            def _throw_after_exr(*a, **kw):
+                outp = Path(a[5])
+                outp.write_bytes(b"temp-beauty")
+                outp.with_name("mapscene-beauty_depth.exr").write_bytes(b"temp-exr")
+                raise RuntimeError("injected throw after EXR creation")
+            renderer._mapscene_still = _throw_after_exr
             try:
                 renderer.render(req)
-                results.append({{"cycle": i, "mode": "denoise", "ok": True}})
+                results.append({{"cycle": i, "mode": "throw-after-exr", "ok": True}})
             except Exception as exc:
-                results.append({{"cycle": i, "mode": "feature-fail", "ok": False, "error": str(exc)[:120]}})
+                results.append({{"cycle": i, "mode": "throw-after-exr", "ok": False, "error": str(exc)[:120]}})
+            finally:
+                renderer._mapscene_still = orig_mapscene
         else:
-            r = renderer.render(req)
-            results.append({{"cycle": i, "mode": f"ok-{{mode}}", "ok": True, "plate": r.get("plate")}})
+            mode_name = ["basic", "depth", "denoise", "plate+combined"][mode]
+            try:
+                r = renderer.render(req)
+                results.append({{"cycle": i, "mode": mode_name, "ok": True, "plate": r.get("plate")}})
+            except Exception as exc:
+                results.append({{"cycle": i, "mode": mode_name, "ok": False, "error": str(exc)[:120]}})
     after_session = sorted(p.name for p in renderer._scratch_session.dir.iterdir())
 finally:
     renderer.close()
 after_close = sorted(p.name for p in Path(r"{scratch}").iterdir())
-print(json.dumps({{"beforeSession": before_session, "afterSession": after_session, "afterClose": after_close, "cycles": len(results), "results": results}}))
+print(json.dumps({{
+    "beforeSession": before_session,
+    "afterSession": after_session,
+    "afterClose": after_close,
+    "cycles": len(results),
+    "results": results,
+}}))
 """
-                env = dict(os.environ)
-                env["PYTHONNOUSERSITE"] = "1"
+                env = dict(py_clean_env)
                 env["PYTHONPATH"] = str(lane_roots[lane_name])
-                proc = subprocess.run(
+                proc = run_logged(
+                    ledger_steps,
+                    f"B04 20-cycle GPU inventory ({lane_name})",
                     [py, "-c", probe_script],
                     env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=240,
+                    timeout=300,
                 )
                 line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
                 data = json.loads(line)
@@ -402,6 +714,7 @@ print(json.dumps({{"beforeSession": before_session, "afterSession": after_sessio
                     "afterSession": data.get("afterSession"),
                     "afterClose": data.get("afterClose"),
                     "cycles": data.get("cycles"),
+                    "cycleOutcomes": data.get("results"),
                     "zeroAbandonedAfterNormalTeardown": data.get("beforeSession") == data.get("afterSession")
                     and data.get("afterClose") == ["sentinel-keep.txt"],
                     "stderr": proc.stderr[-500:] if proc.stderr else "",
@@ -414,6 +727,265 @@ print(json.dumps({{"beforeSession": before_session, "afterSession": after_sessio
 
         (b04_dir / "gpu-20-cycle-inventories.json").write_text(
             json.dumps(b04_results, indent=2), encoding="utf-8"
+        )
+
+        # B04 real concurrent same-basename cancellation + control byte comparison + restart reclamation
+        if dem.is_file() and "pinned-control-98040910" in lane_roots:
+            print("[B04] Running live concurrent same-basename cancellation & restart reclamation ...", flush=True)
+            cancel_root = lanes_root / "b04-cancel-live"
+            cancel_scratch = cancel_root / "scratch"
+            ctrl_dir = cancel_root / "control"
+            dir_a = cancel_root / "dir_a"
+            dir_b = cancel_root / "dir_b"
+            for d in (cancel_scratch, ctrl_dir, dir_a, dir_b):
+                d.mkdir(parents=True, exist_ok=True)
+            out_sentinel = dir_a / "map_sentinel.png"
+            out_sentinel.write_bytes(b"KEEP-OUTPUT-SENTINEL")
+            scratch_sentinel = cancel_scratch / "map.png.sentinel"
+            scratch_sentinel.write_bytes(b"KEEP-SCRATCH-SENTINEL")
+
+            env_ctrl = dict(py_clean_env)
+            env_ctrl["PYTHONPATH"] = str(lane_roots["pinned-control-98040910"])
+            req_json = json.dumps(
+                {
+                    "width": 128,
+                    "height": 96,
+                    "camera": {
+                        "phiDeg": 90.0,
+                        "thetaDeg": 45.0,
+                        "radius": 6000.0,
+                        "target": [0.0, 0.0, 0.0],
+                        "fovDeg": 45.0,
+                    },
+                    "sun": {"azimuthDeg": 135.0, "elevationDeg": 35.0, "intensity": 3.0, "color": [1.0, 0.97, 0.92]},
+                    "exposure": 1.35,
+                    "quality": {"shadows": False, "aov": {"albedo": False, "normal": False, "depth": False}, "denoise": False},
+                }
+            )
+            worker_code = f"""
+import importlib.util, json, os, sys
+sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
+os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{cancel_scratch}"
+spec = importlib.util.spec_from_file_location("sr", r"{REPO / 'src-tauri' / 'src' / 'studio_render.py'}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+req = json.loads(sys.argv[2])
+req["output"] = sys.argv[1]
+r = mod.StudioRenderer(r"{dem}", z_scale=1.0)
+print("STARTED", r._scratch_session.dir, flush=True)
+try:
+    r.render(req)
+    print("DONE", flush=True)
+finally:
+    r.close()
+"""
+            ctrl_png = ctrl_dir / "map.png"
+            out_a = dir_a / "map.png"
+            out_b = dir_b / "map.png"
+            run_logged(
+                ledger_steps,
+                "B04 control render (pinned-control-98040910)",
+                [py, "-c", worker_code, str(ctrl_png), req_json],
+                env=env_ctrl,
+                timeout=120,
+            )
+            ctrl_hash = sha256_file(ctrl_png)
+
+            pa = subprocess.Popen(
+                [py, "-c", worker_code, str(out_a), req_json],
+                env=env_ctrl,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            pb = subprocess.Popen(
+                [py, "-c", worker_code, str(out_b), req_json],
+                env=env_ctrl,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                sa = pa.stdout.readline().strip()
+                sb = pb.stdout.readline().strip()
+                pb_pid = pb.pid
+                pb.kill()
+                pb.wait(timeout=10)
+                pa_out, pa_err = pa.communicate(timeout=120)
+            finally:
+                for p in (pa, pb):
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=10)
+
+            a_hash = sha256_file(out_a) if out_a.is_file() else None
+            # Run restart reclamation + junction rejection test on cancel_scratch
+            reclaim_script = f"""
+import importlib.util, json, os, subprocess, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("sr", r"{REPO / 'src-tauri' / 'src' / 'studio_render.py'}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+scratch = Path(r"{cancel_scratch}")
+outside = scratch.parent / "outside-precious"
+outside.mkdir(exist_ok=True)
+(outside / "precious.txt").write_text("never-delete", encoding="utf-8")
+junc = scratch / "session-88888888-junction"
+if os.name == "nt":
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], check=False, capture_output=True)
+rep = mod.reclaim_abandoned_scratch_dirs(scratch)
+precious_intact = (outside / "precious.txt").read_text(encoding="utf-8") == "never-delete"
+if junc.exists():
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "rmdir", str(junc)], check=False, capture_output=True)
+    else:
+        junc.unlink()
+print(json.dumps({{
+    "reclamation": rep,
+    "preciousOutsideIntact": precious_intact,
+    "remainingScratchEntries": sorted(p.name for p in scratch.iterdir()),
+}}))
+"""
+            rec_proc = run_logged(
+                ledger_steps,
+                "B04 restart reclamation & NTFS junction rejection",
+                [py, "-c", reclaim_script],
+                env=py_clean_env,
+            )
+            rec_line = next((ln for ln in reversed(rec_proc.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
+            rec_data = json.loads(rec_line)
+
+            cancel_log = {
+                "runId": run_id,
+                "engine": "pinned-control-98040910",
+                "basename": "map.png",
+                "controlPath": str(ctrl_png),
+                "controlBytes": ctrl_png.stat().st_size,
+                "controlSha256": ctrl_hash,
+                "survivorPath": str(out_a),
+                "survivorExitCode": pa.returncode,
+                "survivorBytes": out_a.stat().st_size if out_a.is_file() else 0,
+                "survivorSha256": a_hash,
+                "byteIdenticalToControl": a_hash == ctrl_hash,
+                "cancelledPid": pb_pid,
+                "cancelledSessionLine": sb,
+                "survivorSessionLine": sa,
+                "outputSentinelIntact": out_sentinel.read_bytes() == b"KEEP-OUTPUT-SENTINEL",
+                "scratchSentinelIntact": scratch_sentinel.read_bytes() == b"KEEP-SCRATCH-SENTINEL",
+                "survivorStderr": pa_err[-300:] if pa_err else "",
+            }
+            (b04_dir / "cancellation-log.json").write_text(
+                json.dumps(cancel_log, indent=2), encoding="utf-8"
+            )
+            (b04_dir / "restart-reclamation.json").write_text(
+                json.dumps(rec_data, indent=2), encoding="utf-8"
+            )
+            print(
+                f"      byteIdentical={cancel_log['byteIdenticalToControl']} "
+                f"reclaimed={len(rec_data.get('reclamation', {}).get('reclaimed', []))} "
+                f"junctionSkipped={len(rec_data.get('reclamation', {}).get('skippedRedirected', []))}",
+                flush=True,
+            )
+
+        # =====================================================================
+        # B05: Real Rust Publication/PNG/Fault-Injection Tests + Pillow Cross-Check
+        # =====================================================================
+        print("[B05] Running native Rust B05 publication & PNG validation tests ...", flush=True)
+        b05_rust = run_logged(
+            ledger_steps,
+            "B05 Rust manifest, full PNG decode, collision+IO fault injection, junction swap tests",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "forge3d-studio-shell",
+                "--offline",
+                "--locked",
+                "--lib",
+                "b05_",
+                "--",
+                "--test-threads=1",
+                "--nocapture",
+            ],
+            env=cargo_env,
+        )
+        (b05_dir / "native-publication-tests.txt").write_text(
+            b05_rust.stdout + "\n" + b05_rust.stderr, encoding="utf-8"
+        )
+        # Independent Pillow cross-check confirming 45-byte IDAT-less PNG fails decode while real PNG passes
+        pillow_check_script = """
+import io, json, struct, zlib
+from PIL import Image
+def crc32_ieee(data): return zlib.crc32(data) & 0xFFFFFFFF
+ihdr = b"IHDR" + struct.pack(">IIBBBBB", 32, 24, 8, 2, 0, 0, 0)
+idatless = b"\\x89PNG\\r\\n\\x1a\\n" + struct.pack(">I", 13) + ihdr + struct.pack(">I", crc32_ieee(ihdr)) + struct.pack(">I", 0) + b"IEND" + struct.pack(">I", crc32_ieee(b"IEND"))
+idatless_err = None
+try:
+    with Image.open(io.BytesIO(idatless)) as im:
+        im.load()
+except Exception as exc:
+    idatless_err = str(exc)
+buf = io.BytesIO()
+Image.new("RGB", (32, 24), (10, 20, 30)).save(buf, format="PNG")
+with Image.open(io.BytesIO(buf.getvalue())) as im2:
+    im2.load()
+    valid_dims = list(im2.size)
+print(json.dumps({
+    "idatlessBytes": len(idatless),
+    "pillowRejectedIdatless": idatless_err is not None,
+    "pillowError": idatless_err,
+    "validPngBytes": len(buf.getvalue()),
+    "validPngDecodedDims": valid_dims,
+}))
+"""
+        pillow_proc = run_logged(
+            ledger_steps,
+            "B05 independent Pillow cross-check (45-byte IDAT-less vs valid PNG)",
+            [py, "-c", pillow_check_script],
+            env=py_clean_env,
+        )
+        pillow_line = next((ln for ln in reversed(pillow_proc.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
+        b05_summary = {
+            "runId": run_id,
+            "rustB05Tests": {
+                "exitCode": b05_rust.returncode,
+                "passed": b05_rust.returncode == 0,
+                "summaryLines": [ln for ln in b05_rust.stdout.splitlines() if "test " in ln or "test result:" in ln],
+            },
+            "pillowCrossCheck": json.loads(pillow_line),
+        }
+        (b05_dir / "publication-receipts.json").write_text(
+            json.dumps(b05_summary, indent=2), encoding="utf-8"
+        )
+
+        # =====================================================================
+        # Execution Ledger with artifact inventory & SHA-256 digests
+        # =====================================================================
+        git_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO), capture_output=True, text=True
+        ).stdout.strip()
+        artifacts = []
+        for p in sorted(out_root.rglob("*")):
+            if p.is_file():
+                artifacts.append(
+                    {
+                        "path": str(p.relative_to(out_root)).replace("\\", "/"),
+                        "bytes": p.stat().st_size,
+                        "sha256": sha256_file(p),
+                    }
+                )
+        ledger = {
+            "runId": run_id,
+            "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
+            "gitHead": git_sha,
+            "shellExe": str(shell_exe),
+            "shellExeSha256": sha256_file(shell_exe),
+            "pythonExecutable": py,
+            "steps": ledger_steps,
+            "artifacts": artifacts,
+        }
+        (out_root / "execution-ledger.json").write_text(
+            json.dumps(ledger, indent=2), encoding="utf-8"
         )
         print(f"Evidence written to {out_root}")
         return 0

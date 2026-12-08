@@ -373,6 +373,68 @@ equal("same bounded key admits once", firstId, retryId);
 check("new manual run gets a new ID", manualId !== firstId);
 equal("only two jobs created", createdCount, 2);
 
+// B03: Structured mesh_missing_or_failed failure preserves objectIds + dispositions into job receipt
+const meshFailureJob = newRenderJob({
+  kind: "still",
+  label: "Still with missing mesh",
+  sessionId: 1,
+  output: "C:/out/still.png",
+  total: 1,
+});
+const structuredMeshCause = {
+  code: "mesh_missing_or_failed",
+  status: "failed",
+  message: "mesh_missing_or_failed: requested mesh(es) did not render: Tower (obj-2: failed_import - missing file)",
+  outputFiles: [],
+  meshReport: {
+    requestedIds: ["obj-1", "obj-2"],
+    renderedIds: ["obj-1"],
+    dispositions: [
+      { objectId: "obj-1", name: "Hut", disposition: "rendered" },
+      { objectId: "obj-2", name: "Tower", disposition: "failed_import", reason: "missing file" },
+    ],
+  },
+  receipt: {
+    contractVersion: "1.0.0",
+    jobId: meshFailureJob.id,
+    requestId: meshFailureJob.requestId,
+    sessionId: 1,
+    revision: 2,
+    sequence: 4,
+    kind: "still",
+    requiredCapabilities: ["mesh.camera_projection", "render.terrain_still"],
+    expectedFiles: ["C:/out/still.png", "C:/out/still.json"],
+    publishedFiles: [],
+    status: "failed",
+    meshReport: {
+      requestedIds: ["obj-1", "obj-2"],
+      renderedIds: ["obj-1"],
+      dispositions: [
+        { objectId: "obj-1", name: "Hut", disposition: "rendered" },
+        { objectId: "obj-2", name: "Tower", disposition: "failed_import", reason: "missing file" },
+      ],
+    },
+    error: {
+      code: "mesh_missing_or_failed",
+      message: "mesh_missing_or_failed: requested mesh(es) did not render",
+      retryable: false,
+    },
+  },
+};
+const meshFailPatch = renderJobFailure(meshFailureJob, 1, false, structuredMeshCause);
+equal("B03 failed job status is failed (never done)", meshFailPatch.status, "failed");
+equal("B03 failed job errorCode preserved", meshFailPatch.errorCode, "mesh_missing_or_failed");
+equal(
+  "B03 failed job preserves meshReport requestedIds",
+  meshFailPatch.meshReport?.requestedIds.join(","),
+  "obj-1,obj-2",
+);
+equal(
+  "B03 failed job receipt preserves failing object disposition",
+  meshFailPatch.receipt?.meshReport?.dispositions[1]?.disposition,
+  "failed_import",
+);
+
 if (failures > 0) {
   throw new Error(`${failures} renderQueue assertion(s) failed`);
 }
