@@ -218,8 +218,18 @@ def test_b03_final_output_boundary_refuses_unrendered_mesh_with_zero_files(tmp_p
             Image.fromarray(np.full((height, width, 3), 64, dtype=np.uint8)).save(output_path)
             # Simulate engine writing EXR next to output_path inside req_dir
             Path(output_path).with_name("mapscene-beauty_depth.exr").write_bytes(b"exr")
-            scene = SimpleNamespace(last_aov_frame=_FakeAovFrame(width, height), recipe={})
-            params = SimpleNamespace(clip=[0.1, 1000.0])
+            def project_terrain_points(*args, **kwargs):
+                raise AssertionError("The missing mesh must fail before projection")
+
+            params = SimpleNamespace(
+                clip=[0.1, 1000.0],
+                project_terrain_points=project_terrain_points,
+            )
+            scene = SimpleNamespace(
+                last_aov_frame=_FakeAovFrame(width, height),
+                last_terrain_params=params,
+                recipe={},
+            )
             return np.full((height, width, 3), 0.25, dtype=np.float32), scene, params
 
         r._mapscene_still = _fake_mapscene_still
