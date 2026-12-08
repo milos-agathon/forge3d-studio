@@ -52,7 +52,7 @@ def _handoff_meshes(glb: Path) -> list[dict]:
     return entries
 
 
-def _projected_centre(glb: Path, camera: dict, width: int, height: int) -> np.ndarray:
+def _projected_centre(glb: Path, camera: dict, width: int, height: int, *, entry=None) -> np.ndarray:
     """Where the fixture's mesh centre must land under this camera.
 
     Mirrors the service's orbit and the engine's row-major transform.
@@ -64,7 +64,8 @@ def _projected_centre(glb: Path, camera: dict, width: int, height: int) -> np.nd
 
     positions = np.asarray(fio.import_gltf(str(glb)).positions, dtype=np.float64)
     centre = np.append((positions.min(axis=0) + positions.max(axis=0)) * 0.5, 1.0)
-    entry = _handoff_meshes(glb)[0]
+    if entry is None:
+        entry = _handoff_meshes(glb)[0]
     matrix = np.asarray(entry["transform"], dtype=np.float64).reshape(4, 4)
     world = (matrix @ centre)[:3]
 

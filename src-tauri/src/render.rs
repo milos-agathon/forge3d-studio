@@ -132,6 +132,8 @@ pub struct RenderAdmissionResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderFrame {
+    #[serde(skip)]
+    pub(crate) produced_files: Vec<PathBuf>,
     pub width: u32,
     pub height: u32,
     pub ms: f64,
@@ -161,6 +163,9 @@ pub struct RenderFrame {
     /// Contract-conformant job receipt for final exports (B05).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<JobReceipt>,
+    /// Render service generation that produced this frame (D04 publication cancel guard).
+    #[serde(skip)]
+    pub render_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -232,14 +237,30 @@ pub fn parse_error_reply(reply: &serde_json::Value) -> RenderCallError {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RenderLifecycleEvent {
+    pub seq: u64,
+    pub generation: u64,
+    pub epoch: u64,
+    pub pid: Option<u32>,
+    pub event: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RenderStatus {
     pub running: bool,
     pub dem: Option<String>,
     pub diagnostics: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_events: Vec<RenderLifecycleEvent>,
 }
 
 struct Session {
     child: Child,
+    pid: u32,
     stdin: ChildStdin,
     dem: String,
     z_scale: f64,
@@ -262,7 +283,12 @@ struct Shared {
     /// Readiness for the current session, tagged with its generation so a
     /// reader from a previous session cannot satisfy (or fail) a new one.
     ready: Mutex<Option<ReadyReply>>,
+    /// Set by the reader thread on stdout EOF so an in-flight waiter wakes
+    /// immediately on child crash instead of stalling until `FRAME_TIMEOUT` (D04).
+    exited_generation: Mutex<Option<u64>>,
     log: Mutex<VecDeque<String>>,
+    events: Mutex<VecDeque<RenderLifecycleEvent>>,
+    event_seq: AtomicU64,
     changed: Condvar,
 }
 
@@ -271,9 +297,43 @@ impl Shared {
         Self {
             replies: Mutex::new(HashMap::new()),
             ready: Mutex::new(None),
+            exited_generation: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
+            events: Mutex::new(VecDeque::new()),
+            event_seq: AtomicU64::new(1),
             changed: Condvar::new(),
         }
+    }
+
+    fn record_event(
+        &self,
+        generation: u64,
+        epoch: u64,
+        pid: Option<u32>,
+        event: &str,
+        detail: String,
+    ) {
+        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut events) = self.events.lock() {
+            events.push_back(RenderLifecycleEvent {
+                seq,
+                generation,
+                epoch,
+                pid,
+                event: event.to_owned(),
+                detail,
+            });
+            while events.len() > 256 {
+                events.pop_front();
+            }
+        }
+    }
+
+    fn is_exited(&self, generation: u64) -> bool {
+        self.exited_generation
+            .lock()
+            .map(|guard| *guard == Some(generation))
+            .unwrap_or(false)
     }
 }
 
@@ -305,8 +365,20 @@ pub struct RenderState {
     request: Mutex<()>,
     /// Bumped by [`RenderState::stop`]; a waiter compares it and returns
     /// instead of waiting out its own timeout.
+    /// Serializes individual publication file-links against `RenderState::stop()`,
+    /// guaranteeing ZERO destination writes can occur after `stop()` returns (D04).
+    publish_gate: Mutex<()>,
     generation: AtomicU64,
+    cancellation: AtomicU64,
     next_id: AtomicU64,
+    #[cfg(test)]
+    script_override: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) boundary: Mutex<Option<(&'static str, std::sync::mpsc::SyncSender<&'static str>)>>,
+    #[cfg(test)]
+    pub(crate) resume: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    #[cfg(test)]
+    scratch_root_override: Option<PathBuf>,
 }
 
 impl Default for RenderState {
@@ -322,18 +394,85 @@ impl RenderState {
             shared: Arc::new(Shared::new()),
             request: Mutex::new(()),
             activity: Mutex::default(),
+            publish_gate: Mutex::new(()),
             generation: AtomicU64::new(0),
+            cancellation: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            script_override: None,
+            #[cfg(test)]
+            boundary: Mutex::default(),
+            #[cfg(test)]
+            resume: Mutex::default(),
+            #[cfg(test)]
+            scratch_root_override: None,
         }
     }
 
+    #[cfg(test)]
+    pub fn new_for_test(script_override: PathBuf, scratch_root_override: PathBuf) -> Self {
+        Self {
+            session: Mutex::new(None),
+            shared: Arc::new(Shared::new()),
+            request: Mutex::new(()),
+            activity: Mutex::default(),
+            publish_gate: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            cancellation: AtomicU64::new(0),
+            next_id: AtomicU64::new(1),
+            script_override: Some(script_override),
+            boundary: Mutex::default(),
+            resume: Mutex::default(),
+            scratch_root_override: Some(scratch_root_override),
+        }
+    }
+
+    /// Acquire the publication barrier around each individual destination link so
+    /// `RenderState::stop()` cannot return cancel acknowledgment while a link is
+    /// still in flight, and no subsequent link can begin after `stop()` bumps
+    /// `generation` (D04).
+    pub fn lock_publish_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_boundary(&self, name: &'static str) {
+        let hook = self.boundary.lock().unwrap().clone();
+        if let Some((target, tx)) = hook.as_ref() {
+            if *target != name {
+                return;
+            }
+            tx.send(name).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(90))
+                .expect("boundary release");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_idle_window(&self) {
+        self.activity.lock().unwrap().idle_since = Some(Instant::now() - Duration::from_secs(30));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_exited(&self, generation: u64) -> bool {
+        self.shared.is_exited(generation)
+    }
+
     pub fn status(&self) -> RenderStatus {
-        let (running, dem) = match self.session.lock() {
+        let (running, dem, pid) = match self.session.lock() {
             Ok(guard) => (
                 guard.is_some(),
                 guard.as_ref().map(|session| session.dem.clone()),
+                guard.as_ref().map(|session| session.pid),
             ),
-            Err(_) => (false, None),
+            Err(_) => (false, None, None),
         };
         RenderStatus {
             running,
@@ -344,7 +483,69 @@ impl RenderState {
                 .lock()
                 .map(|log| log.iter().cloned().collect())
                 .unwrap_or_default(),
+            pid,
+            lifecycle_events: self.lifecycle_events(),
         }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn active_child_pid(&self) -> Option<u32> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|s| s.pid))
+    }
+
+    #[cfg(test)]
+    pub fn is_reserved(&self) -> bool {
+        self.activity.lock().map(|a| a.reserved).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub fn active_requests(&self) -> u32 {
+        self.activity.lock().map(|a| a.requests).unwrap_or(0)
+    }
+
+    pub fn lifecycle_events(&self) -> Vec<RenderLifecycleEvent> {
+        self.shared
+            .events
+            .lock()
+            .map(|events| events.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Stop any running child process whose frozen engine fingerprint no longer
+    /// matches the live engine identity (D01 DoD #2).
+    pub fn invalidate_for_engine(&self, current_fingerprint: Option<&str>) -> bool {
+        let mismatch = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|session| session.engine_fingerprint.as_deref() != current_fingerprint)
+            })
+            .unwrap_or(false);
+        if mismatch {
+            let epoch = self.activity.lock().map(|a| a.epoch).unwrap_or(0);
+            self.shared.record_event(
+                self.current_generation(),
+                epoch,
+                self.active_child_pid(),
+                "engine_invalidated",
+                format!(
+                    "stopping stale renderer child after engine identity change to {:?}",
+                    current_fingerprint
+                ),
+            );
+            self.retire();
+            return true;
+        }
+        false
     }
 
     pub fn configure(&self, low_ram: bool, reserved: bool) -> Result<u64, String> {
@@ -353,12 +554,30 @@ impl RenderState {
         activity.reserved = reserved;
         activity.epoch += 1;
         activity.idle_since = Some(Instant::now());
-        Ok(activity.epoch)
+        let epoch = activity.epoch;
+        drop(activity);
+        self.shared.record_event(
+            self.current_generation(),
+            epoch,
+            self.active_child_pid(),
+            "policy_configured",
+            format!("low_ram={low_ram}, reserved={reserved}"),
+        );
+        Ok(epoch)
     }
 
     /// Admission and retirement share one lock. A new request cannot slip
     /// between the eligibility check and retiring the previous child.
     pub fn hibernate(&self, epoch: u64, manual: bool) -> Result<bool, String> {
+        self.hibernate_with_idle_window(epoch, manual, Duration::from_secs(30))
+    }
+
+    pub fn hibernate_with_idle_window(
+        &self,
+        epoch: u64,
+        manual: bool,
+        idle_window: Duration,
+    ) -> Result<bool, String> {
         let activity = self.activity.lock().map_err(lock_error)?;
         if activity.epoch != epoch
             || activity.reserved
@@ -367,20 +586,115 @@ impl RenderState {
                 && (!activity.low_ram
                     || activity
                         .idle_since
-                        .is_none_or(|at| at.elapsed() < Duration::from_secs(30))))
+                        .is_none_or(|at| at.elapsed() < idle_window)))
         {
+            self.shared.record_event(
+                self.current_generation(),
+                activity.epoch,
+                self.active_child_pid(),
+                "hibernate_declined",
+                format!(
+                    "manual={manual}, req_epoch={epoch}, cur_epoch={}, reserved={}, active_requests={}, low_ram={}",
+                    activity.epoch, activity.reserved, activity.requests, activity.low_ram
+                ),
+            );
             return Ok(false);
         }
+        let pid = self.active_child_pid();
         if self.status().running {
-            self.stop();
+            self.retire();
         }
+        self.shared.record_event(
+            self.current_generation(),
+            activity.epoch,
+            pid,
+            "hibernated",
+            format!(
+                "manual={manual}, idle_window_ms={}",
+                idle_window.as_millis()
+            ),
+        );
         Ok(true)
+    }
+
+    /// Non-blocking preview path: returns a safe `renderer_busy` error instead
+    /// of stalling or interrupting an offline still or sequence (D04 DoD #2).
+    pub fn render_if_idle(
+        &self,
+        cancellation: u64,
+        engine: &crate::forge3d::EngineStatus,
+        dem: &str,
+        payload: &mut serde_json::Value,
+        timeout: Duration,
+    ) -> Result<RenderFrame, RenderCallError> {
+        let Ok(request_guard) = self.request.try_lock() else {
+            let epoch = self.activity.lock().map(|a| a.epoch).unwrap_or(0);
+            self.shared.record_event(
+                self.current_generation(),
+                epoch,
+                self.active_child_pid(),
+                "busy_rejected",
+                "renderer busy with active render; returning safe busy reply".to_owned(),
+            );
+            return Err(RenderCallError {
+                message: "the renderer is busy with another job".to_owned(),
+                error_code: Some("renderer_busy".to_owned()),
+                mesh_report: None,
+            });
+        };
+        let low_ram = {
+            let mut activity = self.activity.lock().map_err(lock_error)?;
+            activity.requests += 1;
+            activity.low_ram
+        };
+        let _lease = RequestLease(&self.activity);
+        let result = self.render_locked(cancellation, engine, dem, payload, timeout, low_ram);
+        drop(request_guard);
+        result
+    }
+
+    /// Clear a dead child process, release stale reservations so auto-hibernate
+    /// and retry policies stay healthy, and reclaim abandoned scratch dirs (D04).
+    fn handle_child_crash(&self, reason: &str) {
+        let pid = self.active_child_pid();
+        let old_gen = self.current_generation();
+        let epoch = if let Ok(mut activity) = self.activity.lock() {
+            activity.reserved = false;
+            activity.epoch += 1;
+            activity.idle_since = Some(Instant::now());
+            activity.epoch
+        } else {
+            0
+        };
+        self.shared.record_event(
+            old_gen,
+            epoch,
+            pid,
+            "child_crashed",
+            format!("{reason}; cleared reservation and rotating generation"),
+        );
+        self.retire();
+        #[cfg(test)]
+        let scratch_root = self
+            .scratch_root_override
+            .clone()
+            .unwrap_or_else(default_scratch_root);
+        #[cfg(not(test))]
+        let scratch_root = default_scratch_root();
+        let cleanup = reclaim_abandoned_scratch_dirs(&scratch_root);
+        for warning in cleanup.warnings {
+            push_log(
+                &self.shared,
+                format!("scratch cleanup after crash: {warning}"),
+            );
+        }
     }
 
     /// Render one frame for `dem`, starting the service on first use.
     ///
     /// Blocks. Every caller runs on a worker thread (the commands are `async`
     /// and hand the body to the runtime), never on the UI thread.
+    #[cfg(test)]
     pub fn render(
         &self,
         engine: &crate::forge3d::EngineStatus,
@@ -393,9 +707,36 @@ impl RenderState {
     }
 
     /// Render one frame while preserving structured failure metadata (`errorCode`
-    /// and `meshReport`) for final export failure receipts (B03).
+    /// and `meshReport`) for final export failure receipts (B03 / D04).
+    #[cfg(test)]
     pub fn render_structured(
         &self,
+        engine: &crate::forge3d::EngineStatus,
+        dem: &str,
+        payload: &mut serde_json::Value,
+        timeout: Duration,
+    ) -> Result<RenderFrame, RenderCallError> {
+        self.render_admitted(self.cancel_epoch(), engine, dem, payload, timeout)
+    }
+
+    pub(crate) fn cancel_epoch(&self) -> u64 {
+        self.cancellation.load(Ordering::SeqCst)
+    }
+
+    fn check_cancel(&self, epoch: u64) -> Result<(), RenderCallError> {
+        if self.cancel_epoch() == epoch {
+            return Ok(());
+        }
+        Err(RenderCallError {
+            message: "renderer stopped before dispatch".into(),
+            error_code: Some("cancelled".into()),
+            mesh_report: None,
+        })
+    }
+
+    pub(crate) fn render_admitted(
+        &self,
+        cancellation: u64,
         engine: &crate::forge3d::EngineStatus,
         dem: &str,
         payload: &mut serde_json::Value,
@@ -410,6 +751,18 @@ impl RenderState {
         };
         let _lease = RequestLease(&self.activity);
         let _request = self.request.lock().map_err(lock_error)?;
+        self.render_locked(cancellation, engine, dem, payload, timeout, low_ram)
+    }
+
+    fn render_locked(
+        &self,
+        cancellation: u64,
+        engine: &crate::forge3d::EngineStatus,
+        dem: &str,
+        payload: &mut serde_json::Value,
+        timeout: Duration,
+        low_ram: bool,
+    ) -> Result<RenderFrame, RenderCallError> {
         // The service configures itself from its header line; the render key is
         // (dem, zScale) and both can change without a session restart.
         let z_scale = payload
@@ -417,7 +770,19 @@ impl RenderState {
             .and_then(|value| value.as_f64())
             .unwrap_or(1.0)
             .clamp(0.1, 50.0);
-        self.ensure_session(engine, dem, z_scale, low_ram)?;
+        self.check_cancel(cancellation)?;
+        if let Err(err) = self.ensure_session(engine, dem, z_scale, low_ram, cancellation) {
+            self.check_cancel(cancellation)?;
+            if err.contains("exited unexpectedly") || err.contains("could not configure") {
+                self.handle_child_crash(&err);
+                return Err(RenderCallError {
+                    message: err,
+                    error_code: Some("renderer_crashed".to_owned()),
+                    mesh_report: None,
+                });
+            }
+            return Err(RenderCallError::plain(err));
+        }
         let generation = self.generation.load(Ordering::SeqCst);
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -427,6 +792,7 @@ impl RenderState {
 
         {
             let mut guard = self.session.lock().map_err(lock_error)?;
+            self.check_cancel(cancellation)?;
             let session = guard
                 .as_mut()
                 .ok_or_else(|| "the renderer is not running".to_owned())?;
@@ -444,11 +810,22 @@ impl RenderState {
                     .ok_or("renderer did not report the DEM elevation range")?;
                 payload["camera"]["target"][2] = json!(height - offset);
             }
-            writeln!(session.stdin, "{payload}")
-                .and_then(|_| session.stdin.flush())
-                .map_err(|error| format!("lost the renderer: {error}"))?;
+            if let Err(error) =
+                writeln!(session.stdin, "{payload}").and_then(|_| session.stdin.flush())
+            {
+                drop(guard);
+                let msg = format!("lost the renderer: {error}");
+                self.handle_child_crash(&msg);
+                return Err(RenderCallError {
+                    message: msg,
+                    error_code: Some("renderer_crashed".to_owned()),
+                    mesh_report: None,
+                });
+            }
         }
 
+        #[cfg(test)]
+        self.test_boundary("accepted");
         let reply = match wait_for_reply(&self.shared, &self.generation, generation, id, timeout) {
             WaitOutcome::Reply(reply) => reply,
             WaitOutcome::Stopped => {
@@ -458,9 +835,17 @@ impl RenderState {
                     mesh_report: None,
                 })
             }
+            WaitOutcome::Crashed => {
+                self.handle_child_crash("renderer child exited mid-render");
+                return Err(RenderCallError {
+                    message: "the renderer exited unexpectedly".to_owned(),
+                    error_code: Some("renderer_crashed".to_owned()),
+                    mesh_report: None,
+                });
+            }
             WaitOutcome::TimedOut => {
                 // A hung render must not wedge the session.
-                self.stop();
+                self.handle_child_crash("renderer timed out");
                 return Err(RenderCallError::plain(
                     "the renderer did not answer in time",
                 ));
@@ -471,7 +856,16 @@ impl RenderState {
             return Err(parse_error_reply(&reply));
         }
         let mesh_report = parse_mesh_report_value(reply.get("meshReport"))?;
+        let produced_files = match reply.get("producedFiles") {
+            None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| RenderCallError {
+                message: "malformed_reply: producedFiles must be an array of paths".to_owned(),
+                error_code: Some("malformed_reply".to_owned()),
+                mesh_report: None,
+            })?,
+        };
         Ok(RenderFrame {
+            produced_files,
             output_files: Vec::new(),
             width: reply.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             height: reply.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -502,23 +896,50 @@ impl RenderState {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
             receipt: None,
+            render_generation: generation,
         })
     }
 
     /// Stop the renderer. A command waiting on a reply wakes immediately
     /// (`"the render was stopped"`) instead of waiting out its frame timeout.
+    /// Also synchronizes with `publish_gate` so any in-flight single file link
+    /// finishes before cancel acknowledgment returns, and ZERO subsequent file
+    /// links can execute after `stop()` returns (D04).
     pub fn stop(&self) {
+        self.cancellation.fetch_add(1, Ordering::SeqCst);
+        if self
+            .activity
+            .lock()
+            .is_ok_and(|activity| activity.requests == 0)
+        {
+            self.retire();
+        } else {
+            self.retire_with_timeout(Duration::from_millis(250));
+        }
+    }
+
+    fn retire(&self) {
+        self.retire_with_timeout(Duration::from_secs(8));
+    }
+
+    fn retire_with_timeout(&self, grace: Duration) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.shared.changed.notify_all();
+        // Wait for any in-flight individual file link to complete before returning
+        // cancel ack; once released, the next per-file check sees the new generation
+        // and aborts immediately.
+        let _pub_barrier = self.lock_publish_gate();
+        drop(_pub_barrier);
         let Ok(mut guard) = self.session.lock() else {
             return;
         };
         if let Some(mut session) = guard.take() {
             let _ = writeln!(session.stdin, "{}", json!({"id": 0, "cmd": "close"}));
             let _ = session.stdin.flush();
-            // The service exits on `close` immediately; do not spend a second
-            // of a worker's time waiting for a graceful exit that will not come.
-            for _ in 0..10 {
+            // Idle GPU workers need time to release Windows file handles and
+            // remove their scratch directory. Keep explicit cancellation bounded.
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
                 match session.child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -537,23 +958,50 @@ impl RenderState {
         dem: &str,
         z_scale: f64,
         low_ram: bool,
+        cancellation: u64,
     ) -> Result<(), String> {
         {
-            let guard = self.session.lock().map_err(lock_error)?;
-            if let Some(session) = guard.as_ref() {
-                if session.low_ram == low_ram
+            let mut guard = self.session.lock().map_err(lock_error)?;
+            if let Some(session) = guard.as_mut() {
+                let alive = !self.shared.is_exited(self.current_generation())
+                    && matches!(session.child.try_wait(), Ok(None));
+                if alive
+                    && session.low_ram == low_ram
                     && session.dem == dem
                     && session.z_scale == z_scale
                     && session.python == engine.python
                     && session.python_path == engine.python_path
                     && session.engine_fingerprint.as_deref() == engine.fingerprint()
                 {
+                    let pid = session.pid;
+                    drop(guard);
+                    let epoch = self.activity.lock().map(|a| a.epoch).unwrap_or(0);
+                    self.shared.record_event(
+                        self.current_generation(),
+                        epoch,
+                        Some(pid),
+                        "session_reused",
+                        format!("reused live child for {dem}"),
+                    );
                     return Ok(());
+                }
+                if !alive {
+                    let dead_pid = session.pid;
+                    drop(guard);
+                    self.handle_child_crash(&format!(
+                        "renderer child pid={dead_pid} exited while idle"
+                    ));
                 }
             }
         }
-        self.stop();
-        // Reclaim only proven abandoned owned scratch directories on restart (B04).
+        self.retire();
+        // Reclaim only proven abandoned owned scratch directories on restart (B04 / D04).
+        #[cfg(test)]
+        let scratch_root = self
+            .scratch_root_override
+            .clone()
+            .unwrap_or_else(default_scratch_root);
+        #[cfg(not(test))]
         let scratch_root = default_scratch_root();
         let cleanup = reclaim_abandoned_scratch_dirs(&scratch_root);
         for warning in cleanup.warnings {
@@ -562,18 +1010,42 @@ impl RenderState {
         if let Ok(mut ready) = self.shared.ready.lock() {
             *ready = None;
         }
+        if let Ok(mut exited) = self.shared.exited_generation.lock() {
+            *exited = None;
+        }
 
-        let directory = std::env::temp_dir()
-            .join("forge3d-studio")
-            .join(std::process::id().to_string());
-        std::fs::create_dir_all(&directory)
-            .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
-        let script = directory.join("studio_render.py");
-        std::fs::write(&script, SERVICE_SCRIPT)
-            .map_err(|error| format!("could not write {}: {error}", script.display()))?;
-        let cog_script = directory.join("studio_cog.py");
-        std::fs::write(&cog_script, COG_SCRIPT)
-            .map_err(|error| format!("could not write {}: {error}", cog_script.display()))?;
+        #[cfg(test)]
+        let script = if let Some(ref override_path) = self.script_override {
+            override_path.clone()
+        } else {
+            let directory = std::env::temp_dir()
+                .join("forge3d-studio")
+                .join(std::process::id().to_string());
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
+            let script = directory.join("studio_render.py");
+            std::fs::write(&script, SERVICE_SCRIPT)
+                .map_err(|error| format!("could not write {}: {error}", script.display()))?;
+            let cog_script = directory.join("studio_cog.py");
+            std::fs::write(&cog_script, COG_SCRIPT)
+                .map_err(|error| format!("could not write {}: {error}", cog_script.display()))?;
+            script
+        };
+        #[cfg(not(test))]
+        let script = {
+            let directory = std::env::temp_dir()
+                .join("forge3d-studio")
+                .join(std::process::id().to_string());
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
+            let script = directory.join("studio_render.py");
+            std::fs::write(&script, SERVICE_SCRIPT)
+                .map_err(|error| format!("could not write {}: {error}", script.display()))?;
+            let cog_script = directory.join("studio_cog.py");
+            std::fs::write(&cog_script, COG_SCRIPT)
+                .map_err(|error| format!("could not write {}: {error}", cog_script.display()))?;
+            script
+        };
 
         push_log(&self.shared, format!("starting renderer for {dem}"));
         let mut command = Command::new(&engine.python);
@@ -584,6 +1056,10 @@ impl RenderState {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::forge3d::configure_python_command(&mut command, engine.python_path.as_deref());
+        let spawn_guard = self.lock_publish_gate();
+        if self.cancel_epoch() != cancellation {
+            return Err("renderer stopped before startup".into());
+        }
         let mut child = command
             .spawn()
             .map_err(|error| format!("could not start {}: {error}", engine.python))?;
@@ -609,10 +1085,12 @@ impl RenderState {
         .and_then(|_| stdin.flush())
         .map_err(|error| format!("could not configure the renderer: {error}"))?;
 
+        let child_pid = child.id();
         {
             let mut guard = self.session.lock().map_err(lock_error)?;
             *guard = Some(Session {
                 child,
+                pid: child_pid,
                 stdin,
                 low_ram,
                 half_relief: None,
@@ -626,6 +1104,18 @@ impl RenderState {
 
         // `stop()` above bumped the generation; readiness belongs to this one.
         let generation = self.generation.load(Ordering::SeqCst);
+        drop(spawn_guard);
+        let epoch = self.activity.lock().map(|a| a.epoch).unwrap_or(0);
+        self.shared.record_event(
+            generation,
+            epoch,
+            Some(child_pid),
+            "session_spawned",
+            format!(
+                "dem={dem}, low_ram={low_ram}, fp={:?}",
+                engine.fingerprint()
+            ),
+        );
         spawn_reader(stdout, Arc::clone(&self.shared), generation);
         spawn_stderr(stderr, Arc::clone(&self.shared));
 
@@ -638,7 +1128,7 @@ impl RenderState {
                         Ok(range) => range,
                         Err(error) => {
                             drop(ready);
-                            self.stop();
+                            self.retire();
                             return Err(error);
                         }
                     };
@@ -657,7 +1147,7 @@ impl RenderState {
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 drop(ready);
-                self.stop();
+                self.retire();
                 return Err("the renderer did not become ready in time".to_owned());
             };
             let (guard, _) = self
@@ -675,11 +1165,12 @@ impl RenderState {
 enum WaitOutcome {
     Reply(serde_json::Value),
     Stopped,
+    Crashed,
     TimedOut,
 }
 
-/// Block until `id`'s reply arrives, the renderer is stopped, or `timeout`
-/// elapses. Split out so the wake/stop/timeout behaviour is testable without a
+/// Block until `id`'s reply arrives, the renderer is stopped/crashed, or `timeout`
+/// elapses. Split out so the wake/stop/crash/timeout behaviour is testable without a
 /// Python process.
 fn wait_for_reply(
     shared: &Shared,
@@ -694,11 +1185,15 @@ fn wait_for_reply(
         Err(poisoned) => poisoned.into_inner(),
     };
     loop {
+        if generation.load(Ordering::SeqCst) != expected {
+            replies.remove(&id);
+            return WaitOutcome::Stopped;
+        }
         if let Some(reply) = replies.remove(&id) {
             return WaitOutcome::Reply(reply);
         }
-        if generation.load(Ordering::SeqCst) != expected {
-            return WaitOutcome::Stopped;
+        if shared.is_exited(expected) {
+            return WaitOutcome::Crashed;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return WaitOutcome::TimedOut;
@@ -774,6 +1269,9 @@ fn spawn_reader(stdout: impl std::io::Read + Send + 'static, shared: Arc<Shared>
                     }
                 }
             }
+        }
+        if let Ok(mut exited) = shared.exited_generation.lock() {
+            *exited = Some(generation);
         }
         if let Ok(mut state) = shared.ready.lock() {
             if state.is_none() {
@@ -3330,5 +3828,471 @@ mod tests {
         assert_eq!(rec_mesh.requested_ids, vec!["obj-1", "obj-2"]);
         assert_eq!(rec_mesh.rendered_ids, vec!["obj-1"]);
         assert_eq!(rec_mesh.dispositions[1].object_id, "obj-2");
+    }
+
+    fn resolve_test_python() -> String {
+        if let Ok(py) = std::env::var("FORGE3D_STUDIO_PYTHON") {
+            if !py.trim().is_empty() && Path::new(&py).is_file() {
+                return py;
+            }
+        }
+        for candidate in [
+            r"D:\forge3d\cache\phase-c-envs\candidate-final2\Scripts\python.exe",
+            r"D:\forge3d\.venv\Scripts\python.exe",
+            "python",
+            "python3",
+        ] {
+            if Command::new(candidate)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return candidate.to_owned();
+            }
+        }
+        panic!("no Python interpreter available for D04 lifecycle tests");
+    }
+
+    fn fake_engine_status(python: &str, fp_tag: &str) -> crate::forge3d::EngineStatus {
+        let mut status = crate::forge3d::engine_status_from_probe(
+            python,
+            None,
+            &serde_json::json!({
+                "ok": true,
+                "version": "1.53.1",
+                "pythonExecutable": python,
+                "forge3dFile": format!("fake-{fp_tag}.py"),
+                "nativeExtensionPath": format!("fake-{fp_tag}.pyd"),
+                "nativeExtensionSha256": "a".repeat(64),
+                "adapter": format!("TestGPU-{fp_tag}"),
+                "backend": "Vulkan",
+                "detail": "ok"
+            }),
+        );
+        status.available = true;
+        status
+    }
+
+    const FAKE_SERVICE_PY: &str = r#"
+import json, os, sys, time
+from pathlib import Path
+
+cfg = json.loads(sys.stdin.readline())
+mode_file = Path(os.environ.get("FAKE_MODE_FILE", "")) if os.environ.get("FAKE_MODE_FILE") else None
+pid_log = Path(os.environ.get("FAKE_PID_LOG", "")) if os.environ.get("FAKE_PID_LOG") else None
+if pid_log is not None:
+    with pid_log.open("a", encoding="utf-8") as fh:
+        fh.write(f"start:{os.getpid()}:low_ram={cfg.get('lowRam')}\n")
+
+if cfg.get("dem") == "CRASH_STARTUP":
+    os._exit(7)
+
+if mode_file is not None and mode_file.exists() and mode_file.read_text(encoding="utf-8").strip() == "crash_startup":
+    mode_file.unlink(missing_ok=True)
+    os._exit(7)
+
+print(json.dumps({"event": "ready", "range": [0.0, 100.0]}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("cmd") == "close":
+        break
+    rid = req.get("id", 0)
+    action = req.get("testAction", "ok")
+    if action == "wait_barrier":
+        started = req.get("startedFile")
+        if started:
+            Path(started).write_text(str(os.getpid()), encoding="utf-8")
+        barrier = Path(req["barrierFile"])
+        deadline = time.time() + 15.0
+        while not barrier.exists() and time.time() < deadline:
+            time.sleep(0.01)
+        out_after = req.get("writeAfterBarrier")
+        if out_after:
+            Path(out_after).write_bytes(b"late-write")
+    elif action == "crash_mid_render":
+        scratch_dir = req.get("createScratchDir")
+        if scratch_dir:
+            sd = Path(scratch_dir)
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / ".forge3d-studio-scratch-owner.json").write_text(
+                json.dumps({"owner": "forge3d-studio-render", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            (sd / "orphan.tmp").write_bytes(b"stale")
+        os._exit(42)
+    print(json.dumps({
+        "id": rid,
+        "ok": True,
+        "width": 64,
+        "height": 64,
+        "ms": 1.0,
+        "renderPath": f"pid:{os.getpid()}",
+        "temporal": False,
+        "png": ""
+    }), flush=True)
+"#;
+
+    #[test]
+    fn d04_service_reuse_single_child_busy_reply_and_tier_switch_without_interruption() {
+        let root =
+            std::env::temp_dir().join(format!("forge3d-d04-reuse-{}", studio_core::ids::new_id()));
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let script = root.join("fake_service.py");
+        std::fs::write(&script, FAKE_SERVICE_PY).unwrap();
+
+        let py = resolve_test_python();
+        let eng_a = fake_engine_status(&py, "eng-a");
+        let eng_b = fake_engine_status(&py, "eng-b");
+        let render = Arc::new(RenderState::new_for_test(script, scratch));
+
+        // 1. Preview, still, and sequence reuse the exact same child process (both OS handle and Python worker PID).
+        let mut p1 = json!({"zScale": 1.0});
+        let f1 = render
+            .render_structured(&eng_a, "dem_a.tif", &mut p1, Duration::from_secs(10))
+            .expect("preview render");
+        let pid1 = render.active_child_pid().expect("child pid");
+        let worker_pid1 = f1.render_path.clone();
+        assert!(worker_pid1.starts_with("pid:"));
+
+        let mut p2 = json!({"zScale": 1.0});
+        let f2 = render
+            .render_structured(&eng_a, "dem_a.tif", &mut p2, Duration::from_secs(10))
+            .expect("still render");
+        assert_eq!(render.active_child_pid(), Some(pid1));
+        assert_eq!(f2.render_path, worker_pid1);
+
+        let mut p3 = json!({"zScale": 1.0});
+        let f3 = render
+            .render_structured(&eng_a, "dem_a.tif", &mut p3, Duration::from_secs(10))
+            .expect("sequence render");
+        assert_eq!(render.active_child_pid(), Some(pid1));
+        assert_eq!(f3.render_path, worker_pid1);
+
+        // 2. Concurrent preview during active still returns safe renderer_busy WITHOUT interrupting still.
+        let started = root.join("still.started");
+        let barrier = root.join("still.release");
+        let render_bg = Arc::clone(&render);
+        let eng_bg = eng_a.clone();
+        let started_bg = started.clone();
+        let barrier_bg = barrier.clone();
+        let still_handle = std::thread::spawn(move || {
+            let mut payload = json!({
+                "zScale": 1.0,
+                "testAction": "wait_barrier",
+                "startedFile": started_bg.to_string_lossy(),
+                "barrierFile": barrier_bg.to_string_lossy(),
+            });
+            render_bg.render_structured(&eng_bg, "dem_a.tif", &mut payload, Duration::from_secs(15))
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "still did not enter child process");
+        assert_eq!(render.active_requests(), 1);
+
+        let mut preview_payload = json!({"zScale": 1.0});
+        let busy_err = render
+            .render_if_idle(
+                render.cancel_epoch(),
+                &eng_a,
+                "dem_a.tif",
+                &mut preview_payload,
+                Duration::from_secs(5),
+            )
+            .expect_err("concurrent preview must get renderer_busy");
+        assert_eq!(busy_err.error_code.as_deref(), Some("renderer_busy"));
+        // Active still child PID must NOT have changed or died.
+        assert_eq!(render.active_child_pid(), Some(pid1));
+
+        std::fs::write(&barrier, b"go").unwrap();
+        let still_ok = still_handle
+            .join()
+            .unwrap()
+            .expect("active still must complete uninterrupted");
+        assert_eq!(still_ok.render_path, worker_pid1);
+
+        // 3. Tier switch (low_ram false -> true) spawns a new child PID cleanly.
+        let gen_before_tier = render.current_generation();
+        let _epoch = render.configure(true, false).unwrap();
+        let mut p_tier = json!({"zScale": 1.0});
+        let f_tier = render
+            .render_structured(&eng_a, "dem_a.tif", &mut p_tier, Duration::from_secs(10))
+            .expect("tier switch render");
+        let pid_tier = render
+            .active_child_pid()
+            .expect("new child pid after tier switch");
+        assert_ne!(pid_tier, pid1);
+        assert!(render.current_generation() > gen_before_tier);
+        assert_ne!(f_tier.render_path, worker_pid1);
+
+        // 4. Engine identity change stops stale child immediately via invalidate_for_engine.
+        assert!(render.invalidate_for_engine(eng_b.fingerprint()));
+        assert_eq!(render.active_child_pid(), None);
+        assert!(!render.invalidate_for_engine(eng_b.fingerprint()));
+
+        let events = render.lifecycle_events();
+        assert!(events.iter().any(|e| e.event == "session_reused"));
+        assert!(events.iter().any(|e| e.event == "busy_rejected"));
+        assert!(events.iter().any(|e| e.event == "engine_invalidated"));
+
+        render.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn d04_idle_expiry_30s_and_manual_hibernate_barriers() {
+        let root = std::env::temp_dir().join(format!(
+            "forge3d-d04-hibernate-{}",
+            studio_core::ids::new_id()
+        ));
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let script = root.join("fake_service.py");
+        std::fs::write(&script, FAKE_SERVICE_PY).unwrap();
+
+        let py = resolve_test_python();
+        let eng = fake_engine_status(&py, "eng-hib");
+        let render = RenderState::new_for_test(script, scratch);
+
+        let epoch_low_ram = render.configure(true, false).unwrap();
+        let mut p = json!({"zScale": 1.0});
+        render
+            .render_structured(&eng, "dem_h.tif", &mut p, Duration::from_secs(10))
+            .unwrap();
+        assert!(render.active_child_pid().is_some());
+
+        // Before idle window elapses: automatic hibernate (30s) MUST decline.
+        assert!(!render.hibernate(epoch_low_ram, false).unwrap());
+        assert!(render.active_child_pid().is_some());
+
+        // Reserved (active export) MUST block BOTH auto and manual hibernate.
+        let epoch_reserved = render.configure(true, true).unwrap();
+        assert!(render.is_reserved());
+        assert!(!render.hibernate(epoch_reserved, true).unwrap());
+        assert!(render.active_child_pid().is_some());
+
+        // Stale epoch MUST decline manual hibernate.
+        let epoch_idle = render.configure(true, false).unwrap();
+        assert!(!render.hibernate(epoch_reserved, true).unwrap());
+        assert!(render.active_child_pid().is_some());
+
+        render.expire_idle_window();
+        assert!(render.hibernate(epoch_idle, false).unwrap());
+        assert_eq!(render.active_child_pid(), None);
+
+        // Respawn and verify manual hibernate retires child immediately even before 30s.
+        let mut p2 = json!({"zScale": 1.0});
+        render
+            .render_structured(&eng, "dem_h.tif", &mut p2, Duration::from_secs(10))
+            .unwrap();
+        assert!(render.active_child_pid().is_some());
+        let epoch_manual = render.configure(false, false).unwrap();
+        assert!(render.hibernate(epoch_manual, true).unwrap());
+        assert_eq!(render.active_child_pid(), None);
+
+        let events = render.lifecycle_events();
+        assert!(events.iter().any(|e| e.event == "hibernate_declined"));
+        assert!(events.iter().any(|e| e.event == "hibernated"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn d04_cancel_after_acceptance_kills_child_with_zero_writes_after_ack() {
+        let root =
+            std::env::temp_dir().join(format!("forge3d-d04-cancel-{}", studio_core::ids::new_id()));
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let script = root.join("fake_service.py");
+        std::fs::write(&script, FAKE_SERVICE_PY).unwrap();
+
+        let py = resolve_test_python();
+        let eng = fake_engine_status(&py, "eng-cancel");
+        let render = Arc::new(RenderState::new_for_test(script, scratch));
+
+        let started = root.join("cancel.started");
+        let barrier = root.join("cancel.never_release");
+        let late_write = root.join("after_cancel.png");
+
+        let render_bg = Arc::clone(&render);
+        let eng_bg = eng.clone();
+        let started_bg = started.clone();
+        let barrier_bg = barrier.clone();
+        let late_bg = late_write.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut payload = json!({
+                "zScale": 1.0,
+                "testAction": "wait_barrier",
+                "startedFile": started_bg.to_string_lossy(),
+                "barrierFile": barrier_bg.to_string_lossy(),
+                "writeAfterBarrier": late_bg.to_string_lossy(),
+            });
+            render_bg.render_structured(&eng_bg, "dem_c.tif", &mut payload, Duration::from_secs(30))
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "render did not start in child");
+
+        let gen_before = render.current_generation();
+        let t0 = Instant::now();
+        render.stop();
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("cancelled render must fail");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(err.error_code.as_deref(), Some("cancelled"));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancel must wake immediately, took {elapsed:?}"
+        );
+        assert!(render.current_generation() > gen_before);
+        assert_eq!(render.active_child_pid(), None);
+        assert_eq!(render.active_requests(), 0);
+
+        // Even if barrier appears after cancel ack, child is dead -> zero late writes.
+        std::fs::write(&barrier, b"late-release").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !late_write.exists(),
+            "zero writes must happen after cancel ack"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn d04_child_crash_at_startup_mid_render_and_idle_recovers_and_reclaims_scratch() {
+        let root =
+            std::env::temp_dir().join(format!("forge3d-d04-crash-{}", studio_core::ids::new_id()));
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let script = root.join("fake_service.py");
+        std::fs::write(&script, FAKE_SERVICE_PY).unwrap();
+
+        let py = resolve_test_python();
+        let eng = fake_engine_status(&py, "eng-crash");
+        let render = RenderState::new_for_test(script, scratch.clone());
+
+        // 0. Crash at startup (child exits before emitting `ready`): must wake immediately
+        //    (not 240s), return renderer_crashed, clear reservation, and leave no wedged child.
+        render.configure(false, true).unwrap();
+        assert!(render.is_reserved());
+        let gen_before_startup = render.current_generation();
+        let t_startup = Instant::now();
+        let mut startup_payload = json!({"zScale": 1.0});
+        let startup_err = render
+            .render_structured(
+                &eng,
+                "CRASH_STARTUP",
+                &mut startup_payload,
+                Duration::from_secs(30),
+            )
+            .expect_err("startup crash must fail");
+        assert_eq!(startup_err.error_code.as_deref(), Some("renderer_crashed"));
+        assert!(
+            t_startup.elapsed() < Duration::from_secs(10),
+            "startup crash must wake immediately, took {:?}",
+            t_startup.elapsed()
+        );
+        assert!(
+            !render.is_reserved(),
+            "startup crash must clear stale activity.reserved lock"
+        );
+        assert!(render.current_generation() > gen_before_startup);
+        assert_eq!(render.active_child_pid(), None);
+
+        // 1. Mid-render crash with active reservation: must wake immediately (not 180s),
+        //    clear reservation, rotate generation, and leave no wedged child.
+        render.configure(false, true).unwrap();
+        assert!(render.is_reserved());
+        let orphan_dir = scratch.join("session-99999998-crashed");
+        let gen_before = render.current_generation();
+        let t0 = Instant::now();
+        let mut crash_payload = json!({
+            "zScale": 1.0,
+            "testAction": "crash_mid_render",
+            "createScratchDir": orphan_dir.to_string_lossy(),
+        });
+        let crash_err = render
+            .render_structured(
+                &eng,
+                "dem_x.tif",
+                &mut crash_payload,
+                Duration::from_secs(60),
+            )
+            .expect_err("mid-render crash must fail");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(crash_err.error_code.as_deref(), Some("renderer_crashed"));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "crash detection must wake immediately, took {elapsed:?}"
+        );
+        assert!(
+            !render.is_reserved(),
+            "child crash must clear stale activity.reserved lock"
+        );
+        assert!(render.current_generation() > gen_before);
+        assert_eq!(render.active_child_pid(), None);
+        assert!(
+            !orphan_dir.exists(),
+            "handle_child_crash must reclaim abandoned owned scratch dir"
+        );
+
+        // 2. Subsequent render after crash spawns a fresh child and succeeds.
+        let mut ok_payload = json!({"zScale": 1.0});
+        let recovered = render
+            .render_structured(&eng, "dem_x.tif", &mut ok_payload, Duration::from_secs(10))
+            .expect("recovery render must succeed");
+        let live_pid = render.active_child_pid().expect("live child pid");
+        let live_worker = recovered.render_path.clone();
+        assert!(live_worker.starts_with("pid:"));
+
+        // 3. Kill live child externally while idle -> next render detects dead child via try_wait(),
+        //    rotates generation, spawns fresh healthy child, and succeeds.
+        {
+            let mut guard = render.session.lock().unwrap();
+            let sess = guard.as_mut().unwrap();
+            let _ = sess.child.kill();
+            let _ = sess.child.wait();
+        }
+        let gen_before_idle_recovery = render.current_generation();
+        let mut post_idle_payload = json!({"zScale": 1.0});
+        let post_idle = render
+            .render_structured(
+                &eng,
+                "dem_x.tif",
+                &mut post_idle_payload,
+                Duration::from_secs(10),
+            )
+            .expect("idle-crash recovery must succeed");
+        let new_pid = render.active_child_pid().expect("respawned pid");
+        assert_ne!(new_pid, live_pid);
+        assert!(render.current_generation() > gen_before_idle_recovery);
+        assert_ne!(post_idle.render_path, live_worker);
+
+        // Verify crash event was recorded in lifecycle telemetry.
+        let events = render.lifecycle_events();
+        assert!(events.iter().any(|e| e.event == "child_crashed"));
+
+        render.stop();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

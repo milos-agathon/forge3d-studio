@@ -598,6 +598,12 @@ export interface TerrainPreview {
 
 export type EngineReadiness = "missing" | "incompatible" | "limited" | "verified";
 
+export type EngineAdapterProfile =
+  | "forge3d.adapter.v1/candidate-mapscene-frame"
+  | "forge3d.adapter.v1/pinned-control"
+  | "forge3d.adapter.v1/public-1.53-limited"
+  | "forge3d.adapter.v1/unrecognized";
+
 export type CapabilityState = "verified" | "unsupported" | "unknown";
 
 export interface CapabilityProbe {
@@ -611,9 +617,15 @@ export interface EngineIdentity {
   pythonExecutableSha256?: string | null;
   packageVersion: string;
   forge3dFile: string;
+  forge3dFileSha256?: string | null;
   nativeExtensionPath: string;
   nativeExtensionSha256: string;
   wheelSha256?: string | null;
+  adapterProfile?: EngineAdapterProfile;
+  adapterVersion?: string;
+  nativeContracts?: string[];
+  frameResultVersion?: string | null;
+  c07NativeMatch?: boolean;
   adapter: string;
   backend: string;
   driver?: string | null;
@@ -625,6 +637,8 @@ export interface EngineIdentity {
 export interface EngineStatus {
   available: boolean;
   readiness?: EngineReadiness;
+  adapterProfile?: EngineAdapterProfile;
+  adapterVersion?: string;
   contractVersion?: string;
   python: string;
   packageVersion: string | null;

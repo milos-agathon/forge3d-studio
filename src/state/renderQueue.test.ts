@@ -16,6 +16,7 @@ import {
   enqueueJob,
   evaluateRenderAdmission,
   jobProgress,
+  mergeJobReceipt,
   newRenderJob,
   nextQueuedJob,
   patchJob,
@@ -510,6 +511,150 @@ if (traceOut) {
   };
   fsMod.writeFileSync(traceOut, JSON.stringify(b02Trace, null, 2), "utf8");
 }
+
+// --- D02/D04: parent visibility chain & engine downgrade isolation ---
+const hiddenParentProj = baseProject();
+hiddenParentProj.scene.objects.push(
+  {
+    id: "group-hidden",
+    name: "Hidden Parent",
+    parent: null,
+    visible: false,
+    locked: false,
+    transform: {
+      translation: { x: 5, y: 0, z: 0 },
+      rotationDeg: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+    kind: { type: "mesh", source: { type: "primitive", primitive: { type: "cube", size: 1 } }, material: { baseColor: [0.5, 0.5, 0.5], roughness: 0.5, metallic: 0, texture: null } },
+  },
+  {
+    id: "child-gltf",
+    name: "Child GLB",
+    parent: "group-hidden",
+    visible: true,
+    locked: false,
+    transform: {
+      translation: { x: 1, y: 0, z: 0 },
+      rotationDeg: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+    kind: { type: "mesh", source: { type: "gltf", asset: "asset-glb", node: null }, material: { baseColor: [0.5, 0.5, 0.5], roughness: 0.5, metallic: 0, texture: null } },
+  },
+);
+equal(
+  "hidden parent excludes child glTF from required capabilities",
+  deriveRequiredCapabilities(hiddenParentProj, "still", "final").join(","),
+  "render.terrain_still",
+);
+
+const candidateEngine = makeEngine(
+  [
+    "render.terrain_still",
+    "render.keyed_frame",
+    "mesh.camera_projection",
+    "io.write_hdr",
+    "sky.hdri_backdrop",
+    "lighting.ibl_intensity",
+    "frame.in_memory_aov",
+    "frame.terrain_projection",
+    "aov.albedo",
+    "aov.normal",
+    "aov.depth",
+    "denoise.oidn_runtime",
+  ],
+  "fp-candidate-c07",
+);
+const downgradedEngine = makeEngine(["render.terrain_still", "render.keyed_frame"], "fp-old-1531");
+const staleAfterDowngrade = evaluateRenderAdmission(
+  plateProj,
+  downgradedEngine,
+  "still",
+  "final",
+  candidateEngine.identity?.fingerprint,
+);
+equal("downgraded engine rejects stale enqueue fingerprint", staleAfterDowngrade.status, "stale");
+equal(
+  "downgraded engine never inherits positive capability flags",
+  evaluateRenderAdmission(plateProj, downgradedEngine, "still", "final").admitted,
+  false,
+);
+
+// --- D04: sequence cancellation receipt preserves ALL previously published frames ---
+const seqFrame1PartialReceipt = {
+  contractVersion: "1.0.0",
+  messageType: "job_receipt" as const,
+  jobId: sequence.id,
+  requestId: `${sequence.id}:frame-1`,
+  sessionId: 1,
+  revision: 1,
+  sequence: 1,
+  kind: "keyed-frame" as const,
+  engineIdentity: {
+    pythonExecutable: "python",
+    packageVersion: "1.53.1",
+    forge3dFile: "forge3d/__init__.py",
+    nativeExtensionPath: "_forge3d.pyd",
+    nativeExtensionSha256: "a".repeat(64),
+    adapter: "RTX 3070",
+    backend: "Vulkan",
+    contractVersion: "1.0.0",
+  },
+  requiredCapabilities: ["render.keyed_frame"],
+  expectedFiles: ["/r/frame_0001.png", "/r/frame_0001_albedo.png"],
+  publishedFiles: ["/r/frame_0001_albedo.png"],
+  status: "partial" as const,
+  error: {
+    code: "cancelled",
+    message: "Render cancelled during publication",
+    retryable: true,
+  },
+};
+const seqCancelPatch = renderJobFailure(
+  {
+    ...sequence,
+    status: "running",
+    outputFiles: ["/r/frame_0000.png", "/r/frame_0000_albedo.png"],
+  },
+  1,
+  true,
+  {
+    code: "cancelled",
+    status: "partial",
+    message: "Render cancelled during publication",
+    outputFiles: ["/r/frame_0001_albedo.png"],
+    receipt: seqFrame1PartialReceipt,
+  },
+);
+equal(
+  "sequence cancel patch retains earlier + partial outputs",
+  seqCancelPatch.outputFiles?.join(","),
+  "/r/frame_0000.png,/r/frame_0000_albedo.png,/r/frame_0001_albedo.png",
+);
+equal(
+  "sequence cancel receipt includes ALL previously published frames + partial output",
+  seqCancelPatch.receipt?.publishedFiles.join(","),
+  "/r/frame_0000.png,/r/frame_0000_albedo.png,/r/frame_0001_albedo.png",
+);
+equal(
+  "sequence cancel receipt marks status partial when files were published",
+  seqCancelPatch.receipt?.status,
+  "partial",
+);
+// Between-frame cancellation via mergeJobReceipt also preserves all prior frames
+const betweenFramesReceipt = mergeJobReceipt(
+  { ...seqFrame1PartialReceipt, publishedFiles: ["/r/frame_0000.png"], status: "ok", error: undefined },
+  ["/r/frame_0000.png", "/r/frame_0001.png"],
+  "partial",
+  { code: "cancelled", message: "Export stopped at frame 2 of 10", retryable: true },
+);
+equal(
+  "between-frame mergeJobReceipt retains every published frame",
+  betweenFramesReceipt?.publishedFiles.join(","),
+  "/r/frame_0000.png,/r/frame_0001.png",
+);
+equal("between-frame mergeJobReceipt status", betweenFramesReceipt?.status, "partial");
+equal("between-frame mergeJobReceipt error code", betweenFramesReceipt?.error?.code, "cancelled");
 
 if (failures > 0) {
   throw new Error(`${failures} renderQueue assertion(s) failed`);
