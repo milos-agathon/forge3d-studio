@@ -8,6 +8,7 @@ import json
 import platform
 import socket
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,9 +22,16 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_step(python_exe: Path, script: Path, args: list[str]) -> tuple[dict[str, Any], str, int, str, str]:
+def elapsed_between_iso(start_iso: str, end_iso: str) -> float:
+    dt_start = datetime.fromisoformat(start_iso)
+    dt_end = datetime.fromisoformat(end_iso)
+    return round((dt_end - dt_start).total_seconds(), 3)
+
+
+def run_step(python_exe: Path, script: Path, args: list[str]) -> tuple[dict[str, Any], str, int, str, str, float]:
     cmd = [str(python_exe), str(script), *args]
     started = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
@@ -32,11 +40,12 @@ def run_step(python_exe: Path, script: Path, args: list[str]) -> tuple[dict[str,
         check=False,
     )
     finished = datetime.now(timezone.utc).isoformat()
+    elapsed = round(time.perf_counter() - t0, 3)
     if proc.returncode != 0:
         raise RuntimeError(
             f"{script.name} exited with {proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
-    return json.loads(proc.stdout), " ".join(cmd), proc.returncode, started, finished
+    return json.loads(proc.stdout), " ".join(cmd), proc.returncode, started, finished, elapsed
 
 
 def build_evidence_ledger(
@@ -54,6 +63,26 @@ def build_evidence_ledger(
     a03_df = json.loads((run_dir / "A03/per-case-diffs.json").read_text(encoding="utf-8"))
     a03_fx = json.loads((run_dir / "A03/fixture-hashes.json").read_text(encoding="utf-8"))
     a04_cf = json.loads((run_dir / "A04/conformance-comparison.json").read_text(encoding="utf-8"))
+
+    # Verify A01 engine snapshots materialized & verified ALL Git LFS objects (0 unresolved pointers)
+    ctrl_snap = a01_td["engineFullSnapshots"]["controlPin98040910"]
+    up_snap = a01_td["engineFullSnapshots"]["upstreamBaseV1531"]
+    ctrl_lfs_manifest = a01_in["engine"].get("lfsObjects", {}).get("controlPin98040910", {})
+    up_lfs_manifest = a01_in["engine"].get("lfsObjects", {}).get("upstreamBaseV1531", {})
+    for label, snap, lfs_map in [
+        ("controlPin98040910", ctrl_snap, ctrl_lfs_manifest),
+        ("upstreamBaseV1531", up_snap, up_lfs_manifest),
+    ]:
+        if (
+            not snap.get("zeroUnexpectedChanges")
+            or not snap.get("allLfsObjectsMaterializedAndVerified")
+            or snap.get("unresolvedLfsPointersSnap1", -1) != 0
+            or snap.get("unresolvedLfsPointersSnap2", -1) != 0
+            or snap.get("lfsObjectCount", 0) == 0
+            or len(lfs_map) != snap.get("lfsObjectCount")
+            or not all(v.get("matchesOid") is True and v.get("isPointer") is False for v in lfs_map.values())
+        ):
+            raise RuntimeError(f"A01 engine LFS verification failed for {label}: {snap}")
 
     # Verify A04 recorded artifact digests match live files (no stale digests)
     artifact_paths = {
@@ -77,9 +106,11 @@ def build_evidence_ledger(
         "studioSourceFingerprint": a01_in["studio"]["sourceFingerprint"],
         "studioTreeDigest": a01_in["studio"]["treeDigest"],
         "engineControlCommit": a01_in["engine"]["controlCommit"],
-        "engineControlFullTreeDigest": a01_td["engineFullSnapshots"]["controlPin98040910"]["fullTreeDigestSnap1"],
+        "engineControlFullTreeDigest": ctrl_snap["fullTreeDigestSnap1"],
+        "engineControlLfsCount": ctrl_snap["lfsObjectCount"],
         "engineUpstreamCommit": a01_in["engine"]["intendedUpstreamBaseCommit"],
-        "engineUpstreamFullTreeDigest": a01_td["engineFullSnapshots"]["upstreamBaseV1531"]["fullTreeDigestSnap1"],
+        "engineUpstreamFullTreeDigest": up_snap["fullTreeDigestSnap1"],
+        "engineUpstreamLfsCount": up_snap["lfsObjectCount"],
         "controlWheelSha256": a01_in["wheels"]["control_1_49_0"]["sha256"],
         "public1490WheelSha256": a01_in["wheels"]["public_1_49_0"]["sha256"],
         "public1531WheelSha256": a01_in["wheels"]["public_1_53_1"]["sha256"],
@@ -98,6 +129,13 @@ def build_evidence_ledger(
         "worktree": str(wt),
     }
 
+    ctrl_pytest = a03_df["pairedPytest"]["control"]
+    pub_pytest = a03_df["pairedPytest"]["public1531"]
+    pos_ctrl = a03_df["positiveControls"]["control"]
+    pos_pub = a03_df["positiveControls"]["public1531"]
+    rep_ctrl = a03_df["isolatedReplaySummaries"]["control"]
+    rep_pub = a03_df["isolatedReplaySummaries"]["public1531"]
+
     records: list[dict[str, Any]] = [
         {
             "testId": "A01::freeze_dual_snapshots_shell_and_tamper_gates",
@@ -106,15 +144,16 @@ def build_evidence_ledger(
             "inputDigests": base_inputs,
             "command": step_meta["A01"]["command"],
             "exitCode": step_meta["A01"]["exitCode"],
-            "expectedOutcome": "Immutable manifest created; Studio + Engine full dual snapshots match identically; Candidate F & G NSIS marker verified; 1-byte source & LFS pointer tampers fail pre-compilation and revert cleanly; existing worktrees untouched.",
+            "expectedOutcome": "Immutable manifest created; Studio + Engine full dual snapshots match identically with 100% materialized verified Git LFS objects (0 unresolved pointers); Candidate F & G NSIS marker verified; 1-byte source & LFS pointer tampers fail pre-compilation and revert cleanly; existing worktrees untouched.",
             "actualOutcome": (
                 f"PASS: Studio dual snapshot zeroUnexpectedChanges={a01_td['studioZeroUnexpectedChanges']}, "
-                f"Engine control ({a01_td['engineFullSnapshots']['controlPin98040910']['fileCountSnap1']} files) & "
-                f"upstream ({a01_td['engineFullSnapshots']['upstreamBaseV1531']['fileCountSnap1']} files) zeroUnexpectedChanges=True, "
+                f"Engine control ({ctrl_snap['fileCountSnap1']} files, {ctrl_snap['lfsObjectCount']} LFS objects, 0 unresolved pointers) & "
+                f"upstream ({up_snap['fileCountSnap1']} files, {up_snap['lfsObjectCount']} LFS objects, 0 unresolved pointers) zeroUnexpectedChanges=True, "
                 f"Candidate F/G shell checks ok, both tamper checks failed pre-compilation."
             ),
             "startedAtUtc": step_meta["A01"]["startedAtUtc"],
             "completedAtUtc": step_meta["A01"]["completedAtUtc"],
+            "elapsedSeconds": step_meta["A01"]["elapsedSeconds"],
             "outputPaths": [
                 str(run_dir / "A01/inputs.json"),
                 str(run_dir / "A01/tree-digests.json"),
@@ -144,6 +183,7 @@ def build_evidence_ledger(
             ),
             "startedAtUtc": step_meta["A02"]["startedAtUtc"],
             "completedAtUtc": step_meta["A02"]["completedAtUtc"],
+            "elapsedSeconds": step_meta["A02"]["elapsedSeconds"],
             "outputPaths": [
                 str(run_dir / "A02/identities.json"),
                 str(run_dir / "A02/module-comparison.json"),
@@ -157,12 +197,18 @@ def build_evidence_ledger(
             "taskId": "A03",
             "request": {"lane": "control-98040910", "nodeCount": 7},
             "inputDigests": {**base_inputs, "fixtures": {k: v["sha256"] for k, v in a03_fx.items()}},
-            "command": a03_df["pairedPytest"]["control"]["command"],
-            "exitCode": a03_df["pairedPytest"]["control"]["exitCode"],
+            "command": ctrl_pytest["command"],
+            "exitCode": ctrl_pytest["exitCode"],
             "expectedOutcome": "7 passed, 0 failed, 0 errors, 0 skipped",
-            "actualOutcome": f"{a03_df['pairedPytest']['control']['passed']} passed, {a03_df['pairedPytest']['control']['failures']} failed, {a03_df['pairedPytest']['control']['errors']} errors, {a03_df['pairedPytest']['control']['skipped']} skipped",
-            "startedAtUtc": step_meta["A03"]["startedAtUtc"],
-            "completedAtUtc": step_meta["A03"]["completedAtUtc"],
+            "actualOutcome": (
+                f"{ctrl_pytest['passed']} passed, {ctrl_pytest['failures']} failed, "
+                f"{ctrl_pytest['errors']} errors, {ctrl_pytest['skipped']} skipped "
+                f"(junitSuiteTime={ctrl_pytest['junitSuiteTimeSeconds']}s, wall={ctrl_pytest['elapsedSeconds']}s)"
+            ),
+            "startedAtUtc": ctrl_pytest["startedAtUtc"],
+            "completedAtUtc": ctrl_pytest["completedAtUtc"],
+            "elapsedSeconds": ctrl_pytest["elapsedSeconds"],
+            "junitSuiteTimeSeconds": ctrl_pytest["junitSuiteTimeSeconds"],
             "outputPaths": [
                 str(run_dir / "A03/junit-control-98040910.xml"),
                 str(run_dir / "A03/pytest-control-98040910.log"),
@@ -175,12 +221,18 @@ def build_evidence_ledger(
             "taskId": "A03",
             "request": {"lane": "public-1.53.1", "nodeCount": 7},
             "inputDigests": {**base_inputs, "fixtures": {k: v["sha256"] for k, v in a03_fx.items()}},
-            "command": a03_df["pairedPytest"]["public1531"]["command"],
-            "exitCode": a03_df["pairedPytest"]["public1531"]["exitCode"],
+            "command": pub_pytest["command"],
+            "exitCode": pub_pytest["exitCode"],
             "expectedOutcome": "0 passed, 7 failed in recorded categories, 0 errors, 0 skipped (unguarded baseline reproduction)",
-            "actualOutcome": f"{a03_df['pairedPytest']['public1531']['passed']} passed, {a03_df['pairedPytest']['public1531']['failures']} failed, {a03_df['pairedPytest']['public1531']['errors']} errors, {a03_df['pairedPytest']['public1531']['skipped']} skipped (7/7 categories matched)",
-            "startedAtUtc": step_meta["A03"]["startedAtUtc"],
-            "completedAtUtc": step_meta["A03"]["completedAtUtc"],
+            "actualOutcome": (
+                f"{pub_pytest['passed']} passed, {pub_pytest['failures']} failed, "
+                f"{pub_pytest['errors']} errors, {pub_pytest['skipped']} skipped "
+                f"(7/7 categories matched; junitSuiteTime={pub_pytest['junitSuiteTimeSeconds']}s, wall={pub_pytest['elapsedSeconds']}s)"
+            ),
+            "startedAtUtc": pub_pytest["startedAtUtc"],
+            "completedAtUtc": pub_pytest["completedAtUtc"],
+            "elapsedSeconds": pub_pytest["elapsedSeconds"],
+            "junitSuiteTimeSeconds": pub_pytest["junitSuiteTimeSeconds"],
             "outputPaths": [
                 str(run_dir / "A03/junit-public-1.53.1.xml"),
                 str(run_dir / "A03/pytest-public-1.53.1.log"),
@@ -194,17 +246,30 @@ def build_evidence_ledger(
             "request": {"scenes": ["swiss", "bryce"], "dimensions": [320, 240], "lanes": ["control-98040910", "public-1.53.1"]},
             "inputDigests": {
                 **base_inputs,
-                "controlSwissPng": a03_df["positiveControls"]["control"]["scenes"]["swiss"]["pngSha256Before"],
-                "controlBrycePng": a03_df["positiveControls"]["control"]["scenes"]["bryce"]["pngSha256Before"],
-                "publicSwissPng": a03_df["positiveControls"]["public1531"]["scenes"]["swiss"]["pngSha256Before"],
-                "publicBrycePng": a03_df["positiveControls"]["public1531"]["scenes"]["bryce"]["pngSha256Before"],
+                "controlSwissPng": pos_ctrl["scenes"]["swiss"]["pngSha256Before"],
+                "controlBrycePng": pos_ctrl["scenes"]["bryce"]["pngSha256Before"],
+                "publicSwissPng": pos_pub["scenes"]["swiss"]["pngSha256Before"],
+                "publicBrycePng": pos_pub["scenes"]["bryce"]["pngSha256Before"],
             },
-            "command": a03_df["positiveControls"]["control"]["command"] + " && " + a03_df["positiveControls"]["public1531"]["command"],
+            "command": pos_ctrl["command"] + " && " + pos_pub["command"],
             "exitCode": 0,
             "expectedOutcome": "Real extracted Studio shell exports 320x240 RGB Swiss & Bryce stills + matching full JSON sidecars on both lanes, then refuses collision on retry preserving all 4 file hashes per lane.",
             "actualOutcome": "PASS: Both lanes exported via real forge3d-studio-shell.exe render_still, passed all 18 full-sidecar & RGB assertions, and refused collision with 4/4 unchanged file hashes per lane.",
-            "startedAtUtc": step_meta["A03"]["startedAtUtc"],
-            "completedAtUtc": step_meta["A03"]["completedAtUtc"],
+            "startedAtUtc": pos_ctrl["startedAtUtc"],
+            "completedAtUtc": pos_pub["completedAtUtc"],
+            "elapsedSeconds": elapsed_between_iso(pos_ctrl["startedAtUtc"], pos_pub["completedAtUtc"]),
+            "laneTimings": {
+                "control-98040910": {
+                    "startedAtUtc": pos_ctrl["startedAtUtc"],
+                    "completedAtUtc": pos_ctrl["completedAtUtc"],
+                    "elapsedSeconds": pos_ctrl["elapsedSeconds"],
+                },
+                "public-1.53.1": {
+                    "startedAtUtc": pos_pub["startedAtUtc"],
+                    "completedAtUtc": pos_pub["completedAtUtc"],
+                    "elapsedSeconds": pos_pub["elapsedSeconds"],
+                },
+            },
             "outputPaths": [
                 str(run_dir / "A03/positive-controls/control-98040910/positive-controls.json"),
                 str(run_dir / "A03/positive-controls/public-1.53.1/positive-controls.json"),
@@ -221,11 +286,24 @@ def build_evidence_ledger(
             "exitCode": step_meta["A03"]["exitCode"],
             "expectedOutcome": "Control passes all 5 replays; public 1.53.1 reproduces meshRendered=0, IBL delta=0, depth/denoise/plate failures; leftover temp EXRs inventoried on both lanes.",
             "actualOutcome": (
-                f"PASS: control={a03_df['isolatedReplaySummaries']['control']}, "
-                f"public1531={a03_df['isolatedReplaySummaries']['public1531']}."
+                f"PASS: control={rep_ctrl}, "
+                f"public1531={rep_pub}."
             ),
-            "startedAtUtc": step_meta["A03"]["startedAtUtc"],
-            "completedAtUtc": step_meta["A03"]["completedAtUtc"],
+            "startedAtUtc": rep_ctrl["startedAtUtc"],
+            "completedAtUtc": rep_pub["completedAtUtc"],
+            "elapsedSeconds": elapsed_between_iso(rep_ctrl["startedAtUtc"], rep_pub["completedAtUtc"]),
+            "laneTimings": {
+                "control-98040910": {
+                    "startedAtUtc": rep_ctrl["startedAtUtc"],
+                    "completedAtUtc": rep_ctrl["completedAtUtc"],
+                    "elapsedSeconds": rep_ctrl["elapsedSeconds"],
+                },
+                "public-1.53.1": {
+                    "startedAtUtc": rep_pub["startedAtUtc"],
+                    "completedAtUtc": rep_pub["completedAtUtc"],
+                    "elapsedSeconds": rep_pub["elapsedSeconds"],
+                },
+            },
             "outputPaths": [
                 str(run_dir / "A03/isolated-replays/control-98040910/probe-report.json"),
                 str(run_dir / "A03/isolated-replays/public-1.53.1/probe-report.json"),
@@ -245,6 +323,7 @@ def build_evidence_ledger(
             "actualOutcome": f"PASS: {a04_cf['summary']['totalFixtures']} fixtures ({a04_cf['summary']['validFixtures']} valid, {a04_cf['summary']['malformedFixtures']} malformed), readerDisagreements={a04_cf['summary']['readerDisagreements']}.",
             "startedAtUtc": step_meta["A04"]["startedAtUtc"],
             "completedAtUtc": step_meta["A04"]["completedAtUtc"],
+            "elapsedSeconds": step_meta["A04"]["elapsedSeconds"],
             "outputPaths": [
                 str(run_dir / "A04/conformance-comparison.json"),
                 str(wt / "contracts/renderer-contract/v1/schema.json"),
@@ -256,6 +335,22 @@ def build_evidence_ledger(
         },
     ]
 
+    # Enforce strict timestamp & JUnit duration consistency on every ledger record
+    for rec in records:
+        dt_start = datetime.fromisoformat(rec["startedAtUtc"])
+        dt_end = datetime.fromisoformat(rec["completedAtUtc"])
+        if dt_end <= dt_start or rec["elapsedSeconds"] <= 0.0:
+            raise RuntimeError(
+                f"Invalid execution timestamps on ledger record {rec['testId']}: "
+                f"started={rec['startedAtUtc']}, completed={rec['completedAtUtc']}, elapsed={rec['elapsedSeconds']}"
+            )
+        if "junitSuiteTimeSeconds" in rec:
+            if rec["elapsedSeconds"] + 0.5 < rec["junitSuiteTimeSeconds"]:
+                raise RuntimeError(
+                    f"Ledger wall time ({rec['elapsedSeconds']}s) is shorter than JUnit suite time "
+                    f"({rec['junitSuiteTimeSeconds']}s) for {rec['testId']}"
+                )
+
     return {
         "schemaVersion": "1.0.0",
         "phase": "A",
@@ -265,6 +360,9 @@ def build_evidence_ledger(
         "host": host_meta,
         "runner": runner_meta,
         "reviewer": reviewer,
+        "startedAtUtc": step_meta["A01"]["startedAtUtc"],
+        "completedAtUtc": step_meta["A04"]["completedAtUtc"],
+        "elapsedSeconds": elapsed_between_iso(step_meta["A01"]["startedAtUtc"], step_meta["A04"]["completedAtUtc"]),
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "staleArtifactDigests": stale,
         "records": records,
@@ -282,6 +380,9 @@ def main() -> int:
     parser.add_argument("--run-id", default="run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     parser.add_argument("--reviewer", default="Antigravity (Phase A automated verification; pending human release sign-off)")
     args = parser.parse_args()
+
+    run_started_utc = datetime.now(timezone.utc).isoformat()
+    run_t0 = time.perf_counter()
 
     wt = args.worktree.resolve()
     studio_repo = args.studio_repo.resolve()
@@ -304,7 +405,7 @@ def main() -> int:
 
     step_meta: dict[str, dict[str, Any]] = {}
 
-    a01, cmd, rc, st, en = run_step(
+    a01, cmd, rc, st, en, el = run_step(
         python_exe,
         scripts_dir / "a01_freeze.py",
         [
@@ -315,9 +416,9 @@ def main() -> int:
             "--snapshot-dir", str(snap_dir),
         ],
     )
-    step_meta["A01"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en}
+    step_meta["A01"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en, "elapsedSeconds": el}
 
-    a02, cmd, rc, st, en = run_step(
+    a02, cmd, rc, st, en, el = run_step(
         python_exe,
         scripts_dir / "a02_identity.py",
         [
@@ -329,9 +430,9 @@ def main() -> int:
             "--out-dir", str(run_dir / "A02"),
         ],
     )
-    step_meta["A02"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en}
+    step_meta["A02"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en, "elapsedSeconds": el}
 
-    a03, cmd, rc, st, en = run_step(
+    a03, cmd, rc, st, en, el = run_step(
         python_exe,
         scripts_dir / "a03_baseline.py",
         [
@@ -343,9 +444,9 @@ def main() -> int:
             "--out-dir", str(run_dir / "A03"),
         ],
     )
-    step_meta["A03"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en}
+    step_meta["A03"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en, "elapsedSeconds": el}
 
-    a04, cmd, rc, st, en = run_step(
+    a04, cmd, rc, st, en, el = run_step(
         python_exe,
         scripts_dir / "a04_conformance.py",
         [
@@ -354,16 +455,21 @@ def main() -> int:
             "--out-dir", str(run_dir / "A04"),
         ],
     )
-    step_meta["A04"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en}
+    step_meta["A04"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en, "elapsedSeconds": el}
 
     ledger = build_evidence_ledger(args.run_id, args.reviewer, wt, run_dir, step_meta)
     (run_dir / "evidence-ledger.json").write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+    run_completed_utc = datetime.now(timezone.utc).isoformat()
+    run_elapsed = round(time.perf_counter() - run_t0, 3)
 
     summary = {
         "phase": "A",
         "runId": args.run_id,
         "reviewer": args.reviewer,
-        "completedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "startedAtUtc": run_started_utc,
+        "completedAtUtc": run_completed_utc,
+        "elapsedSeconds": run_elapsed,
         "allPassed": all(step["ok"] for step in (a01, a02, a03, a04)),
         "ledgerPath": str(run_dir / "evidence-ledger.json"),
         "A01": a01,

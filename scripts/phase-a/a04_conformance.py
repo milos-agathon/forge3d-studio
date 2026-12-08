@@ -19,6 +19,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -643,6 +644,9 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
+
     wt = args.worktree.resolve()
     py_exe = args.python_exe.resolve()
     out_dir = args.out_dir.resolve()
@@ -704,10 +708,16 @@ def main() -> int:
     if mismatches:
         raise RuntimeError(f"Dual schema reader conformance failures ({len(mismatches)}):\n" + json.dumps(mismatches, indent=2))
 
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
+
     comparison = {
         "schemaVersion": "1.0.0",
         "taskId": "A04",
-        "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
+        "generatedAtUtc": completed_at_utc,
         "contractVersion": json.loads((contract_dir / "contract-version.json").read_text(encoding="utf-8")),
         "artifactDigests": {
             "contractVersionJson": hashlib.sha256((contract_dir / "contract-version.json").read_bytes()).hexdigest(),
@@ -740,6 +750,9 @@ def main() -> int:
     print(json.dumps({
         "task": "A04",
         "ok": True,
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
         "totalFixtures": len(all_keys),
         "validFixtures": valid_count,
         "malformedFixtures": malformed_count,

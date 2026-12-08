@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -565,16 +566,39 @@ def archive_engine_commit_modules(engine_repo: Path, commit: str) -> dict[str, d
     return result
 
 
+def parse_lfs_pointer_bytes(data: bytes) -> tuple[str, int] | None:
+    if len(data) > 1024 or not data.startswith(LFS_POINTER_PREFIX):
+        return None
+    oid: str | None = None
+    size: int | None = None
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("oid sha256:"):
+            oid = line.split("oid sha256:", 1)[1].strip()
+        elif line.startswith("size "):
+            size = int(line.split("size ", 1)[1].strip())
+    if oid and len(oid) == 64 and size is not None:
+        return oid, size
+    return None
+
+
+def resolve_local_lfs_object(repo: Path, oid: str) -> Path:
+    obj_path = repo / ".git" / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+    if not obj_path.is_file():
+        raise RuntimeError(f"Missing local Git LFS object for oid {oid} in {repo / '.git/lfs/objects'}")
+    return obj_path
+
+
 def restore_and_verify_full_engine_snapshots(
     engine_repo: Path,
     commit: str,
     snap_root: Path,
     label: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Restore the COMPLETE engine repository at `commit` twice independently via
-    `git archive` (local-only, bypassing LFS network smudge and disabling autocrlf
-    so extracted bytes match canonical Git blobs), hash every file in both
-    restorations, and require zero unexpected changes."""
+    `git archive` (disabling autocrlf and remote LFS smudge) and materialize EVERY
+    Git LFS pointer directly from the local `.git/lfs/objects` cache, verifying
+    each materialized LFS object's byte length and SHA-256 against its OID, and
+    requiring zero unresolved LFS pointers and zero unexpected changes."""
     no_lfs = [
         "-c", "core.autocrlf=false",
         "-c", "filter.lfs.smudge=",
@@ -582,47 +606,59 @@ def restore_and_verify_full_engine_snapshots(
         "-c", "filter.lfs.required=false",
     ]
     dir1 = snap_root / f"engine-{label}-snap-1"
+    dir2 = snap_root / f"engine-{label}-snap-2"
 
-    def _restore_to_disk_and_hash(dest: Path) -> tuple[str, dict[str, str], int]:
+    def _restore_to_disk_and_hash(dest: Path) -> tuple[str, dict[str, str], dict[str, dict[str, Any]], int, int]:
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir(parents=True, exist_ok=True)
         tar_bytes = git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", commit)
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             tf.extractall(dest, filter="data")
-        file_hashes: dict[str, str] = {}
-        total_bytes = 0
-        for p in sorted(dest.rglob("*")):
-            if p.is_file():
-                rel = p.relative_to(dest).as_posix()
-                file_hashes[rel] = sha256_file(p)
-                total_bytes += p.stat().st_size
-        tree_digest = sha256_bytes(
-            json.dumps(file_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        )
-        return tree_digest, file_hashes, total_bytes
 
-    def _restore_second_archive_and_hash() -> tuple[str, dict[str, str], int]:
-        tar_bytes = git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", commit)
         file_hashes: dict[str, str] = {}
+        lfs_manifest: dict[str, dict[str, Any]] = {}
         total_bytes = 0
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-            for member in tf.getmembers():
-                if member.isfile():
-                    extracted = tf.extractfile(member)
-                    assert extracted is not None
-                    data = extracted.read()
-                    rel = Path(member.name).as_posix()
-                    file_hashes[rel] = sha256_bytes(data)
-                    total_bytes += len(data)
+        unresolved_pointers = 0
+
+        for p in sorted(dest.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(dest).as_posix()
+            if p.stat().st_size <= 1024:
+                parsed = parse_lfs_pointer_bytes(p.read_bytes())
+                if parsed is not None:
+                    oid, expected_size = parsed
+                    local_obj = resolve_local_lfs_object(engine_repo, oid)
+                    shutil.copyfile(local_obj, p)
+                    actual_size = p.stat().st_size
+                    actual_sha = sha256_file(p)
+                    still_pointer = is_lfs_pointer(p)
+                    if still_pointer or actual_size != expected_size or actual_sha != oid:
+                        unresolved_pointers += 1
+                    lfs_manifest[rel] = {
+                        "oid": oid,
+                        "expectedBytes": expected_size,
+                        "bytes": actual_size,
+                        "sha256": actual_sha,
+                        "materializedFrom": str(local_obj),
+                        "isPointer": still_pointer,
+                        "matchesOid": (not still_pointer and actual_size == expected_size and actual_sha == oid),
+                    }
+                    file_hashes[rel] = actual_sha
+                    total_bytes += actual_size
+                    continue
+            file_hashes[rel] = sha256_file(p)
+            total_bytes += p.stat().st_size
+
         tree_digest = sha256_bytes(
             json.dumps(file_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
         )
-        return tree_digest, file_hashes, total_bytes
+        return tree_digest, file_hashes, dict(sorted(lfs_manifest.items())), total_bytes, unresolved_pointers
 
     try:
-        digest1, map1, bytes1 = _restore_to_disk_and_hash(dir1)
-        digest2, map2, bytes2 = _restore_second_archive_and_hash()
+        digest1, map1, lfs_manifest_1, bytes1, unresolved1 = _restore_to_disk_and_hash(dir1)
+        digest2, map2, lfs_manifest_2, bytes2, unresolved2 = _restore_to_disk_and_hash(dir2)
         mismatched = sorted(
             k for k in (set(map1) | set(map2)) if map1.get(k) != map2.get(k)
         )
@@ -635,12 +671,23 @@ def restore_and_verify_full_engine_snapshots(
             m in map1 and m in map2 and map1[m] == map2[m]
             for m in ENGINE_PIN_MODULES
         )
-        return {
+        all_lfs_verified = (
+            len(lfs_manifest_1) > 0
+            and lfs_manifest_1 == lfs_manifest_2
+            and unresolved1 == 0
+            and unresolved2 == 0
+            and all(entry["matchesOid"] for entry in lfs_manifest_1.values())
+        )
+        summary = {
             "commit": commit,
             "fileCountSnap1": len(map1),
             "fileCountSnap2": len(map2),
             "totalBytesSnap1": bytes1,
             "totalBytesSnap2": bytes2,
+            "lfsObjectCount": len(lfs_manifest_1),
+            "unresolvedLfsPointersSnap1": unresolved1,
+            "unresolvedLfsPointersSnap2": unresolved2,
+            "allLfsObjectsMaterializedAndVerified": all_lfs_verified,
             "fullTreeDigestSnap1": digest1,
             "fullTreeDigestSnap2": digest2,
             "cargoLockSha256": expected_cargo_lock,
@@ -654,10 +701,13 @@ def restore_and_verify_full_engine_snapshots(
                 and len(mismatched) == 0
                 and cargo_lock_matches
                 and key_modules_present
+                and all_lfs_verified
             ),
         }
+        return summary, lfs_manifest_1
     finally:
         shutil.rmtree(dir1, ignore_errors=True)
+        shutil.rmtree(dir2, ignore_errors=True)
 
 
 def main() -> int:
@@ -668,6 +718,9 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--snapshot-dir", type=Path, required=True)
     args = parser.parse_args()
+
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -859,13 +912,18 @@ def main() -> int:
     verify_b = verify_tree_against_manifest(snap_b, manifest)
 
     # Also independently restore and verify the COMPLETE engine snapshots twice
-    # for both the pinned control commit (98040910) and intended upstream base (v1.53.1).
-    engine_control_snaps = restore_and_verify_full_engine_snapshots(
+    # for both the pinned control commit (98040910) and intended upstream base (v1.53.1),
+    # materializing every Git LFS object from the local LFS cache.
+    engine_control_snaps, engine_control_lfs = restore_and_verify_full_engine_snapshots(
         engine_repo, ENGINE_CONTROL_COMMIT, snap_root, "control-98040910"
     )
-    engine_upstream_snaps = restore_and_verify_full_engine_snapshots(
+    engine_upstream_snaps, engine_upstream_lfs = restore_and_verify_full_engine_snapshots(
         engine_repo, ENGINE_UPSTREAM_COMMIT, snap_root, "upstream-v1531"
     )
+    manifest["engine"]["lfsObjects"] = {
+        "controlPin98040910": engine_control_lfs,
+        "upstreamBaseV1531": engine_upstream_lfs,
+    }
     manifest["engine"]["fullSnapshotVerification"] = {
         "controlPin98040910": engine_control_snaps,
         "upstreamBaseV1531": engine_upstream_snaps,
@@ -999,6 +1057,11 @@ def main() -> int:
     }
     if not all(worktree_preservation.values()):
         raise RuntimeError(f"Live worktree unexpectedly mutated: {worktree_preservation}")
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
+    manifest["startedAtUtc"] = started_at_utc
+    manifest["completedAtUtc"] = completed_at_utc
+    manifest["elapsedSeconds"] = elapsed_seconds
     manifest["existingWorktreePreservation"] = worktree_preservation
 
     # Write retained evidence artifacts
@@ -1024,12 +1087,19 @@ def main() -> int:
     print(json.dumps({
         "task": "A01",
         "ok": True,
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
         "studioHead": studio_head,
         "studioSourceFingerprint": source_fingerprint,
         "studioTreeDigest": tree_digest,
         "engineLiveHead": engine_head,
         "engineControlCommit": ENGINE_CONTROL_COMMIT,
+        "engineControlLfsCount": len(engine_control_lfs),
+        "engineControlUnresolvedLfs": engine_control_snaps["unresolvedLfsPointersSnap1"],
         "engineUpstreamCommit": ENGINE_UPSTREAM_COMMIT,
+        "engineUpstreamLfsCount": len(engine_upstream_lfs),
+        "engineUpstreamUnresolvedLfs": engine_upstream_snaps["unresolvedLfsPointersSnap1"],
         "dualSnapshotZeroChanges": tree_digests["zeroUnexpectedChanges"],
         "candidateFShellOk": shell_checks["candidateF"]["ok"],
         "candidateGShellOk": shell_checks["candidateG"]["ok"],

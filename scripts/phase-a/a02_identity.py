@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -428,6 +429,9 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
+
     out_dir: Path = args.out_dir.resolve()
     logs_dir = out_dir / "isolated-import-logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -744,10 +748,16 @@ def main() -> int:
         if not swapped_rejected:
             raise RuntimeError("Swapped native extension negative test was NOT rejected by lane guard!")
 
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
+
     identities = {
         "schemaVersion": "1.0.0",
         "taskId": "A02",
-        "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
+        "generatedAtUtc": completed_at_utc,
         "sharedInterpreterVerified": same_interpreter,
         "neutralSandboxParent": str(neutral_parent),
         "interpreter": {
@@ -798,6 +808,9 @@ def main() -> int:
     print(json.dumps({
         "task": "A02",
         "ok": True,
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
         "sharedInterpreterVerified": same_interpreter,
         "controlLaneAccepted": control_probe["laneAccepted"],
         "controlEngineCheckVerdict": control_engine_check["verdictLine"],

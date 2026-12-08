@@ -30,6 +30,7 @@ import math
 import os
 import shutil
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -338,12 +339,15 @@ def parse_junit(junit_path: Path) -> dict[str, Any]:
     root = tree.getroot()
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
     cases: list[dict[str, Any]] = []
-    totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    totals: dict[str, Any] = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "junitSuiteTimeSeconds": 0.0}
     for suite in suites:
         totals["tests"] += int(suite.attrib.get("tests", 0))
         totals["failures"] += int(suite.attrib.get("failures", 0))
         totals["errors"] += int(suite.attrib.get("errors", 0))
         totals["skipped"] += int(suite.attrib.get("skipped", 0))
+        totals["junitSuiteTimeSeconds"] = round(
+            totals["junitSuiteTimeSeconds"] + float(suite.attrib.get("time", 0.0)), 3
+        )
         for tc in suite.findall("testcase"):
             failure = tc.find("failure")
             error = tc.find("error")
@@ -367,6 +371,7 @@ def parse_junit(junit_path: Path) -> dict[str, Any]:
                 "detail": detail,
             })
     totals["passed"] = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+    totals["junitCaseTimeSumSeconds"] = round(sum(c["time"] for c in cases), 3)
     return {"totals": totals, "cases": cases}
 
 
@@ -394,6 +399,8 @@ def run_paired_pytest(
         f"--junitxml={junit_path}",
         *SEVEN_NODE_IDS,
     ]
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
         cwd=str(snapshot_root),
@@ -403,8 +410,10 @@ def run_paired_pytest(
         text=True,
         timeout=300,
     )
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
     log_path.write_text(
-        f"cmd: {' '.join(cmd)}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
+        f"cmd: {' '.join(cmd)}\nstartedAtUtc: {started_at_utc}\ncompletedAtUtc: {completed_at_utc}\nelapsedSeconds: {elapsed_seconds}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
         encoding="utf-8",
     )
     shutil.rmtree(basetemp, ignore_errors=True)
@@ -413,6 +422,9 @@ def run_paired_pytest(
         "lane": lane_name,
         "command": " ".join(cmd),
         "exitCode": proc.returncode,
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
         "junitXml": str(junit_path.name),
         "logFile": str(log_path.name),
         **parsed,
@@ -550,6 +562,8 @@ def run_studio_positive_controls(
         lane_name,
         str(out_dir),
     ]
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
         cwd=str(worktree_root),
@@ -559,7 +573,7 @@ def run_studio_positive_controls(
         timeout=300,
     )
     log_path.write_text(
-        f"cmd: {' '.join(cmd)}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
+        f"cmd: {' '.join(cmd)}\nstartedAtUtc: {started_at_utc}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
         encoding="utf-8",
     )
     if proc.returncode != 0:
@@ -572,10 +586,15 @@ def run_studio_positive_controls(
         sid: verify_studio_sidecar_and_decode_rgb(sid, raw["scenes"][sid], out_dir)
         for sid in ("swiss", "bryce")
     }
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
     summary = {
         "lane": lane_name,
         "command": " ".join(cmd),
         "exitCode": proc.returncode,
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
         "shellSourcePath": raw["shellSourcePath"],
         "shellSha256": raw["shellSha256"],
         "engineProbeFromStudio": raw["engineProbeFromStudio"],
@@ -592,6 +611,8 @@ def run_worker(
     worker_args: list[str],
     log_path: Path,
 ) -> dict[str, Any]:
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
     proc = subprocess.run(
         [str(python_exe), "-c", script, *worker_args],
         env=make_lane_env(lane_root),
@@ -600,15 +621,21 @@ def run_worker(
         text=True,
         timeout=300,
     )
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
     log_path.write_text(
-        f"exit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
+        f"startedAtUtc: {started_at_utc}\ncompletedAtUtc: {completed_at_utc}\nelapsedSeconds: {elapsed_seconds}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
         encoding="utf-8",
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Worker failed (exit {proc.returncode}), see {log_path}:\n{proc.stderr[-1000:]}")
     for line in reversed(proc.stdout.splitlines()):
         if line.strip().startswith("{"):
-            return json.loads(line.strip())
+            res = json.loads(line.strip())
+            res["startedAtUtc"] = started_at_utc
+            res["completedAtUtc"] = completed_at_utc
+            res["elapsedSeconds"] = elapsed_seconds
+            return res
     raise RuntimeError(f"Worker produced no JSON summary, see {log_path}")
 
 
@@ -621,6 +648,9 @@ def main() -> int:
     parser.add_argument("--lanes-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
+
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
 
     worktree_root = args.worktree.resolve()
     snapshot_root = args.snapshot_root.resolve()
@@ -723,13 +753,33 @@ def main() -> int:
                 "maxChannelSumDelta": int(d.max()),
             }
 
+    completed_at_utc = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = round(time.perf_counter() - t0, 3)
+
     per_case_diffs = {
         "schemaVersion": "1.0.0",
         "taskId": "A03",
-        "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
+        "generatedAtUtc": completed_at_utc,
         "pairedPytest": {
-            "control": {**ctrl_pytest["totals"], "exitCode": ctrl_pytest["exitCode"], "command": ctrl_pytest["command"]},
-            "public1531": {**pub_pytest["totals"], "exitCode": pub_pytest["exitCode"], "command": pub_pytest["command"]},
+            "control": {
+                **ctrl_pytest["totals"],
+                "exitCode": ctrl_pytest["exitCode"],
+                "command": ctrl_pytest["command"],
+                "startedAtUtc": ctrl_pytest["startedAtUtc"],
+                "completedAtUtc": ctrl_pytest["completedAtUtc"],
+                "elapsedSeconds": ctrl_pytest["elapsedSeconds"],
+            },
+            "public1531": {
+                **pub_pytest["totals"],
+                "exitCode": pub_pytest["exitCode"],
+                "command": pub_pytest["command"],
+                "startedAtUtc": pub_pytest["startedAtUtc"],
+                "completedAtUtc": pub_pytest["completedAtUtc"],
+                "elapsedSeconds": pub_pytest["elapsedSeconds"],
+            },
             "public1531FailureCategories": category_checks,
         },
         "positiveControls": {
@@ -751,6 +801,9 @@ def main() -> int:
     print(json.dumps({
         "task": "A03",
         "ok": True,
+        "startedAtUtc": started_at_utc,
+        "completedAtUtc": completed_at_utc,
+        "elapsedSeconds": elapsed_seconds,
         "controlPytest": ct,
         "public1531Pytest": pt,
         "allSevenFailureCategoriesMatched": True,
