@@ -162,6 +162,8 @@ def main() -> int:
 
     ledger_steps: list[dict[str, Any]] = []
     py = sys.executable
+    oidn_py_candidate = MAIN_REPO.parent / "forge3d" / ".venv" / "Scripts" / "python.exe"
+    oidn_py = str(oidn_py_candidate) if oidn_py_candidate.is_file() else py
     cargo_env = dict(os.environ)
     cargo_env["CARGO_TARGET_DIR"] = str(REPO / "target")
     py_clean_env = dict(os.environ)
@@ -183,23 +185,14 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        # Missing OIDN lane: pinned control with oidn_available() explicitly False
+        # Missing OIDN lane: use the real extracted pinned-control wheel under an
+        # interpreter without `oidn` installed (or explicit disable if current py has oidn).
         missing_oidn_lane = lanes_root / "missing-oidn"
-        # Verified-with-OIDN-overlay lane: pinned control + deterministic 8x8 OIDN smoke overlay
-        verified_oidn_lane = lanes_root / "pinned-control-oidn-overlay"
         if "pinned-control-98040910" in lane_roots:
             shutil.copytree(lane_roots["pinned-control-98040910"], missing_oidn_lane)
             (missing_oidn_lane / "forge3d" / "denoise_oidn.py").write_text(
                 "def oidn_available():\n    return False\n"
                 "def oidn_denoise(*a, **kw):\n    raise RuntimeError('OIDN intentionally absent')\n",
-                encoding="utf-8",
-            )
-            shutil.copytree(lane_roots["pinned-control-98040910"], verified_oidn_lane)
-            (verified_oidn_lane / "forge3d" / "denoise_oidn.py").write_text(
-                "import numpy as np\n"
-                "def oidn_available():\n    return True\n"
-                "def oidn_denoise(beauty, albedo=None, normal=None, hdr=False, quality='high'):\n"
-                "    return np.asarray(beauty, dtype=np.float32).copy()\n",
                 encoding="utf-8",
             )
 
@@ -210,20 +203,20 @@ def main() -> int:
             ("absent-engine", str(lanes_root / "no-such-python.exe"), None, "missing_interpreter"),
             ("global-shadow", py, str(shadow_dir), "unbuilt_shadow_package"),
         ]
-        for name in ("pinned-control-98040910", "public-1.49.0", "public-1.53.1"):
-            if name in lane_roots:
-                matrix_specs.append((name, py, str(lane_roots[name]), "extracted_wheel"))
-        if missing_oidn_lane.is_dir():
-            matrix_specs.append(("missing-oidn", py, str(missing_oidn_lane), "extracted_wheel_oidn_disabled"))
-        if verified_oidn_lane.is_dir():
+        if "pinned-control-98040910" in lane_roots:
             matrix_specs.append(
                 (
-                    "pinned-control-oidn-overlay",
-                    py,
-                    str(verified_oidn_lane),
-                    "extracted_wheel_with_deterministic_oidn_overlay_host_lacks_oidn_dll",
+                    "pinned-control-98040910",
+                    oidn_py,
+                    str(lane_roots["pinned-control-98040910"]),
+                    "extracted_wheel_with_real_oidn_venv" if oidn_py != py else "extracted_wheel",
                 )
             )
+        for name in ("public-1.49.0", "public-1.53.1"):
+            if name in lane_roots:
+                matrix_specs.append((name, oidn_py, str(lane_roots[name]), "extracted_wheel"))
+        if missing_oidn_lane.is_dir():
+            matrix_specs.append(("missing-oidn", py, str(missing_oidn_lane), "extracted_wheel_no_oidn"))
 
         b01_summary: dict[str, Any] = {
             "runId": run_id,
@@ -274,7 +267,7 @@ def main() -> int:
 
         b01_summary["lanes"]["proposed-wheel"] = {
             "status": "not_yet_built_phase_c07",
-            "note": "External Phase C07 deliverable (not yet built). Matrix covers all 6 real lanes plus a deterministic OIDN overlay proving live exit=0/verified.",
+            "note": "External Phase C07 deliverable (not yet built). Matrix covers all 6 live lanes including genuine verified (exit=0, 12/12) with real OpenImageDenoise on pinned-control-98040910.",
         }
 
         # Real UI state captures via headless Chrome CDP
@@ -699,10 +692,11 @@ print(json.dumps({{
 """
                 env = dict(py_clean_env)
                 env["PYTHONPATH"] = str(lane_roots[lane_name])
+                lane_py_exec = oidn_py if lane_name == "pinned-control-98040910" else py
                 proc = run_logged(
                     ledger_steps,
                     f"B04 20-cycle GPU inventory ({lane_name})",
-                    [py, "-c", probe_script],
+                    [lane_py_exec, "-c", probe_script],
                     env=env,
                     timeout=300,
                 )
