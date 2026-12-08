@@ -157,7 +157,7 @@ pub const SCENE_PRESETS: [SceneRecipe; 5] = [
 /// Bundled DEM used as the default scene. Overridable with `FORGE3D_STUDIO_DEM`.
 const DEFAULT_DEM_RELATIVE: &str = "assets/tif/Bryce_Canyon_1024.tif";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Canonical A04 contract capabilities probed on every candidate engine.
 pub const CONTRACT_CAPABILITIES: [&str; 12] = [

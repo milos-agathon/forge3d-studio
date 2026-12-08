@@ -129,7 +129,7 @@ def run_engine_check(
         env=env,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=120,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     try:
