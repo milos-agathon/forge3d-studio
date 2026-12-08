@@ -8,14 +8,15 @@
 //! differs is the transport (frames over stdio) and the fact that there is no
 //! window to manage.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const SERVICE_SCRIPT: &str = include_str!("studio_render.py");
@@ -26,6 +27,107 @@ pub const FRAME_TIMEOUT: Duration = Duration::from_secs(180);
 /// it for the still timeout.
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOG: usize = 200;
+
+/// Structured per-mesh disposition carried from Python -> Rust -> TypeScript (B03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshDisposition {
+    Rendered,
+    SkippedNodeScoped,
+    SkippedEmptyMask,
+    FailedImport,
+    FailedRender,
+    UnsupportedCamera,
+}
+
+impl MeshDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rendered => "rendered",
+            Self::SkippedNodeScoped => "skipped_node_scoped",
+            Self::SkippedEmptyMask => "skipped_empty_mask",
+            Self::FailedImport => "failed_import",
+            Self::FailedRender => "failed_render",
+            Self::UnsupportedCamera => "unsupported_camera",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshDispositionEntry {
+    pub object_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub disposition: MeshDisposition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshReport {
+    pub requested_ids: Vec<String>,
+    pub rendered_ids: Vec<String>,
+    pub dispositions: Vec<MeshDispositionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meshes_rendered: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meshes_skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderErrorInfo {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_capabilities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+/// Contract-conformant job receipt bound to session, job, revision, sequence,
+/// optional keyed frame index, and verified engine identity (B02 / B05).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobReceipt {
+    pub contract_version: String,
+    pub message_type: String,
+    pub job_id: String,
+    pub request_id: String,
+    pub session_id: u64,
+    pub revision: u64,
+    pub sequence: u64,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_index: Option<u64>,
+    pub status: String,
+    pub engine_identity: serde_json::Value,
+    pub required_capabilities: Vec<String>,
+    pub expected_files: Vec<String>,
+    pub published_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_report: Option<MeshReport>,
+    pub error: Option<RenderErrorInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderAdmissionResult {
+    pub admitted: bool,
+    pub status: String,
+    pub required_capabilities: Vec<String>,
+    pub missing_capabilities: Vec<String>,
+    pub engine_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RenderErrorInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<JobReceipt>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +149,18 @@ pub struct RenderFrame {
     /// The scene and terrain selected for a viewport preview.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<RenderFrameSource>,
+    /// Structured per-mesh report from Python (B03).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_report: Option<MeshReport>,
+    /// Whether the service composited a map plate for this frame.
+    #[serde(skip)]
+    pub plate_composited: bool,
+    /// Non-empty when the service skipped plate composition.
+    #[serde(skip)]
+    pub plate_skipped_for: Option<String>,
+    /// Contract-conformant job receipt for final exports (B05).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<JobReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +187,7 @@ struct Session {
     half_relief: Option<f64>,
     python: String,
     python_path: Option<String>,
+    engine_fingerprint: Option<String>,
 }
 
 type ReadyReply = (u64, Result<Option<[f64; 2]>, String>);
@@ -278,6 +393,7 @@ impl RenderState {
                 .unwrap_or("the renderer reported a failure")
                 .to_owned());
         }
+        let mesh_report = parse_mesh_report_value(reply.get("meshReport"))?;
         Ok(RenderFrame {
             output_files: Vec::new(),
             width: reply.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -299,6 +415,16 @@ impl RenderState {
                 .to_owned(),
             path: None,
             source: None,
+            mesh_report,
+            plate_composited: reply
+                .get("plate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            plate_skipped_for: reply
+                .get("plateSkippedFor")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            receipt: None,
         })
     }
 
@@ -343,12 +469,19 @@ impl RenderState {
                     && session.z_scale == z_scale
                     && session.python == engine.python
                     && session.python_path == engine.python_path
+                    && session.engine_fingerprint.as_deref() == engine.fingerprint()
                 {
                     return Ok(());
                 }
             }
         }
         self.stop();
+        // Reclaim only proven abandoned owned scratch directories on restart (B04).
+        let scratch_root = default_scratch_root();
+        let cleanup = reclaim_abandoned_scratch_dirs(&scratch_root);
+        for warning in cleanup.warnings {
+            push_log(&self.shared, format!("scratch cleanup: {warning}"));
+        }
         if let Ok(mut ready) = self.shared.ready.lock() {
             *ready = None;
         }
@@ -410,6 +543,7 @@ impl RenderState {
                 z_scale,
                 python: engine.python.clone(),
                 python_path: engine.python_path.clone(),
+                engine_fingerprint: engine.fingerprint().map(str::to_owned),
             });
         }
 
@@ -596,6 +730,8 @@ pub use studio_core::workspace::RenderView;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeshHandoff {
+    pub object_id: String,
+    pub name: String,
     pub path: String,
     /// Row-major 4x4 from `workspace::mesh_render_matrix`.
     pub transform: [f32; 16],
@@ -747,6 +883,16 @@ impl RenderRequest {
         self
     }
 
+    /// Derive the exact sorted A04 capability set required by this frozen
+    /// request (single source of truth shared across preview, menus, palette,
+    /// stills and animation).
+    pub fn required_capabilities(&self, kind: &str, quality: &str) -> Vec<String> {
+        let payload = self.to_payload(quality, None);
+        let mut req_obj = payload.as_object().cloned().unwrap_or_default();
+        req_obj.insert("kind".into(), json!(kind));
+        studio_core::renderer_contract::expand_required_capabilities(&req_obj)
+    }
+
     pub fn to_payload(&self, quality: &str, output: Option<&str>) -> serde_json::Value {
         let final_quality = quality == "final";
         json!({
@@ -770,7 +916,7 @@ impl RenderRequest {
                 "color": self.sun_color,
             },
             "quality": {
-
+                "mode": if final_quality { "final" } else { "preview" },
                 // Quality presets: interactive previews skip POM and any AO;
                 // finals honour the project's settings. Shadows and sky follow
                 // the project in both.
@@ -985,6 +1131,598 @@ impl RenderRequest {
             vignette: 0.0,
         })
     }
+}
+
+/// Identity metadata attached to an admission check or job receipt (B02 / B05).
+#[derive(Debug, Clone)]
+pub struct ReceiptContext {
+    pub job_id: String,
+    pub request_id: String,
+    pub session_id: u64,
+    pub revision: u64,
+    pub sequence: u64,
+    pub kind: String,
+    pub sequence_id: Option<String>,
+    pub frame_index: Option<u64>,
+    pub expected_files: Vec<String>,
+}
+
+/// Classify the most specific A04 error code for missing capabilities.
+fn error_code_for_missing_capabilities(
+    request: &RenderRequest,
+    quality: &str,
+    missing: &[String],
+) -> &'static str {
+    let has = |cap: &str| missing.iter().any(|m| m == cap);
+    if quality == "final" && request.still_denoise && has("denoise.oidn_runtime") {
+        return "denoise_unavailable";
+    }
+    if quality == "final" && request.has_plate() && (has("aov.depth") || has("frame.in_memory_aov"))
+    {
+        return "plate_depth_unavailable";
+    }
+    if quality == "final"
+        && (request.aov_albedo || request.aov_normal || request.aov_depth)
+        && (has("aov.albedo")
+            || has("aov.normal")
+            || has("aov.depth")
+            || has("frame.in_memory_aov"))
+    {
+        return "aov_unavailable";
+    }
+    "capability_unsupported"
+}
+
+fn remediation_for_missing_capabilities(
+    engine: &crate::forge3d::EngineStatus,
+    missing: &[String],
+) -> String {
+    let missing_list = missing.join(", ");
+    let base = engine.remediation.as_deref().unwrap_or(
+        "Select a qualified Forge3D engine build via FORGE3D_STUDIO_PYTHON or disable the unsupported render features.",
+    );
+    format!("Required capabilities not verified on the selected engine: {missing_list}. {base}")
+}
+
+/// Build a contract-conformant `JobReceipt` bound to the frozen identity (B02 / B05).
+#[allow(clippy::too_many_arguments)]
+pub fn build_job_receipt(
+    ctx: &ReceiptContext,
+    engine: &crate::forge3d::EngineStatus,
+    required_capabilities: Vec<String>,
+    published_files: Vec<String>,
+    status: &str,
+    mesh_report: Option<MeshReport>,
+    error: Option<RenderErrorInfo>,
+) -> JobReceipt {
+    JobReceipt {
+        contract_version: studio_core::renderer_contract::CONTRACT_VERSION.to_owned(),
+        message_type: "job_receipt".to_owned(),
+        job_id: ctx.job_id.clone(),
+        request_id: ctx.request_id.clone(),
+        session_id: ctx.session_id,
+        revision: ctx.revision,
+        sequence: ctx.sequence,
+        kind: ctx.kind.clone(),
+        sequence_id: ctx.sequence_id.clone(),
+        frame_index: ctx.frame_index,
+        status: status.to_owned(),
+        engine_identity: engine.contract_engine_identity_json(),
+        required_capabilities,
+        expected_files: ctx.expected_files.clone(),
+        published_files,
+        mesh_report,
+        error,
+    }
+}
+
+/// Shared native admission guard for preview, stills, menus, palette and
+/// animation frames (B02).
+///
+/// Rejects unsupported features or stale engine switches BEFORE creating any
+/// temp directories, queue successes, PNGs, sidecars, or project changes.
+pub fn admit_render_request(
+    engine: &crate::forge3d::EngineStatus,
+    request: &RenderRequest,
+    kind: &str,
+    quality: &str,
+    expected_engine_fingerprint: Option<&str>,
+    ctx: &ReceiptContext,
+) -> RenderAdmissionResult {
+    let required = request.required_capabilities(kind, quality);
+    let current_fp = engine.fingerprint().map(str::to_owned);
+
+    if let Some(expected) = expected_engine_fingerprint {
+        if !expected.is_empty() && current_fp.as_deref() != Some(expected) {
+            let error = RenderErrorInfo {
+                code: "stale_session_or_engine".to_owned(),
+                message: "Engine identity changed between enqueue and dispatch; stale render admission rejected.".to_owned(),
+                retryable: true,
+                missing_capabilities: None,
+                remediation: Some(
+                    "Recheck the Forge3D engine status and re-submit the render job.".to_owned(),
+                ),
+            };
+            let receipt = build_job_receipt(
+                ctx,
+                engine,
+                required.clone(),
+                Vec::new(),
+                "stale",
+                None,
+                Some(error.clone()),
+            );
+            return RenderAdmissionResult {
+                admitted: false,
+                status: "stale".to_owned(),
+                required_capabilities: required,
+                missing_capabilities: Vec::new(),
+                engine_fingerprint: current_fp,
+                error: Some(error),
+                receipt: Some(receipt),
+            };
+        }
+    }
+
+    if !engine.available {
+        let missing = required.clone();
+        let error = RenderErrorInfo {
+            code: "capability_unsupported".to_owned(),
+            message: format!("Cannot render: {}", engine.detail),
+            retryable: true,
+            missing_capabilities: Some(missing.clone()),
+            remediation: Some(remediation_for_missing_capabilities(engine, &missing)),
+        };
+        let receipt = build_job_receipt(
+            ctx,
+            engine,
+            required.clone(),
+            Vec::new(),
+            "unsupported",
+            None,
+            Some(error.clone()),
+        );
+        return RenderAdmissionResult {
+            admitted: false,
+            status: "unsupported".to_owned(),
+            required_capabilities: required,
+            missing_capabilities: missing,
+            engine_fingerprint: current_fp,
+            error: Some(error),
+            receipt: Some(receipt),
+        };
+    }
+
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|cap| !engine.is_capability_verified(cap))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        let code = error_code_for_missing_capabilities(request, quality, &missing).to_owned();
+        let remediation = remediation_for_missing_capabilities(engine, &missing);
+        let message = format!(
+            "Render rejected: selected Forge3D engine ({}) does not verify required capabilities [{}].",
+            engine.package_version.as_deref().unwrap_or("unknown"),
+            missing.join(", "),
+        );
+        let error = RenderErrorInfo {
+            code,
+            message,
+            retryable: false,
+            missing_capabilities: Some(missing.clone()),
+            remediation: Some(remediation),
+        };
+        let receipt = build_job_receipt(
+            ctx,
+            engine,
+            required.clone(),
+            Vec::new(),
+            "unsupported",
+            None,
+            Some(error.clone()),
+        );
+        return RenderAdmissionResult {
+            admitted: false,
+            status: "unsupported".to_owned(),
+            required_capabilities: required,
+            missing_capabilities: missing,
+            engine_fingerprint: current_fp,
+            error: Some(error),
+            receipt: Some(receipt),
+        };
+    }
+
+    RenderAdmissionResult {
+        admitted: true,
+        status: "ok".to_owned(),
+        required_capabilities: required,
+        missing_capabilities: Vec::new(),
+        engine_fingerprint: current_fp,
+        error: None,
+        receipt: None,
+    }
+}
+
+/// Parse a `meshReport` JSON value returned by `studio_render.py` into a typed
+/// [`MeshReport`]. Rejects malformed reports instead of silently dropping them (B03).
+pub fn parse_mesh_report_value(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<MeshReport>, String> {
+    let Some(val) = value else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err("malformed_reply: meshReport must be an object".to_owned());
+    };
+    // Support structured A04 reports directly; reject partially malformed shapes.
+    if obj.contains_key("requestedIds")
+        || obj.contains_key("renderedIds")
+        || obj.contains_key("dispositions")
+    {
+        let report: MeshReport = serde_json::from_value(val.clone())
+            .map_err(|err| format!("malformed_reply: invalid meshReport schema: {err}"))?;
+        return Ok(Some(report));
+    }
+    // Legacy zero-mesh empty report `{meshesRendered: 0, meshesSkipped: []}`
+    let rendered = obj
+        .get("meshesRendered")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let skipped = obj
+        .get("meshesSkipped")
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    if rendered == 0 && skipped == 0 {
+        return Ok(Some(MeshReport {
+            requested_ids: Vec::new(),
+            rendered_ids: Vec::new(),
+            dispositions: Vec::new(),
+            meshes_rendered: Some(0),
+            meshes_skipped: Vec::new(),
+        }));
+    }
+    Err(
+        "malformed_reply: meshReport is missing structured requestedIds/renderedIds/dispositions"
+            .to_owned(),
+    )
+}
+
+/// Validate a [`MeshReport`] against the frozen request's `meshes` list (B03).
+///
+/// Enforces:
+/// - Every requested `objectId` appears exactly once in `requestedIds` and
+///   exactly once in `dispositions` (no duplicates, no unknown IDs).
+/// - `renderedIds` equals the exact set of entries with disposition `Rendered`.
+/// - Missing or malformed `meshReport` when meshes were requested fails before publication.
+/// - When `require_all_rendered` is true (final export boundary), any unrendered
+///   requested mesh fails with `mesh_missing_or_failed`, naming every affected object.
+pub fn validate_mesh_report_for_request(
+    requested: &[MeshHandoff],
+    report: Option<&MeshReport>,
+    require_all_rendered: bool,
+) -> Result<(), (&'static str, String)> {
+    let mut expected_ids = BTreeSet::new();
+    let mut names_by_id: HashMap<&str, &str> = HashMap::new();
+    for mesh in requested {
+        if mesh.object_id.trim().is_empty() {
+            return Err((
+                "malformed_reply",
+                "Requested mesh entry is missing objectId".to_owned(),
+            ));
+        }
+        if !expected_ids.insert(mesh.object_id.clone()) {
+            return Err((
+                "malformed_reply",
+                format!("Duplicate requested mesh objectId: {}", mesh.object_id),
+            ));
+        }
+        names_by_id.insert(mesh.object_id.as_str(), mesh.name.as_str());
+    }
+
+    if expected_ids.is_empty() {
+        if let Some(rep) = report {
+            if !rep.requested_ids.is_empty()
+                || !rep.rendered_ids.is_empty()
+                || !rep.dispositions.is_empty()
+            {
+                return Err((
+                    "malformed_reply",
+                    "meshReport contained unexpected object IDs for a zero-mesh scene".to_owned(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(rep) = report else {
+        return Err((
+            "malformed_reply",
+            format!(
+                "Renderer omitted meshReport for {} requested mesh(es)",
+                expected_ids.len()
+            ),
+        ));
+    };
+
+    let mut seen_req = BTreeSet::new();
+    for id in &rep.requested_ids {
+        if id.trim().is_empty() || !seen_req.insert(id.clone()) {
+            return Err((
+                "malformed_reply",
+                format!("meshReport.requestedIds contains empty or duplicate ID: {id}"),
+            ));
+        }
+    }
+    if seen_req != expected_ids {
+        return Err((
+            "malformed_reply",
+            format!(
+                "meshReport.requestedIds {:?} does not match requested scene meshes {:?}",
+                seen_req, expected_ids
+            ),
+        ));
+    }
+
+    let mut seen_disp = BTreeSet::new();
+    let mut rendered_from_disp = BTreeSet::new();
+    let mut unfulfilled = Vec::new();
+    for entry in &rep.dispositions {
+        if entry.object_id.trim().is_empty() || !seen_disp.insert(entry.object_id.clone()) {
+            return Err((
+                "malformed_reply",
+                format!(
+                    "meshReport.dispositions contains empty or duplicate ID: {}",
+                    entry.object_id
+                ),
+            ));
+        }
+        if !expected_ids.contains(&entry.object_id) {
+            return Err((
+                "malformed_reply",
+                format!(
+                    "meshReport.dispositions contains unknown mesh objectId: {}",
+                    entry.object_id
+                ),
+            ));
+        }
+        if entry.disposition == MeshDisposition::Rendered {
+            rendered_from_disp.insert(entry.object_id.clone());
+        } else {
+            let label = entry
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| names_by_id.get(entry.object_id.as_str()).copied())
+                .unwrap_or(&entry.object_id);
+            let reason = entry
+                .reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("no detail");
+            unfulfilled.push(format!(
+                "{label} ({}: {} - {reason})",
+                entry.object_id,
+                entry.disposition.as_str()
+            ));
+        }
+    }
+    if seen_disp != expected_ids {
+        return Err((
+            "malformed_reply",
+            "meshReport.dispositions does not cover every requested mesh objectId exactly once"
+                .to_owned(),
+        ));
+    }
+
+    let mut seen_ren = BTreeSet::new();
+    for id in &rep.rendered_ids {
+        if id.trim().is_empty() || !seen_ren.insert(id.clone()) {
+            return Err((
+                "malformed_reply",
+                format!("meshReport.renderedIds contains empty or duplicate ID: {id}"),
+            ));
+        }
+    }
+    if seen_ren != rendered_from_disp {
+        return Err((
+            "malformed_reply",
+            "meshReport.renderedIds disagrees with meshReport.dispositions".to_owned(),
+        ));
+    }
+
+    if require_all_rendered && !unfulfilled.is_empty() {
+        return Err((
+            "mesh_missing_or_failed",
+            format!(
+                "Export blocked: {} requested mesh(es) did not render: {}",
+                unfulfilled.len(),
+                unfulfilled.join("; ")
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Scratch root directory owned by Studio render service temp containment (B04).
+pub fn default_scratch_root() -> PathBuf {
+    if let Some(custom) = std::env::var_os("FORGE3D_STUDIO_SCRATCH_DIR") {
+        let path = PathBuf::from(custom);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
+    }
+    std::env::temp_dir().join("forge3d-studio-render-scratch")
+}
+
+/// Returns true if `path` is a symlink or (on Windows) a reparse point / junction.
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ScratchReclaimReport {
+    pub reclaimed: Vec<PathBuf>,
+    pub skipped_active: Vec<PathBuf>,
+    pub skipped_redirected: Vec<PathBuf>,
+    pub skipped_unowned: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+/// Remove a directory tree safely without traversing symlinks or Windows junctions.
+fn remove_owned_tree_safely(dir: &Path) -> Result<(), String> {
+    if is_reparse_or_symlink(dir) {
+        return Err(format!("refusing redirected path {}", dir.display()));
+    }
+    let entries =
+        std::fs::read_dir(dir).map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot iterate {}: {err}", dir.display()))?;
+        let path = entry.path();
+        if is_reparse_or_symlink(&path) {
+            return Err(format!("refusing redirected child {}", path.display()));
+        }
+        let ft = entry
+            .file_type()
+            .map_err(|err| format!("cannot inspect {}: {err}", path.display()))?;
+        if ft.is_dir() {
+            remove_owned_tree_safely(&path)?;
+        } else {
+            std::fs::remove_file(&path)
+                .map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
+        }
+    }
+    std::fs::remove_dir(dir).map_err(|err| format!("cannot remove dir {}: {err}", dir.display()))
+}
+
+/// Reclaim only proven abandoned owned scratch directories (B04 DoD #3).
+///
+/// Checks ownership marker, rejects symlinks/junctions, checks active leases
+/// and live PIDs, preserves unrelated files, and logs any cleanup failure.
+pub fn reclaim_abandoned_scratch_dirs(scratch_root: &Path) -> ScratchReclaimReport {
+    let mut report = ScratchReclaimReport::default();
+    if !scratch_root.exists() {
+        return report;
+    }
+    if is_reparse_or_symlink(scratch_root) {
+        report.skipped_redirected.push(scratch_root.to_path_buf());
+        report.warnings.push(format!(
+            "refused redirected scratch root: {}",
+            scratch_root.display()
+        ));
+        return report;
+    }
+    let Ok(entries) = std::fs::read_dir(scratch_root) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_reparse_or_symlink(&path) {
+            report.skipped_redirected.push(path.clone());
+            report.warnings.push(format!(
+                "refused redirected scratch child: {}",
+                path.display()
+            ));
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            report.skipped_unowned.push(path);
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("session-") {
+            report.skipped_unowned.push(path);
+            continue;
+        }
+        let owner_marker = path.join(".forge3d-studio-scratch-owner.json");
+        if !owner_marker.is_file() || is_reparse_or_symlink(&owner_marker) {
+            report.skipped_unowned.push(path);
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&owner_marker) else {
+            report.warnings.push(format!(
+                "could not read scratch owner marker in {}",
+                path.display()
+            ));
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            report.skipped_unowned.push(path);
+            continue;
+        };
+        if meta.get("owner").and_then(|v| v.as_str()) != Some("forge3d-studio-render") {
+            report.skipped_unowned.push(path);
+            continue;
+        }
+        let Some(pid) = meta.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            report.skipped_unowned.push(path);
+            continue;
+        };
+        if pid == std::process::id() || is_pid_alive(pid) {
+            report.skipped_active.push(path);
+            continue;
+        }
+        match remove_owned_tree_safely(&path) {
+            Ok(()) => report.reclaimed.push(path),
+            Err(err) => report.warnings.push(err),
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -1974,5 +2712,472 @@ mod tests {
             RenderRequest::from_handoff(&handoff, 640, 400, None).unwrap_err(),
             "the scene has no camera"
         );
+    }
+
+    fn test_engine_with_caps(verified: &[&str], fingerprint: &str) -> crate::forge3d::EngineStatus {
+        let mut caps = serde_json::Map::new();
+        for cap in crate::forge3d::CONTRACT_CAPABILITIES {
+            let status = if verified.contains(&cap) {
+                "verified"
+            } else {
+                "unsupported"
+            };
+            caps.insert(
+                cap.to_owned(),
+                serde_json::json!({"status": status, "probeKind": "behavior_probe", "detail": status}),
+            );
+        }
+        let mut status = crate::forge3d::engine_status_from_probe(
+            "python.exe",
+            None,
+            &serde_json::json!({
+                "ok": verified.contains(&"render.terrain_still"),
+                "version": "1.53.1",
+                "adapter": "RTX 3070",
+                "backend": "Vulkan",
+                "forge3dFile": "forge3d/__init__.py",
+                "nativeExtensionPath": "forge3d/_forge3d.pyd",
+                "nativeExtensionSha256": "a".repeat(64),
+                "capabilities": caps,
+                "detail": "synthetic test engine"
+            }),
+        );
+        if let Some(id) = status.identity.as_mut() {
+            id.fingerprint = fingerprint.to_owned();
+        }
+        status
+    }
+
+    fn receipt_ctx(kind: &str) -> ReceiptContext {
+        ReceiptContext {
+            job_id: "job-1".to_owned(),
+            request_id: "req-1".to_owned(),
+            session_id: 1,
+            revision: 3,
+            sequence: 7,
+            kind: kind.to_owned(),
+            sequence_id: (kind == "keyed-frame").then(|| "seq-1".to_owned()),
+            frame_index: (kind == "keyed-frame").then_some(0),
+            expected_files: vec!["out.png".to_owned(), "out.json".to_owned()],
+        }
+    }
+
+    #[test]
+    fn b02_admission_matrix_covers_every_capability_and_combination() {
+        let limited_1531 = test_engine_with_caps(
+            &[
+                "render.terrain_still",
+                "render.keyed_frame",
+                "frame.terrain_projection",
+            ],
+            "fp-1531",
+        );
+        let full = test_engine_with_caps(&crate::forge3d::CONTRACT_CAPABILITIES, "fp-full");
+        let oidn_only =
+            test_engine_with_caps(&["render.terrain_still", "denoise.oidn_runtime"], "fp-oidn");
+
+        // 1. Ordinary still passes on limited 1.53.1
+        let base = request();
+        let d_base = admit_render_request(
+            &limited_1531,
+            &base,
+            "still",
+            "final",
+            Some("fp-1531"),
+            &receipt_ctx("still"),
+        );
+        assert!(d_base.admitted);
+        assert_eq!(d_base.required_capabilities, vec!["render.terrain_still"]);
+
+        // 2. Mesh alone
+        let mut with_mesh = request();
+        with_mesh.meshes.push(MeshHandoff {
+            object_id: "m1".to_owned(),
+            name: "Quad".to_owned(),
+            path: "quad.glb".to_owned(),
+            transform: [0.0; 16],
+            node: None,
+        });
+        let d_mesh = admit_render_request(
+            &limited_1531,
+            &with_mesh,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(!d_mesh.admitted);
+        assert_eq!(d_mesh.missing_capabilities, vec!["mesh.camera_projection"]);
+        assert_eq!(d_mesh.receipt.as_ref().unwrap().published_files.len(), 0);
+        assert!(
+            studio_core::renderer_contract::validate_document(
+                &serde_json::to_value(d_mesh.receipt.unwrap()).unwrap()
+            )
+            .valid
+        );
+
+        // 3. HDRI alone
+        let mut with_hdri = request();
+        with_hdri.sky = true;
+        with_hdri.environment = Some("env.hdr".to_owned());
+        let d_hdri = admit_render_request(
+            &limited_1531,
+            &with_hdri,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(!d_hdri.admitted);
+        assert_eq!(d_hdri.missing_capabilities, vec!["sky.hdri_backdrop"]);
+
+        // 4. Non-default IBL alone (explicit 0.0)
+        let mut with_ibl = request();
+        with_ibl.ibl_intensity = 0.0;
+        let d_ibl = admit_render_request(
+            &limited_1531,
+            &with_ibl,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(!d_ibl.admitted);
+        assert_eq!(d_ibl.missing_capabilities, vec!["lighting.ibl_intensity"]);
+
+        // 5. Each AOV alone
+        for (mut req, cap) in [
+            (
+                {
+                    let mut r = request();
+                    r.aov_albedo = true;
+                    r
+                },
+                "aov.albedo",
+            ),
+            (
+                {
+                    let mut r = request();
+                    r.aov_normal = true;
+                    r
+                },
+                "aov.normal",
+            ),
+            (
+                {
+                    let mut r = request();
+                    r.aov_depth = true;
+                    r
+                },
+                "aov.depth",
+            ),
+        ] {
+            let d = admit_render_request(
+                &limited_1531,
+                &req,
+                "still",
+                "final",
+                None,
+                &receipt_ctx("still"),
+            );
+            assert!(!d.admitted);
+            assert!(d.missing_capabilities.contains(&cap.to_owned()));
+            assert!(d
+                .missing_capabilities
+                .contains(&"frame.in_memory_aov".to_owned()));
+            req.still_denoise = false;
+        }
+
+        // 6. Visible plate with depth unchecked expands depth + frame.in_memory_aov
+        let mut with_plate = request();
+        with_plate
+            .cartography
+            .push(studio_core::workspace::CartographyLayerHandoff {
+                id: studio_core::ids::new_id(),
+                name: "Plate".to_owned(),
+                visible: true,
+                kind: studio_core::workspace::CartographyLayerHandoffKind::Plate {
+                    title: "T".to_owned(),
+                    caption: "C".to_owned(),
+                    north_arrow: true,
+                    scale_bar: true,
+                    legend: true,
+                },
+            });
+        let d_plate = admit_render_request(
+            &limited_1531,
+            &with_plate,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(!d_plate.admitted);
+        assert_eq!(
+            d_plate.error.as_ref().unwrap().code,
+            "plate_depth_unavailable"
+        );
+        assert_eq!(
+            d_plate.missing_capabilities,
+            vec!["aov.depth", "frame.in_memory_aov"]
+        );
+
+        // 7. Hidden plate does NOT require depth
+        let mut hidden_plate = with_plate.clone();
+        hidden_plate.cartography[0].visible = false;
+        let d_hidden = admit_render_request(
+            &limited_1531,
+            &hidden_plate,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(d_hidden.admitted);
+
+        // 8. Denoise with all AOV toggles off expands OIDN + albedo + normal + depth + frame.in_memory_aov
+        let mut with_denoise = request();
+        with_denoise.still_denoise = true;
+        let d_denoise = admit_render_request(
+            &oidn_only,
+            &with_denoise,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(!d_denoise.admitted);
+        assert_eq!(
+            d_denoise.missing_capabilities,
+            vec![
+                "aov.albedo",
+                "aov.depth",
+                "aov.normal",
+                "frame.in_memory_aov"
+            ]
+        );
+
+        // 9. Combined mesh + plate + HDRI
+        let mut combo = with_mesh.clone();
+        combo.environment = Some("env.hdr".to_owned());
+        combo.cartography = with_plate.cartography.clone();
+        let d_combo = admit_render_request(
+            &limited_1531,
+            &combo,
+            "still",
+            "final",
+            None,
+            &receipt_ctx("still"),
+        );
+        assert!(!d_combo.admitted);
+        assert_eq!(
+            d_combo.missing_capabilities,
+            vec![
+                "aov.depth",
+                "frame.in_memory_aov",
+                "mesh.camera_projection",
+                "sky.hdri_backdrop"
+            ]
+        );
+        assert!(
+            admit_render_request(&full, &combo, "still", "final", None, &receipt_ctx("still"))
+                .admitted
+        );
+
+        // 10. Engine switch between enqueue and dispatch rejects as stale
+        let d_stale = admit_render_request(
+            &full,
+            &base,
+            "still",
+            "final",
+            Some("fp-1531"),
+            &receipt_ctx("still"),
+        );
+        assert!(!d_stale.admitted);
+        assert_eq!(d_stale.status, "stale");
+        assert_eq!(
+            d_stale.error.as_ref().unwrap().code,
+            "stale_session_or_engine"
+        );
+        assert!(
+            studio_core::renderer_contract::validate_document(
+                &serde_json::to_value(d_stale.receipt.unwrap()).unwrap()
+            )
+            .valid
+        );
+    }
+
+    #[test]
+    fn b03_mesh_report_validation_enforces_exact_dispositions_and_final_gate() {
+        let m1 = MeshHandoff {
+            object_id: "obj-1".to_owned(),
+            name: "BuildingA".to_owned(),
+            path: "a.glb".to_owned(),
+            transform: [0.0; 16],
+            node: None,
+        };
+        let m2 = MeshHandoff {
+            object_id: "obj-2".to_owned(),
+            name: "BrokenB".to_owned(),
+            path: "b.glb".to_owned(),
+            transform: [0.0; 16],
+            node: None,
+        };
+
+        // Zero-mesh scene passes with None or empty report, rejects unknown IDs
+        assert!(validate_mesh_report_for_request(&[], None, true).is_ok());
+        let stray = MeshReport {
+            requested_ids: vec!["stray".to_owned()],
+            rendered_ids: vec![],
+            dispositions: vec![MeshDispositionEntry {
+                object_id: "stray".to_owned(),
+                name: None,
+                disposition: MeshDisposition::FailedImport,
+                reason: Some("stray".to_owned()),
+            }],
+            meshes_rendered: Some(0),
+            meshes_skipped: vec![],
+        };
+        assert_eq!(
+            validate_mesh_report_for_request(&[], Some(&stray), true)
+                .unwrap_err()
+                .0,
+            "malformed_reply"
+        );
+
+        // Missing report when mesh requested fails
+        assert_eq!(
+            validate_mesh_report_for_request(std::slice::from_ref(&m1), None, true)
+                .unwrap_err()
+                .0,
+            "malformed_reply"
+        );
+
+        // One valid GLB passes final
+        let ok_one = MeshReport {
+            requested_ids: vec!["obj-1".to_owned()],
+            rendered_ids: vec!["obj-1".to_owned()],
+            dispositions: vec![MeshDispositionEntry {
+                object_id: "obj-1".to_owned(),
+                name: Some("BuildingA".to_owned()),
+                disposition: MeshDisposition::Rendered,
+                reason: None,
+            }],
+            meshes_rendered: Some(1),
+            meshes_skipped: vec![],
+        };
+        assert!(
+            validate_mesh_report_for_request(std::slice::from_ref(&m1), Some(&ok_one), true)
+                .is_ok()
+        );
+
+        // One valid + one broken: allowed in preview (warning), rejected at final
+        let partial = MeshReport {
+            requested_ids: vec!["obj-1".to_owned(), "obj-2".to_owned()],
+            rendered_ids: vec!["obj-1".to_owned()],
+            dispositions: vec![
+                MeshDispositionEntry {
+                    object_id: "obj-1".to_owned(),
+                    name: Some("BuildingA".to_owned()),
+                    disposition: MeshDisposition::Rendered,
+                    reason: None,
+                },
+                MeshDispositionEntry {
+                    object_id: "obj-2".to_owned(),
+                    name: Some("BrokenB".to_owned()),
+                    disposition: MeshDisposition::FailedImport,
+                    reason: Some("corrupt glb".to_owned()),
+                },
+            ],
+            meshes_rendered: Some(1),
+            meshes_skipped: vec!["b.glb: corrupt glb".to_owned()],
+        };
+        assert!(
+            validate_mesh_report_for_request(&[m1.clone(), m2.clone()], Some(&partial), false)
+                .is_ok()
+        );
+        let (code, msg) =
+            validate_mesh_report_for_request(&[m1.clone(), m2.clone()], Some(&partial), true)
+                .unwrap_err();
+        assert_eq!(code, "mesh_missing_or_failed");
+        assert!(msg.contains("BrokenB") && msg.contains("obj-2"), "{msg}");
+
+        // Duplicate ID in dispositions rejected as malformed
+        let dup = MeshReport {
+            requested_ids: vec!["obj-1".to_owned()],
+            rendered_ids: vec!["obj-1".to_owned()],
+            dispositions: vec![
+                MeshDispositionEntry {
+                    object_id: "obj-1".to_owned(),
+                    name: None,
+                    disposition: MeshDisposition::Rendered,
+                    reason: None,
+                },
+                MeshDispositionEntry {
+                    object_id: "obj-1".to_owned(),
+                    name: None,
+                    disposition: MeshDisposition::SkippedEmptyMask,
+                    reason: None,
+                },
+            ],
+            meshes_rendered: Some(1),
+            meshes_skipped: vec![],
+        };
+        assert_eq!(
+            validate_mesh_report_for_request(&[m1], Some(&dup), true)
+                .unwrap_err()
+                .0,
+            "malformed_reply"
+        );
+    }
+
+    #[test]
+    fn b04_scratch_reclamation_reclaims_only_proven_abandoned_owned_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "forge3d-b04-reclaim-test-{}",
+            studio_core::ids::new_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Proven abandoned owned dir (dead PID 99999999)
+        let dead_dir = root.join("session-99999999-dead");
+        std::fs::create_dir_all(dead_dir.join("req-1")).unwrap();
+        std::fs::write(
+            dead_dir.join(".forge3d-studio-scratch-owner.json"),
+            r#"{"owner":"forge3d-studio-render","pid":99999999}"#,
+        )
+        .unwrap();
+        std::fs::write(dead_dir.join("req-1").join("orphan.exr"), b"exr").unwrap();
+
+        // 2. Active lease owned by current PID
+        let active_dir = root.join(format!("session-{}-live", std::process::id()));
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::write(
+            active_dir.join(".forge3d-studio-scratch-owner.json"),
+            format!(
+                r#"{{"owner":"forge3d-studio-render","pid":{}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+
+        // 3. Unrelated sentinel file and similarly named unowned dir
+        let sentinel = root.join("session-99999999-sentinel.txt");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        let unowned_dir = root.join("session-99999999-user");
+        std::fs::create_dir_all(&unowned_dir).unwrap();
+        std::fs::write(unowned_dir.join("important.txt"), b"user data").unwrap();
+
+        let report = reclaim_abandoned_scratch_dirs(&root);
+        assert_eq!(report.reclaimed, vec![dead_dir.clone()]);
+        assert!(!dead_dir.exists(), "dead owned dir must be reclaimed");
+        assert!(active_dir.exists(), "active lease dir must survive");
+        assert!(sentinel.exists(), "similarly named sentinel must survive");
+        assert!(
+            unowned_dir.join("important.txt").exists(),
+            "unowned dir without owner marker must survive"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

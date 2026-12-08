@@ -14,6 +14,7 @@ import type {
   PlayheadResult,
   Project,
   RecoveryEntry,
+  RenderAdmissionResult,
   SessionState,
   MeshFilePayload,
   RenderFrame,
@@ -146,6 +147,15 @@ export interface StudioBridge {
 
   // Forge3D workspace adapter
   forge3dProbe(force?: boolean): Promise<EngineStatus>;
+  checkRenderAdmission(
+    sessionId: number,
+    kind: "preview" | "still" | "keyed-frame",
+    quality?: "preview" | "final",
+    expectedSequence?: number,
+    expectedEngineFingerprint?: string | null,
+    jobId?: string | null,
+    requestId?: string | null,
+  ): Promise<RenderAdmissionResult>;
 
   // Embedded renderer (Rendered viewport mode)
   renderFrame(
@@ -155,7 +165,16 @@ export interface StudioBridge {
     view?: RenderView,
   ): Promise<RenderFrame>;
   /** Render a full-resolution still; without a path it goes to renders/. */
-  renderStill(path: string | null, view: RenderView | null | undefined, sessionId: number, exclusive?: boolean, expectedSequence?: number): Promise<RenderFrame>;
+  renderStill(
+    path: string | null,
+    view: RenderView | null | undefined,
+    sessionId: number,
+    exclusive?: boolean,
+    expectedSequence?: number,
+    expectedEngineFingerprint?: string | null,
+    jobId?: string | null,
+    requestId?: string | null,
+  ): Promise<RenderFrame>;
   renderPolicy(lowRam: boolean, reserved: boolean): Promise<number>;
   renderHibernate(epoch: number, manual: boolean): Promise<boolean>;
   renderStatus(): Promise<RenderStatus>;

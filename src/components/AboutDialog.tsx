@@ -1,4 +1,4 @@
-import { engineVersionLabel } from "../state/engineLabel";
+import { engineReadiness, engineVersionLabel } from "../state/engineLabel";
 import { useSession } from "../state/session-context";
 import { CloseIcon, ForgeMark } from "./icons";
 
@@ -64,6 +64,26 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
           <div>
             <dt>Engine</dt>
             <dd>{engineVersionLabel(engine)}</dd>
+          </div>
+          <div>
+            <dt>Readiness</dt>
+            <dd data-about-engine-readiness>{engineReadiness(engine)}</dd>
+          </div>
+          <div>
+            <dt>Python</dt>
+            <dd className="mono">{engine?.python ?? "—"}</dd>
+          </div>
+          <div>
+            <dt>Native build</dt>
+            <dd className="mono">
+              {engine?.identity?.nativeExtensionSha256
+                ? `${engine.identity.nativeExtensionSha256.slice(0, 16)}… (contract ${engine.contractVersion ?? "1.0.0"})`
+                : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Diagnostics</dt>
+            <dd>{engine?.detail ?? "—"}</dd>
           </div>
           <div>
             <dt>Backend</dt>

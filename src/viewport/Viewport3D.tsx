@@ -2007,6 +2007,24 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
               (geometry export is pending).
             </div>
           )}
+          {renderedFrame?.meshReport &&
+            renderedFrame.meshReport.dispositions.some((d) => d.disposition !== "rendered") && (
+              <div
+                className="viewport-rendered__warning"
+                role="status"
+                aria-live="polite"
+                data-mesh-warning="true"
+              >
+                <strong>Preview omitted required meshes: </strong>
+                {renderedFrame.meshReport.dispositions
+                  .filter((d) => d.disposition !== "rendered")
+                  .map(
+                    (d) =>
+                      `${d.name || d.objectId} (${d.disposition}${d.reason ? `: ${d.reason}` : ""})`,
+                  )
+                  .join("; ")}
+              </div>
+            )}
           <div className="viewport-rendered__bar">
             <span>
               {render.busy

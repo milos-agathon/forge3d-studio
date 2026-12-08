@@ -8,13 +8,15 @@
 //! Process control is deliberately honest: if the engine cannot be imported,
 //! the probe says exactly what is missing.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// One layer of a starter scene: the file it draws and its own style.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,30 +157,98 @@ pub const SCENE_PRESETS: [SceneRecipe; 5] = [
 /// Bundled DEM used as the default scene. Overridable with `FORGE3D_STUDIO_DEM`.
 const DEFAULT_DEM_RELATIVE: &str = "assets/tif/Bryce_Canyon_1024.tif";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Probe program: reports the package version. The viewer binary is optional
-/// diagnostics only — rendering runs in-process (`studio_render.py`), so a
-/// missing `interactive_viewer` must not gate Rendered mode.
-const PROBE_SCRIPT: &str = r#"
+/// Canonical A04 contract capabilities probed on every candidate engine.
+pub const CONTRACT_CAPABILITIES: [&str; 12] = [
+    "render.terrain_still",
+    "render.keyed_frame",
+    "mesh.camera_projection",
+    "io.write_hdr",
+    "sky.hdri_backdrop",
+    "lighting.ibl_intensity",
+    "frame.in_memory_aov",
+    "frame.terrain_projection",
+    "aov.albedo",
+    "aov.normal",
+    "aov.depth",
+    "denoise.oidn_runtime",
+];
+
+/// Probe program: separates engine discovery from per-feature render readiness.
+///
+/// Every capability is verified via signature, value acceptance, or a tiny
+/// isolated behavior probe. Unprobed or failing probes never make positive
+/// claims. All temporary probe files live in a unique per-probe directory that
+/// is removed before exit.
+const PROBE_SCRIPT: &str = r##"
+import hashlib
+import importlib
+import inspect
 import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+CONTRACT_VERSION = "1.0.0"
+
+def _sha256_file(path_str):
+    if not path_str:
+        return None
+    try:
+        p = Path(path_str)
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+def _write_canonical_hdr(path):
+    header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n"
+    payload = bytes([180, 190, 205, 128]) * 4
+    Path(path).write_bytes(header + payload)
+    return header + payload
+
+def _cap(status, probe_kind, detail):
+    return {"status": status, "probeKind": probe_kind, "detail": str(detail)}
 
 def main():
+    exe = sys.executable or ""
+    exe_sha = _sha256_file(exe)
     try:
         import forge3d
     except Exception as exc:
-        print(json.dumps({"ok": False, "detail": "import forge3d failed: %s" % (exc,)}))
+        print(json.dumps({
+            "ok": False,
+            "incompatible": False,
+            "pythonExecutable": exe,
+            "pythonExecutableSha256": exe_sha,
+            "contractVersion": CONTRACT_VERSION,
+            "detail": "import forge3d failed: %s" % (exc,),
+        }))
         return
-    if getattr(forge3d, "__file__", None) is None:
-        # A bare `forge3d/` folder anywhere on sys.path imports as an empty
-        # namespace package: no version, no device, no engine. Reporting that
-        # as ready would hide a broken PYTHONPATH behind a working chip.
+    forge3d_file = getattr(forge3d, "__file__", None)
+    if forge3d_file is None:
         where = ", ".join(str(p) for p in getattr(forge3d, "__path__", []))
         print(json.dumps({
             "ok": False,
+            "incompatible": True,
+            "pythonExecutable": exe,
+            "pythonExecutableSha256": exe_sha,
+            "contractVersion": CONTRACT_VERSION,
             "detail": "import forge3d found a folder without the package (%s); check PYTHONPATH" % (where,),
         }))
         return
+    forge3d_file = str(Path(forge3d_file).resolve())
     version = getattr(forge3d, "__version__", None)
     if not version or str(version).strip().lower() in ("", "unknown"):
         try:
@@ -187,14 +257,21 @@ def main():
         except Exception:
             version = "unknown"
     try:
-        import importlib
         native = importlib.import_module("forge3d._forge3d")
         if not hasattr(native, "TerrainRenderer"):
             raise RuntimeError("the native module does not expose TerrainRenderer")
+        native_file = getattr(native, "__file__", None)
+        native_path = str(Path(native_file).resolve()) if native_file else ""
+        native_sha = _sha256_file(native_path)
     except Exception as exc:
         print(json.dumps({
             "ok": False,
+            "incompatible": True,
             "version": version,
+            "pythonExecutable": exe,
+            "pythonExecutableSha256": exe_sha,
+            "forge3dFile": forge3d_file,
+            "contractVersion": CONTRACT_VERSION,
             "detail": "forge3d native module could not be loaded: %s" % (exc,),
         }))
         return
@@ -205,63 +282,410 @@ def main():
     except Exception as exc:
         print(json.dumps({
             "ok": False,
+            "incompatible": False,
             "version": version,
+            "pythonExecutable": exe,
+            "pythonExecutableSha256": exe_sha,
+            "forge3dFile": forge3d_file,
+            "nativeExtensionPath": native_path,
+            "nativeExtensionSha256": native_sha,
+            "contractVersion": CONTRACT_VERSION,
             "detail": "Studio requires rasterio and Pillow: %s" % (exc,),
         }))
         return
-    backend = adapter = None
+
+    backend = adapter = driver = driver_version = None
     software = False
     try:
-        # `device_probe()` reports the adapter as "name"; accepting the other
-        # spellings keeps an older engine usable, and the explicit software
-        # flag means a CPU fallback can never be mistaken for a GPU render.
         probe = forge3d.device_probe()
-        backend = probe.get("backend")
-        adapter = (
-            probe.get("name")
-            or probe.get("adapter_name")
-            or probe.get("adapter")
-            or probe.get("device_type")
-        )
-        software = bool(probe.get("software_fallback"))
+        if isinstance(probe, dict):
+            backend = probe.get("backend")
+            adapter = (
+                probe.get("name")
+                or probe.get("adapter_name")
+                or probe.get("adapter")
+                or probe.get("device_type")
+            )
+            driver = probe.get("driver")
+            driver_version = probe.get("driver_info") or probe.get("driver_version")
+            software = bool(probe.get("software_fallback"))
     except Exception:
         pass
-    try:
-        from forge3d.denoise_oidn import oidn_available
-        denoise = bool(oidn_available())
-    except Exception:
-        denoise = False
+
     features = None
     try:
-        # What the device actually granted — the fact every later "needs X"
-        # decision reads, instead of guessing from the adapter name.
         granted = forge3d.capabilities().get("granted")
         if isinstance(granted, list):
             features = sorted(str(name) for name in granted)
     except Exception:
         pass
+
     try:
         from forge3d._viewer_binary import find_viewer_binary
         import forge3d.viewer as viewer
         binary = find_viewer_binary(viewer.__file__)
-        detail = "engine ready (viewer binary present)"
-    except Exception as exc:
+    except Exception:
         binary = None
-        detail = "engine ready (viewer binary not found — optional: %s)" % (exc,)
+
+    caps = {
+        "render.terrain_still": _cap("unknown", "import_and_gpu_device", "not probed"),
+        "render.keyed_frame": _cap("unknown", "contract_policy", "not probed"),
+        "mesh.camera_projection": _cap("unknown", "signature_and_behavior", "not probed"),
+        "io.write_hdr": _cap("unknown", "symbol_and_bytes", "not probed"),
+        "sky.hdri_backdrop": _cap("unknown", "validation_and_behavior", "not probed"),
+        "lighting.ibl_intensity": _cap("unknown", "behavior_probe", "not probed"),
+        "frame.in_memory_aov": _cap("unknown", "behavior_probe", "not probed"),
+        "frame.terrain_projection": _cap("unknown", "behavior_probe", "not probed"),
+        "aov.albedo": _cap("unknown", "behavior_probe", "not probed"),
+        "aov.normal": _cap("unknown", "behavior_probe", "not probed"),
+        "aov.depth": _cap("unknown", "behavior_probe", "not probed"),
+        "denoise.oidn_runtime": _cap("unknown", "runtime_probe", "not probed"),
+    }
+
+    probe_dir = Path(tempfile.mkdtemp(prefix="forge3d-studio-probe-"))
+    try:
+        import numpy as np
+
+        hdr_path = probe_dir / "probe_env.hdr"
+        canonical_bytes = _write_canonical_hdr(hdr_path)
+
+        # 1. io.write_hdr (symbol + exact canonical RGBE bytes)
+        try:
+            import forge3d.io as fio
+            write_hdr = getattr(fio, "write_hdr", None)
+            if not callable(write_hdr):
+                caps["io.write_hdr"] = _cap("unsupported", "symbol_and_bytes", "forge3d.io.write_hdr is absent")
+            else:
+                out_hdr = probe_dir / "canonical_check.hdr"
+                arr = np.full((2, 2, 3), [180.0 / 256.0, 190.0 / 256.0, 205.0 / 256.0], dtype=np.float32)
+                write_hdr(out_hdr, arr)
+                actual = out_hdr.read_bytes()
+                if actual == canonical_bytes:
+                    caps["io.write_hdr"] = _cap("verified", "symbol_and_bytes", "write_hdr matches canonical RGBE bytes")
+                else:
+                    caps["io.write_hdr"] = _cap("unsupported", "symbol_and_bytes", "write_hdr bytes diverge from canonical RGBE fixture")
+        except Exception as exc:
+            caps["io.write_hdr"] = _cap("unsupported", "symbol_and_bytes", "write_hdr probe failed: %s" % (exc,))
+
+        # 2. sky.hdri_backdrop (value acceptance for SkySettings(model="hdri"))
+        try:
+            from forge3d.terrain_params import SkySettings
+            sky = SkySettings(
+                enabled=True,
+                model="hdri",
+                aerial_perspective=False,
+                turbidity=2.0,
+                sky_exposure=0.7,
+            )
+            if (
+                getattr(sky, "model", None) == "hdri"
+                and abs(float(getattr(sky, "sky_exposure", -1.0)) - 0.7) < 1e-6
+                and abs(float(getattr(sky, "turbidity", -1.0)) - 2.0) < 1e-6
+                and not bool(getattr(sky, "aerial_perspective", True))
+            ):
+                caps["sky.hdri_backdrop"] = _cap("verified", "validation_and_behavior", "SkySettings accepts model='hdri' with independent sky_exposure")
+            else:
+                caps["sky.hdri_backdrop"] = _cap("unsupported", "validation_and_behavior", "SkySettings normalized or dropped model='hdri' fields")
+        except Exception as exc:
+            caps["sky.hdri_backdrop"] = _cap("unsupported", "validation_and_behavior", "SkySettings(model='hdri') rejected: %s" % (exc,))
+
+        # 3. lighting.ibl_intensity (behavior probe on _TerrainRenderResources.env_maps + _terrain_resources_for_recipe)
+        try:
+            import forge3d.map_scene as ms
+            res_cls = getattr(ms, "_TerrainRenderResources", None)
+            helper_fn = getattr(ms, "_terrain_resources_for_recipe", None)
+            if (
+                res_cls is None
+                or not callable(getattr(res_cls, "env_maps", None))
+                or not callable(helper_fn)
+            ):
+                caps["lighting.ibl_intensity"] = _cap(
+                    "unsupported",
+                    "behavior_probe",
+                    "_TerrainRenderResources.env_maps or _terrain_resources_for_recipe is absent",
+                )
+            else:
+                env_sig = inspect.signature(res_cls.env_maps)
+                if "intensity" not in env_sig.parameters:
+                    caps["lighting.ibl_intensity"] = _cap(
+                        "unsupported",
+                        "behavior_probe",
+                        "_TerrainRenderResources.env_maps does not accept 'intensity'",
+                    )
+                else:
+                    seen_calls = []
+                    class _FakeIBL:
+                        @staticmethod
+                        def from_hdr(path, *args, **kwargs):
+                            val = kwargs.get("intensity", args[0] if args else 1.0)
+                            seen_calls.append((str(path), float(val)))
+                            return ("stub-ibl", str(path), float(val))
+                    class _FakeF3d:
+                        IBL = _FakeIBL
+                    probe_res = res_cls.__new__(res_cls)
+                    probe_res._f3d = _FakeF3d()
+                    probe_res._ibl_cache = {}
+                    r1 = probe_res.env_maps(str(hdr_path), intensity=1.0)
+                    r0 = probe_res.env_maps(str(hdr_path), intensity=0.0)
+                    r1_again = probe_res.env_maps(str(hdr_path), intensity=1.0)
+                    helper_src = ""
+                    try:
+                        helper_src = inspect.getsource(helper_fn)
+                    except Exception:
+                        helper_src = ""
+                    forwards_intensity = (
+                        "intensity=intensity" in helper_src
+                        and "intensity=1.0)" not in helper_src
+                    )
+                    if (
+                        len(seen_calls) == 2
+                        and abs(seen_calls[0][1] - 1.0) < 1e-6
+                        and abs(seen_calls[1][1] - 0.0) < 1e-6
+                        and r1 is r1_again
+                        and r1 is not r0
+                        and forwards_intensity
+                    ):
+                        caps["lighting.ibl_intensity"] = _cap(
+                            "verified",
+                            "behavior_probe",
+                            "env_maps honors intensity=0.0, separates cache keys, and _terrain_resources_for_recipe forwards requested intensity",
+                        )
+                    else:
+                        caps["lighting.ibl_intensity"] = _cap(
+                            "unsupported",
+                            "behavior_probe",
+                            "env_maps or _terrain_resources_for_recipe ignored intensity or reused stale cache: calls=%r" % (seen_calls,),
+                        )
+        except Exception as exc:
+            caps["lighting.ibl_intensity"] = _cap("unsupported", "behavior_probe", "IBL intensity probe failed: %s" % (exc,))
+
+        # 4. mesh.camera_projection (signature + tiny GPU draw with explicit camera)
+        try:
+            import forge3d.geometry as fgeom
+            fn = getattr(fgeom, "instance_mesh_gpu_render", None)
+            if not callable(fn):
+                caps["mesh.camera_projection"] = _cap("unsupported", "signature_and_behavior", "instance_mesh_gpu_render is absent")
+            else:
+                params = inspect.signature(fn).parameters
+                if "camera" not in params:
+                    caps["mesh.camera_projection"] = _cap("unsupported", "signature_and_behavior", "instance_mesh_gpu_render does not accept 'camera' parameter")
+                else:
+                    mesh_cls = getattr(fgeom, "MeshBuffers", None)
+                    prim = getattr(fgeom, "primitive_mesh", None)
+                    probe_mesh = None
+                    if callable(prim):
+                        try:
+                            probe_mesh = prim("cube")
+                        except Exception:
+                            probe_mesh = None
+                    if probe_mesh is None and mesh_cls is not None:
+                        try:
+                            probe_mesh = mesh_cls(
+                                positions=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+                                normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+                                uvs=np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+                                indices=np.array([0, 1, 2], dtype=np.uint32),
+                            )
+                        except Exception:
+                            probe_mesh = None
+                    if probe_mesh is None:
+                        caps["mesh.camera_projection"] = _cap("unsupported", "signature_and_behavior", "could not construct probe MeshBuffers to verify native camera pass")
+                    else:
+                        ident = np.eye(4, dtype=np.float32).reshape(1, 16)
+                        cam = {
+                            "eye": [0.0, -3.0, 1.5],
+                            "target": [0.0, 0.0, 0.0],
+                            "up": [0.0, 0.0, 1.0],
+                            "fov_deg": 45.0,
+                            "near": 0.1,
+                            "far": 100.0,
+                        }
+                        rgba = fn(probe_mesh, ident, 16, 16, camera=cam)
+                        arr = np.asarray(rgba)
+                        if arr.ndim == 3 and arr.shape[:2] == (16, 16) and arr.shape[2] >= 3:
+                            caps["mesh.camera_projection"] = _cap("verified", "signature_and_behavior", "instance_mesh_gpu_render accepted caller camera and produced 16x16 frame")
+                        else:
+                            caps["mesh.camera_projection"] = _cap("unsupported", "signature_and_behavior", "instance_mesh_gpu_render returned unexpected shape %r" % (arr.shape,))
+        except Exception as exc:
+            caps["mesh.camera_projection"] = _cap("unsupported", "signature_and_behavior", "mesh camera probe failed: %s" % (exc,))
+
+        # 5. render.terrain_still + frame.in_memory_aov + aov.{albedo,normal,depth} + frame.terrain_projection
+        required_scene_syms = ("MapScene", "TerrainSource", "OrbitCamera", "LightingPreset", "OutputSpec")
+        missing_syms = [s for s in required_scene_syms if not hasattr(forge3d, s)]
+        if missing_syms:
+            caps["render.terrain_still"] = _cap("unsupported", "import_and_gpu_device", "missing MapScene API symbols: %s" % (", ".join(missing_syms),))
+            caps["render.keyed_frame"] = _cap("unsupported", "contract_policy", "requires render.terrain_still")
+            for k in ("frame.in_memory_aov", "frame.terrain_projection", "aov.albedo", "aov.normal", "aov.depth"):
+                caps[k] = _cap("unsupported", "behavior_probe", "MapScene API unavailable")
+        else:
+            try:
+                heights = np.array(
+                    [
+                        [10.0, 20.0, 25.0, 15.0],
+                        [20.0, 60.0, 70.0, 25.0],
+                        [15.0, 55.0, 65.0, 20.0],
+                        [10.0, 18.0, 22.0, 12.0],
+                    ],
+                    dtype=np.float32,
+                )
+                out_png = probe_dir / "probe_still.png"
+                terrain = forge3d.TerrainSource(
+                    data=heights,
+                    crs="EPSG:3857",
+                    metadata={
+                        "source_id": "probe-dem",
+                        "width": 4,
+                        "height": 4,
+                        "bounds": [0.0, 0.0, 400.0, 400.0],
+                        "resolution": (100.0, 100.0),
+                        "terrain_span": 400.0,
+                        "asset_status": "fixture",
+                    },
+                    elevation_sampling_available=True,
+                )
+                scene = forge3d.MapScene(
+                    terrain=terrain,
+                    camera=forge3d.OrbitCamera(
+                        target=(0.0, 0.0, 30.0),
+                        distance=600.0,
+                        azimuth_deg=90.0,
+                        elevation_deg=45.0,
+                        fov_deg=45.0,
+                    ),
+                    lighting=forge3d.LightingPreset(
+                        name="probe-daylight",
+                        intensity=3.0,
+                        sun_direction=(0.5, 0.5, 0.7071),
+                        settings={
+                            "camera": {"camera_mode": "mesh:zup:north:dem"},
+                            "terrain_shading_model": "lambert_physical",
+                            "ibl": {"path": str(hdr_path)},
+                            "renderer_config": {
+                                "ibl": {"path": str(hdr_path)},
+                                "gi": {"modes": ["ibl"]},
+                                "lighting": {"exposure": 1.35},
+                                "shadows": {"enabled": False},
+                            },
+                            "overlays": [],
+                        },
+                    ),
+                    layers=[],
+                    output=forge3d.OutputSpec(
+                        width=64,
+                        height=64,
+                        format="png",
+                        path=str(out_png),
+                        aovs=("albedo", "normal", "depth"),
+                    ),
+                )
+                scene.render()
+                with Image.open(out_png) as img:
+                    ok_img = img.size == (64, 64)
+                if not ok_img:
+                    raise RuntimeError("probe still had unexpected dimensions")
+                caps["render.terrain_still"] = _cap("verified", "import_and_gpu_device", "MapScene rendered 64x64 probe still")
+                caps["render.keyed_frame"] = _cap("verified", "contract_policy", "keyed frame supported via verified terrain still renderer")
+
+                aov_frame = getattr(scene, "last_aov_frame", None)
+                if aov_frame is None:
+                    caps["frame.in_memory_aov"] = _cap("unsupported", "behavior_probe", "MapScene.last_aov_frame is not retained after render")
+                    caps["aov.albedo"] = _cap("unsupported", "behavior_probe", "requires frame.in_memory_aov")
+                    caps["aov.normal"] = _cap("unsupported", "behavior_probe", "requires frame.in_memory_aov")
+                    caps["aov.depth"] = _cap("unsupported", "behavior_probe", "requires frame.in_memory_aov")
+                else:
+                    caps["frame.in_memory_aov"] = _cap("verified", "behavior_probe", "MapScene retains per-render last_aov_frame")
+                    for ch in ("albedo", "normal", "depth"):
+                        try:
+                            has_flag = bool(getattr(aov_frame, "has_" + ch, False))
+                            getter = getattr(aov_frame, ch, None)
+                            if not has_flag or not callable(getter):
+                                caps["aov." + ch] = _cap("unsupported", "behavior_probe", "last_aov_frame missing %s plane" % (ch,))
+                            else:
+                                plane = np.asarray(getter())
+                                if plane.shape[:2] == (64, 64):
+                                    caps["aov." + ch] = _cap("verified", "behavior_probe", "aligned 64x64 %s AOV verified" % (ch,))
+                                else:
+                                    caps["aov." + ch] = _cap("unsupported", "behavior_probe", "%s AOV shape mismatch: %r" % (ch, plane.shape))
+                        except Exception as exc:
+                            caps["aov." + ch] = _cap("unsupported", "behavior_probe", "%s AOV read failed: %s" % (ch, exc))
+
+                tparams = getattr(scene, "last_terrain_params", None)
+                if tparams is None:
+                    try:
+                        from forge3d.map_scene import _build_mapscene_terrain_params
+                        tparams = _build_mapscene_terrain_params(scene.recipe, heights, (64, 64), projection_only=True)
+                    except Exception:
+                        tparams = None
+                if tparams is not None and callable(getattr(tparams, "project_terrain_points", None)) and hasattr(tparams, "clip"):
+                    caps["frame.terrain_projection"] = _cap("verified", "behavior_probe", "terrain projection params resolved with project_terrain_points and clip")
+                else:
+                    caps["frame.terrain_projection"] = _cap("unsupported", "behavior_probe", "terrain projection params unavailable")
+            except Exception as exc:
+                caps["render.terrain_still"] = _cap("unsupported", "import_and_gpu_device", "MapScene probe render failed: %s" % (exc,))
+                caps["render.keyed_frame"] = _cap("unsupported", "contract_policy", "requires render.terrain_still")
+                for k in ("frame.in_memory_aov", "frame.terrain_projection", "aov.albedo", "aov.normal", "aov.depth"):
+                    caps[k] = _cap("unsupported", "behavior_probe", "MapScene probe render failed")
+
+        # 6. denoise.oidn_runtime (runtime probe + 8x8 smoke run)
+        denoise = False
+        try:
+            from forge3d.denoise_oidn import oidn_available, oidn_denoise
+            if not bool(oidn_available()):
+                caps["denoise.oidn_runtime"] = _cap("unsupported", "runtime_probe", "oidn_available() returned False")
+            else:
+                b = np.full((8, 8, 3), 0.5, dtype=np.float32)
+                a = np.full((8, 8, 3), 0.5, dtype=np.float32)
+                n = np.zeros((8, 8, 3), dtype=np.float32)
+                n[..., 2] = 1.0
+                out_d = np.asarray(oidn_denoise(b, a, n, hdr=False, quality="high"))
+                if out_d.shape == (8, 8, 3) and bool(np.isfinite(out_d).all()):
+                    denoise = True
+                    caps["denoise.oidn_runtime"] = _cap("verified", "runtime_probe", "OIDN runtime denoised 8x8 linear probe")
+                else:
+                    caps["denoise.oidn_runtime"] = _cap("unsupported", "runtime_probe", "OIDN returned unexpected output shape or non-finite samples")
+        except Exception as exc:
+            caps["denoise.oidn_runtime"] = _cap("unsupported", "runtime_probe", "OIDN unavailable: %s" % (exc,))
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+    still_ok = caps["render.terrain_still"]["status"] == "verified"
+    all_verified = all(entry["status"] == "verified" for entry in caps.values())
+    if not still_ok:
+        readiness = "incompatible"
+        detail = "engine incompatible: " + caps["render.terrain_still"]["detail"]
+    elif all_verified:
+        readiness = "verified"
+        detail = "engine verified (all contract capabilities ready)"
+    else:
+        missing_caps = sorted(k for k, v in caps.items() if v["status"] != "verified")
+        readiness = "limited"
+        detail = "engine limited (basic terrain stills ready; unavailable: %s)" % (", ".join(missing_caps),)
+
     print(json.dumps({
-        "ok": True,
+        "ok": still_ok,
+        "incompatible": not still_ok,
+        "readiness": readiness,
         "version": version,
         "viewer": binary,
         "detail": detail,
         "backend": backend,
         "adapter": adapter,
+        "driver": driver,
+        "driverVersion": driver_version,
         "software": software,
         "denoise": denoise,
         "features": features,
+        "pythonExecutable": exe,
+        "pythonExecutableSha256": exe_sha,
+        "forge3dFile": forge3d_file,
+        "nativeExtensionPath": native_path,
+        "nativeExtensionSha256": native_sha,
+        "contractVersion": CONTRACT_VERSION,
+        "capabilities": caps,
     }))
 
 main()
-"#;
+"##;
 
 /// Sample a local DEM in the same physical units as the Gallery preview.
 const PREVIEW_SCRIPT: &str = concat!(
@@ -280,10 +704,81 @@ except Exception as exc:
 "#
 );
 
+/// High-level render readiness separated from discovery (B01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineReadiness {
+    Missing,
+    Incompatible,
+    Limited,
+    Verified,
+}
+
+impl EngineReadiness {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Verified => 0,
+            Self::Missing => 1,
+            Self::Limited => 2,
+            Self::Incompatible => 3,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Incompatible => "incompatible",
+            Self::Limited => "limited",
+            Self::Verified => "verified",
+        }
+    }
+}
+
+/// Per-capability probe verdict (unprobed capabilities stay `Unknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityState {
+    Verified,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityProbe {
+    pub status: CapabilityState,
+    pub probe_kind: String,
+    pub detail: String,
+}
+
+/// Cryptographically bound engine identity tying probe claims to exact binaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineIdentity {
+    pub python_executable: String,
+    pub python_executable_sha256: Option<String>,
+    pub package_version: String,
+    pub forge3d_file: String,
+    pub native_extension_path: String,
+    pub native_extension_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheel_sha256: Option<String>,
+    pub adapter: String,
+    pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    pub contract_version: String,
+    pub fingerprint: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineStatus {
     pub available: bool,
+    pub readiness: EngineReadiness,
+    pub contract_version: String,
     /// Interpreter that was probed (the one Rendered mode will use).
     pub python: String,
     /// Exact `PYTHONPATH` used by the successful probe. The renderer reuses
@@ -305,8 +800,185 @@ pub struct EngineStatus {
     /// Device features the adapter actually granted (`forge3d.capabilities()`
     /// `granted`), sorted. `None` when the probe could not ask.
     pub features: Option<Vec<String>>,
+    /// Cryptographic identity of interpreter, package, native binary, driver and contract.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<EngineIdentity>,
+    /// Per-capability probe evidence keyed by A04 contract capability ID.
+    pub capabilities: BTreeMap<String, CapabilityProbe>,
+    /// Actionable remediation guidance when missing, incompatible or limited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
     /// Always present: what is missing, or what is ready.
     pub detail: String,
+}
+
+impl EngineStatus {
+    pub fn capability_state(&self, capability: &str) -> CapabilityState {
+        self.capabilities
+            .get(capability)
+            .map(|probe| probe.status)
+            .unwrap_or(CapabilityState::Unknown)
+    }
+
+    pub fn is_capability_verified(&self, capability: &str) -> bool {
+        self.available && self.capability_state(capability) == CapabilityState::Verified
+    }
+
+    #[cfg(test)]
+    pub fn verified_capabilities(&self) -> Vec<String> {
+        if !self.available {
+            return Vec::new();
+        }
+        self.capabilities
+            .iter()
+            .filter(|(_, v)| v.status == CapabilityState::Verified)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.identity.as_ref().map(|id| id.fingerprint.as_str())
+    }
+
+    /// Build the A04 contract `engineIdentity` JSON object for receipts and sidecars.
+    pub fn contract_engine_identity_json(&self) -> serde_json::Value {
+        if let Some(id) = &self.identity {
+            let native_sha = if is_valid_sha256_hex(&id.native_extension_sha256) {
+                id.native_extension_sha256.clone()
+            } else {
+                "0".repeat(64)
+            };
+            let mut obj = serde_json::json!({
+                "pythonExecutable": non_empty_or(&id.python_executable, &self.python),
+                "packageVersion": non_empty_or(&id.package_version, "unknown"),
+                "forge3dFile": non_empty_or(&id.forge3d_file, "unknown"),
+                "nativeExtensionPath": non_empty_or(&id.native_extension_path, "unknown"),
+                "nativeExtensionSha256": native_sha,
+                "adapter": non_empty_or(&id.adapter, "unknown"),
+                "backend": non_empty_or(&id.backend, "unknown"),
+                "driverVersion": id.driver_version,
+                "contractVersion": studio_core::renderer_contract::CONTRACT_VERSION,
+            });
+            if let Some(wheel) = &id.wheel_sha256 {
+                if is_valid_sha256_hex(wheel) {
+                    obj["wheelSha256"] = serde_json::json!(wheel);
+                }
+            }
+            obj
+        } else {
+            serde_json::json!({
+                "pythonExecutable": non_empty_or(&self.python, "unknown"),
+                "packageVersion": self.package_version.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown"),
+                "forge3dFile": "unknown",
+                "nativeExtensionPath": "unknown",
+                "nativeExtensionSha256": "0".repeat(64),
+                "adapter": self.adapter.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown"),
+                "backend": self.backend.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown"),
+                "driverVersion": serde_json::Value::Null,
+                "contractVersion": studio_core::renderer_contract::CONTRACT_VERSION,
+            })
+        }
+    }
+}
+
+fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if value.trim().is_empty() {
+        fallback
+    } else {
+        value
+    }
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn sha256_file(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_identity_fingerprint(
+    python_executable: &str,
+    python_sha: Option<&str>,
+    python_path: Option<&str>,
+    forge3d_file: &str,
+    native_path: &str,
+    native_sha: &str,
+    adapter: &str,
+    backend: &str,
+    driver_version: Option<&str>,
+    contract_version: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        python_executable,
+        python_sha.unwrap_or(""),
+        python_path.unwrap_or(""),
+        forge3d_file,
+        native_path,
+        native_sha,
+        adapter,
+        backend,
+        driver_version.unwrap_or(""),
+        contract_version,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn default_unknown_capabilities(reason: &str) -> BTreeMap<String, CapabilityProbe> {
+    let mut caps = BTreeMap::new();
+    for &cap in &CONTRACT_CAPABILITIES {
+        caps.insert(
+            cap.to_owned(),
+            CapabilityProbe {
+                status: CapabilityState::Unknown,
+                probe_kind: "unprobed".to_owned(),
+                detail: reason.to_owned(),
+            },
+        );
+    }
+    caps
+}
+
+fn default_remediation_for(readiness: EngineReadiness, detail: &str) -> Option<String> {
+    match readiness {
+        EngineReadiness::Verified => None,
+        EngineReadiness::Missing => Some(format!(
+            "{detail}. Install forge3d, rasterio and Pillow in a dedicated Python environment and set FORGE3D_STUDIO_PYTHON to that interpreter."
+        )),
+        EngineReadiness::Incompatible => Some(format!(
+            "{detail}. Select a compatible Forge3D wheel (not an unbuilt folder or corrupt native binary) via FORGE3D_STUDIO_PYTHON."
+        )),
+        EngineReadiness::Limited => Some(
+            "Basic terrain stills are supported on this engine, but unverified advanced features (meshes, HDRI backdrop, non-default IBL, AOVs, denoise, or map plates) are blocked until a qualified Forge3D engine build is selected.".to_owned(),
+        ),
+    }
 }
 
 pub struct Forge3dState {
@@ -329,12 +1001,74 @@ impl Forge3dState {
         }
     }
 
+    /// Returns false if interpreter or native extension bytes changed on disk
+    /// since this status was probed — even if the package version string did
+    /// not change (B01 DoD #3).
+    pub fn is_status_fresh(status: &EngineStatus) -> bool {
+        let Some(identity) = &status.identity else {
+            return true;
+        };
+        if let Some(expected_py_sha) = identity.python_executable_sha256.as_deref() {
+            if is_valid_sha256_hex(expected_py_sha) {
+                let current_py_sha = sha256_file(Path::new(&identity.python_executable));
+                if current_py_sha.as_deref() != Some(expected_py_sha) {
+                    return false;
+                }
+            }
+        }
+        if is_valid_sha256_hex(&identity.native_extension_sha256)
+            && !identity.native_extension_path.is_empty()
+        {
+            let current_native_sha = sha256_file(Path::new(&identity.native_extension_path));
+            if current_native_sha.as_deref() != Some(identity.native_extension_sha256.as_str()) {
+                return false;
+            }
+        }
+        if !identity.forge3d_file.is_empty() && !Path::new(&identity.forge3d_file).is_file() {
+            return false;
+        }
+        true
+    }
+
+    /// Drop any cached engine probe (e.g. after environment or binary changes).
+    pub fn invalidate(&self) {
+        if let Ok(mut guard) = self.engine.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Verify the live engine identity against an optional expected fingerprint
+    /// (recorded at enqueue time). If binaries changed on disk, invalidates the
+    /// cache and re-probes; if the fingerprint disagrees with `expected`, blocks
+    /// stale admission.
+    pub fn verify_engine_for_admission(
+        &self,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<EngineStatus, Box<(EngineStatus, String)>> {
+        let mut status = self.probe(false);
+        if !Self::is_status_fresh(&status) {
+            self.invalidate();
+            status = self.probe(true);
+        }
+        if let Some(expected) = expected_fingerprint {
+            if !expected.is_empty() && status.fingerprint() != Some(expected) {
+                return Err(Box::new((
+                    status,
+                    "Engine identity changed after render was queued; re-verify and resubmit."
+                        .to_owned(),
+                )));
+            }
+        }
+        Ok(status)
+    }
+
     /// A render retry may discover a dependency installed since Studio started.
     pub fn ready_render_engine(&self) -> Result<EngineStatus, String> {
         let status = self.probe(false);
-        if status.available {
+        if status.available && Self::is_status_fresh(&status) {
             return Ok(status);
         }
+        self.invalidate();
         let refreshed = self.probe(true);
         if refreshed.available {
             Ok(refreshed)
@@ -377,42 +1111,55 @@ impl Forge3dState {
             .unwrap_or_else(|| "no Python interpreter was found".to_owned()))
     }
 
-    /// Probe the engine once and cache the result.
+    /// Probe the engine once and cache the result. Automatically invalidates
+    /// cached results if the interpreter or native extension bytes changed.
     pub fn probe(&self, force: bool) -> EngineStatus {
         if !force {
             if let Some(cached) = self.engine.lock().ok().and_then(|guard| guard.clone()) {
-                return cached;
+                if Self::is_status_fresh(&cached) {
+                    return cached;
+                }
+                self.invalidate();
             }
         }
 
         // Keep the *most informative* failure, not the last one: an interpreter
-        // that imports forge3d but lacks the viewer binary is far more useful
-        // than "python3: no module named forge3d".
+        // that imports forge3d but is incompatible is far more useful than
+        // "python3: no module named forge3d".
         let mut best: Option<EngineStatus> = None;
 
         for python in interpreter_candidates() {
             for python_path in python_path_candidates() {
                 match probe_interpreter(&python, python_path.as_deref()) {
                     Ok(status) => {
-                        if status.available {
+                        if status.readiness == EngineReadiness::Verified {
                             if let Ok(mut guard) = self.engine.lock() {
                                 *guard = Some(status.clone());
                             }
                             return status;
                         }
-                        let better = status.package_version.is_some();
-                        let current = best
+                        if best
                             .as_ref()
-                            .map(|entry| entry.package_version.is_some())
-                            .unwrap_or(false);
-                        if best.is_none() || (better && !current) {
+                            .map(|current| candidate_rank(&status) > candidate_rank(current))
+                            .unwrap_or(true)
+                        {
                             best = Some(status);
                         }
                     }
                     Err(detail) => {
                         if best.is_none() {
+                            let incompatible = detail.contains("invalid JSON")
+                                || detail.contains("did not answer");
+                            let readiness = if incompatible {
+                                EngineReadiness::Incompatible
+                            } else {
+                                EngineReadiness::Missing
+                            };
                             best = Some(EngineStatus {
                                 available: false,
+                                readiness,
+                                contract_version: studio_core::renderer_contract::CONTRACT_VERSION
+                                    .to_owned(),
                                 python: python.clone(),
                                 python_path: None,
                                 package_version: None,
@@ -422,6 +1169,9 @@ impl Forge3dState {
                                 denoise: None,
                                 software: None,
                                 features: None,
+                                identity: None,
+                                capabilities: default_unknown_capabilities(&detail),
+                                remediation: default_remediation_for(readiness, &detail),
                                 detail,
                             });
                         }
@@ -430,18 +1180,26 @@ impl Forge3dState {
             }
         }
 
-        let last = best.unwrap_or(EngineStatus {
-            available: false,
-            python: "python3".to_owned(),
-            python_path: None,
-            package_version: None,
-            viewer_binary: None,
-            backend: None,
-            adapter: None,
-            denoise: None,
-            software: None,
-            features: None,
-            detail: "no Python interpreter was found".to_owned(),
+        let last = best.unwrap_or_else(|| {
+            let detail = "no Python interpreter was found".to_owned();
+            EngineStatus {
+                available: false,
+                readiness: EngineReadiness::Missing,
+                contract_version: studio_core::renderer_contract::CONTRACT_VERSION.to_owned(),
+                python: "python3".to_owned(),
+                python_path: None,
+                package_version: None,
+                viewer_binary: None,
+                backend: None,
+                adapter: None,
+                denoise: None,
+                software: None,
+                features: None,
+                identity: None,
+                capabilities: default_unknown_capabilities(&detail),
+                remediation: default_remediation_for(EngineReadiness::Missing, &detail),
+                detail,
+            }
         });
         if let Ok(mut guard) = self.engine.lock() {
             *guard = Some(last.clone());
@@ -1541,10 +2299,13 @@ fn labeled_interpreter_candidates() -> Vec<(String, String)> {
     let mut candidates: Vec<(String, String)> = Vec::new();
 
     if let Some(python) = std::env::var_os("FORGE3D_STUDIO_PYTHON") {
-        candidates.push((
-            "FORGE3D_STUDIO_PYTHON".to_owned(),
-            python.to_string_lossy().into_owned(),
-        ));
+        let explicit = python.to_string_lossy().into_owned();
+        if !explicit.trim().is_empty() {
+            // An explicit interpreter selection must never silently fall back
+            // to a different global Python on PATH (A02 / B01).
+            candidates.push(("FORGE3D_STUDIO_PYTHON".to_owned(), explicit));
+            return candidates;
+        }
     }
 
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -1555,7 +2316,11 @@ fn labeled_interpreter_candidates() -> Vec<(String, String)> {
         roots.extend(current.ancestors().take(6).map(Path::to_path_buf));
     }
     for root in roots {
-        let venv = root.join(".venv").join("bin").join("python");
+        let venv = if cfg!(windows) {
+            root.join(".venv").join("Scripts").join("python.exe")
+        } else {
+            root.join(".venv").join("bin").join("python")
+        };
         if venv.is_file() {
             let candidate = venv.to_string_lossy().into_owned();
             candidates.push(("repo .venv".to_owned(), candidate));
@@ -1597,11 +2362,36 @@ fn python_path_entries() -> Option<String> {
     None
 }
 
-/// Package search paths the probe tries, in order. The checkout is a dev
-/// convenience, not a requirement: when its native extension is absent or
-/// cannot load, the same interpreter's installed wheel must get a turn.
+/// Package search paths the probe tries, in order. When the caller explicitly
+/// selected `FORGE3D_STUDIO_PYTHON`, respect their `PYTHONPATH` verbatim rather
+/// than silently prepending an ancestor source checkout (which could shadow an
+/// isolated wheel lane). Otherwise, try the repo checkout first and fall back
+/// to installed packages.
 fn python_path_candidates() -> Vec<Option<String>> {
-    python_path_candidates_for(python_path_entries(), std::env::var("PYTHONPATH").ok())
+    let existing = std::env::var("PYTHONPATH").ok();
+    if std::env::var("FORGE3D_STUDIO_PYTHON")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return vec![existing.filter(|p| !p.trim().is_empty())];
+    }
+    python_path_candidates_for(python_path_entries(), existing)
+}
+
+fn candidate_rank(status: &EngineStatus) -> (u8, usize, u8) {
+    let tier = match status.readiness {
+        EngineReadiness::Verified => 3,
+        EngineReadiness::Limited => 2,
+        EngineReadiness::Incompatible => 1,
+        EngineReadiness::Missing => 0,
+    };
+    let verified_count = status
+        .capabilities
+        .values()
+        .filter(|cap| cap.status == CapabilityState::Verified)
+        .count();
+    let has_pkg = u8::from(status.package_version.is_some());
+    (tier, verified_count, has_pkg)
 }
 
 fn python_path_candidates_for(
@@ -1793,19 +2583,24 @@ fn probe_interpreter_with_args(
     ))
 }
 
-/// A stranger-readable probe result for `--engine-check`.
+/// A stranger-readable (or `--json` machine-readable) probe result for `--engine-check`.
 ///
-/// One line per candidate, then a one-line verdict. Exit codes: 0 found,
-/// 1 not found. Deliberately no auto-install, no sudo, and no bare-python
-/// fallback that cannot see forge3d.
+/// Distinguishes all four B01 readiness levels:
+/// - `0`: `verified` (all contract capabilities verified)
+/// - `1`: `missing` (no usable interpreter or required packages absent)
+/// - `2`: `limited` (basic terrain stills ready; some advanced capabilities unverified)
+/// - `3`: `incompatible` (found package/binary cannot safely render basic terrain stills)
 pub fn engine_check() -> i32 {
-    // The candidates list is never empty: `PATH python3` and `PATH python`
-    // are always the last entries. (Duplicates, e.g. an env var pointing at
-    // `python3` itself, are dropped by the retain in
-    // `labeled_interpreter_candidates`.)
+    let json_mode = std::env::args().any(|arg| arg == "--json" || arg == "--engine-check-json");
     let candidates = labeled_interpreter_candidates();
-    println!("{:<24}interpreter  result", "candidate");
-    let mut found: Option<(String, String)> = None;
+    let mut selected: Option<(String, EngineStatus)> = None;
+    let mut best_failure: Option<(String, EngineStatus)> = None;
+    let mut tried: Vec<serde_json::Value> = Vec::new();
+
+    if !json_mode {
+        println!("{:<24}interpreter  result", "candidate");
+    }
+
     for (label, candidate) in &candidates {
         for python_path in python_path_candidates() {
             let path_label = if python_path.is_some() {
@@ -1814,38 +2609,185 @@ pub fn engine_check() -> i32 {
                 " (installed)"
             };
             match probe_interpreter(candidate, python_path.as_deref()) {
-                Ok(status) if status.available => {
+                Ok(status) => {
                     let version = status.package_version.as_deref().unwrap_or("unversioned");
-                    println!(
-                        "{:<24}{}  ok (forge3d {version}){path_label}",
-                        label, candidate
-                    );
-                    if found.is_none() {
-                        found = Some((label.clone(), version.to_owned()));
+                    if !json_mode {
+                        if status.available {
+                            println!(
+                                "{:<24}{}  {} (forge3d {version}){path_label}",
+                                label,
+                                candidate,
+                                status.readiness.as_str()
+                            );
+                        } else {
+                            let detail = status.detail.lines().next().unwrap_or("unavailable");
+                            println!(
+                                "{:<24}{}  {}: {}{}",
+                                label,
+                                candidate,
+                                status.readiness.as_str(),
+                                detail,
+                                path_label
+                            );
+                        }
+                    }
+                    tried.push(serde_json::json!({
+                        "candidate": label,
+                        "interpreter": candidate,
+                        "pythonPath": python_path,
+                        "readiness": status.readiness,
+                        "available": status.available,
+                        "version": status.package_version,
+                        "detail": status.detail,
+                    }));
+                    if status.available {
+                        let replace = selected
+                            .as_ref()
+                            .map(|(_, cur)| candidate_rank(&status) > candidate_rank(cur))
+                            .unwrap_or(true);
+                        if replace {
+                            selected = Some((label.clone(), status));
+                        }
+                    } else {
+                        let replace = best_failure
+                            .as_ref()
+                            .map(|(_, cur)| candidate_rank(&status) > candidate_rank(cur))
+                            .unwrap_or(true);
+                        if replace {
+                            best_failure = Some((label.clone(), status));
+                        }
                     }
                 }
-                Ok(status) => {
-                    let detail = status.detail.lines().next().unwrap_or("unavailable");
-                    println!("{:<24}{}  fail: {}{}", label, candidate, detail, path_label);
-                }
                 Err(error) => {
-                    let detail = error.lines().next().unwrap_or("probe failed");
-                    println!("{:<24}{}  fail: {}{}", label, candidate, detail, path_label);
+                    let detail = error.lines().next().unwrap_or("probe failed").to_owned();
+                    let incompatible =
+                        detail.contains("invalid JSON") || detail.contains("did not answer");
+                    let readiness = if incompatible {
+                        EngineReadiness::Incompatible
+                    } else {
+                        EngineReadiness::Missing
+                    };
+                    if !json_mode {
+                        println!(
+                            "{:<24}{}  {}: {}{}",
+                            label,
+                            candidate,
+                            readiness.as_str(),
+                            detail,
+                            path_label
+                        );
+                    }
+                    tried.push(serde_json::json!({
+                        "candidate": label,
+                        "interpreter": candidate,
+                        "pythonPath": python_path,
+                        "readiness": readiness,
+                        "available": false,
+                        "detail": detail,
+                    }));
+                    if best_failure.is_none() {
+                        best_failure = Some((
+                            label.clone(),
+                            EngineStatus {
+                                available: false,
+                                readiness,
+                                contract_version: studio_core::renderer_contract::CONTRACT_VERSION
+                                    .to_owned(),
+                                python: candidate.clone(),
+                                python_path: python_path.clone(),
+                                package_version: None,
+                                viewer_binary: None,
+                                backend: None,
+                                adapter: None,
+                                denoise: None,
+                                software: None,
+                                features: None,
+                                identity: None,
+                                capabilities: default_unknown_capabilities(&detail),
+                                remediation: default_remediation_for(readiness, &detail),
+                                detail,
+                            },
+                        ));
+                    }
                 }
             }
         }
     }
-    match found {
-        Some((label, version)) => {
-            println!("\nengine: found via {label} (forge3d {version})");
-            0
-        }
+
+    let chosen = selected.or(best_failure);
+    let (label, status) = match chosen {
+        Some(pair) => pair,
         None => {
-            println!("\nengine: not found");
+            let detail = "no Python interpreter was found".to_owned();
+            (
+                "none".to_owned(),
+                EngineStatus {
+                    available: false,
+                    readiness: EngineReadiness::Missing,
+                    contract_version: studio_core::renderer_contract::CONTRACT_VERSION.to_owned(),
+                    python: "python3".to_owned(),
+                    python_path: None,
+                    package_version: None,
+                    viewer_binary: None,
+                    backend: None,
+                    adapter: None,
+                    denoise: None,
+                    software: None,
+                    features: None,
+                    identity: None,
+                    capabilities: default_unknown_capabilities(&detail),
+                    remediation: default_remediation_for(EngineReadiness::Missing, &detail),
+                    detail,
+                },
+            )
+        }
+    };
+
+    let code = status.readiness.exit_code();
+    if json_mode {
+        let report = serde_json::json!({
+            "schemaVersion": studio_core::renderer_contract::CONTRACT_VERSION,
+            "selectedCandidate": label,
+            "exitCode": code,
+            "engine": status,
+            "candidatesTried": tried,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+        );
+        return code;
+    }
+
+    let version = status.package_version.as_deref().unwrap_or("unversioned");
+    match status.readiness {
+        EngineReadiness::Verified => {
+            println!("\nengine: verified via {label} (forge3d {version})");
+        }
+        EngineReadiness::Limited => {
+            println!("\nengine: limited via {label} (forge3d {version})");
+            println!("reason: {}", status.detail);
+        }
+        EngineReadiness::Incompatible => {
+            println!("\nengine: incompatible via {label} (forge3d {version})");
+            println!("reason: {}", status.detail);
             print_engine_check_remedies();
-            1
+        }
+        EngineReadiness::Missing => {
+            println!("\nengine: not found");
+            println!("reason: {}", status.detail);
+            print_engine_check_remedies();
         }
     }
+    if let Some(id) = &status.identity {
+        println!("python: {}", id.python_executable);
+        println!("package: {}", id.forge3d_file);
+        println!(
+            "native: {} (sha256:{})",
+            id.native_extension_path, id.native_extension_sha256
+        );
+    }
+    code
 }
 
 fn print_engine_check_remedies() {
@@ -1879,33 +2821,219 @@ fn merge_python_path(path: String, existing: Option<String>) -> String {
 
 /// Map one probe JSON object onto [`EngineStatus`].
 ///
-/// Split out from the process plumbing so the wire shape (including a missing
-/// `features` key from an older engine) is testable without Python.
+/// Unprobed capabilities always default to `CapabilityState::Unknown`. A failed
+/// or malformed probe yields zero positive capability claims.
 pub(crate) fn engine_status_from_probe(
     python: &str,
     python_path: Option<String>,
     value: &serde_json::Value,
 ) -> EngineStatus {
+    let raw_ok = value.get("ok").and_then(|ok| ok.as_bool()).unwrap_or(false);
+    let detail = value
+        .get("detail")
+        .and_then(|detail| detail.as_str())
+        .unwrap_or("the engine probe returned no detail")
+        .to_owned();
+    let package_version = value
+        .get("version")
+        .and_then(|version| version.as_str())
+        .map(str::to_owned);
+    let backend = value
+        .get("backend")
+        .and_then(|backend| backend.as_str())
+        .map(str::to_owned);
+    let adapter = value
+        .get("adapter")
+        .and_then(|adapter| adapter.as_str())
+        .map(str::to_owned);
+    let driver = value
+        .get("driver")
+        .and_then(|d| d.as_str())
+        .map(str::to_owned);
+    let driver_version = value
+        .get("driverVersion")
+        .and_then(|d| d.as_str())
+        .map(str::to_owned);
+    let contract_version = value
+        .get("contractVersion")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(studio_core::renderer_contract::CONTRACT_VERSION)
+        .to_owned();
+
+    let mut capabilities = default_unknown_capabilities(if raw_ok {
+        "not probed"
+    } else {
+        detail.as_str()
+    });
+    let mut had_capability_map = false;
+    if raw_ok {
+        if let Some(map) = value.get("capabilities").and_then(|v| v.as_object()) {
+            had_capability_map = true;
+            for &cap in &CONTRACT_CAPABILITIES {
+                if let Some(entry) = map.get(cap).and_then(|v| v.as_object()) {
+                    let status = match entry.get("status").and_then(|v| v.as_str()) {
+                        Some("verified") => CapabilityState::Verified,
+                        Some("unsupported") => CapabilityState::Unsupported,
+                        _ => CapabilityState::Unknown,
+                    };
+                    let probe_kind = entry
+                        .get("probeKind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("probe")
+                        .to_owned();
+                    let cap_detail = entry
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    capabilities.insert(
+                        cap.to_owned(),
+                        CapabilityProbe {
+                            status,
+                            probe_kind,
+                            detail: cap_detail,
+                        },
+                    );
+                }
+            }
+        }
+    } else {
+        for entry in capabilities.values_mut() {
+            entry.status = CapabilityState::Unsupported;
+        }
+    }
+
+    let (available, readiness) = if !raw_ok {
+        let explicit_incompatible = value
+            .get("incompatible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                detail.contains("native module")
+                    || detail.contains("folder without the package")
+                    || detail.contains("TerrainRenderer")
+                    || detail.contains("MapScene")
+            });
+        (
+            false,
+            if explicit_incompatible {
+                EngineReadiness::Incompatible
+            } else {
+                EngineReadiness::Missing
+            },
+        )
+    } else if had_capability_map {
+        let still_verified = capabilities
+            .get("render.terrain_still")
+            .is_some_and(|c| c.status == CapabilityState::Verified);
+        if !still_verified {
+            (false, EngineReadiness::Incompatible)
+        } else if capabilities
+            .values()
+            .all(|c| c.status == CapabilityState::Verified)
+        {
+            (true, EngineReadiness::Verified)
+        } else {
+            (true, EngineReadiness::Limited)
+        }
+    } else {
+        // Legacy/minimal probe payload without a capability map: keep basic
+        // availability for older unit fixtures, while treating every unprobed
+        // capability as Unknown (`Limited`, never `Verified`).
+        (true, EngineReadiness::Limited)
+    };
+
+    let py_exe = value
+        .get("pythonExecutable")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(python)
+        .to_owned();
+    let py_sha = value
+        .get("pythonExecutableSha256")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .or_else(|| sha256_file(Path::new(&py_exe)));
+    let forge3d_file = value
+        .get("forge3dFile")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let native_path = value
+        .get("nativeExtensionPath")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let native_sha = value
+        .get("nativeExtensionSha256")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            native_path
+                .as_deref()
+                .and_then(|p| sha256_file(Path::new(p)))
+        });
+
+    let identity = if forge3d_file.is_some() || native_path.is_some() || available {
+        let f3d_str = forge3d_file.unwrap_or_default();
+        let nat_path_str = native_path.unwrap_or_default();
+        let nat_sha_str = native_sha.unwrap_or_default();
+        let adapter_str = adapter.clone().unwrap_or_else(|| "unknown".to_owned());
+        let backend_str = backend.clone().unwrap_or_else(|| "unknown".to_owned());
+        let pkg_ver = package_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let fingerprint = compute_identity_fingerprint(
+            &py_exe,
+            py_sha.as_deref(),
+            python_path.as_deref(),
+            &f3d_str,
+            &nat_path_str,
+            &nat_sha_str,
+            &adapter_str,
+            &backend_str,
+            driver_version.as_deref(),
+            &contract_version,
+        );
+        Some(EngineIdentity {
+            python_executable: py_exe,
+            python_executable_sha256: py_sha,
+            package_version: pkg_ver,
+            forge3d_file: f3d_str,
+            native_extension_path: nat_path_str,
+            native_extension_sha256: nat_sha_str,
+            wheel_sha256: value
+                .get("wheelSha256")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            adapter: adapter_str,
+            backend: backend_str,
+            driver,
+            driver_version,
+            contract_version: contract_version.clone(),
+            fingerprint,
+        })
+    } else {
+        None
+    };
+
+    let remediation = value
+        .get("remediation")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .or_else(|| default_remediation_for(readiness, &detail));
+
     EngineStatus {
-        available: value.get("ok").and_then(|ok| ok.as_bool()).unwrap_or(false),
+        available,
+        readiness,
+        contract_version,
         python: python.to_owned(),
         python_path,
-        package_version: value
-            .get("version")
-            .and_then(|version| version.as_str())
-            .map(str::to_owned),
+        package_version,
         viewer_binary: value
             .get("viewer")
             .and_then(|viewer| viewer.as_str())
             .map(str::to_owned),
-        backend: value
-            .get("backend")
-            .and_then(|backend| backend.as_str())
-            .map(str::to_owned),
-        adapter: value
-            .get("adapter")
-            .and_then(|adapter| adapter.as_str())
-            .map(str::to_owned),
+        backend,
+        adapter,
         denoise: value.get("denoise").and_then(|denoise| denoise.as_bool()),
         software: value
             .get("software")
@@ -1917,11 +3045,10 @@ pub(crate) fn engine_status_from_probe(
                     .collect()
             })
         }),
-        detail: value
-            .get("detail")
-            .and_then(|detail| detail.as_str())
-            .unwrap_or("the engine probe returned no detail")
-            .to_owned(),
+        identity,
+        capabilities,
+        remediation,
+        detail,
     }
 }
 
@@ -1998,6 +3125,7 @@ mod tests {
         std::fs::create_dir_all(installed.join("forge3d")).unwrap();
         std::fs::create_dir_all(installed.join("rasterio")).unwrap();
         std::fs::create_dir_all(installed.join("PIL")).unwrap();
+        std::fs::create_dir_all(installed.join("numpy")).unwrap();
         std::fs::write(
             checkout.join("forge3d/__init__.py"),
             "__version__ = '1.52.0'\n",
@@ -2005,7 +3133,26 @@ mod tests {
         .unwrap();
         std::fs::write(
             installed.join("forge3d/__init__.py"),
-            "__version__ = '1.52.0'\n",
+            concat!(
+                "__version__ = '1.52.0'\n",
+                "class TerrainSource:\n",
+                "    def __init__(self, **kw): pass\n",
+                "class OrbitCamera:\n",
+                "    def __init__(self, **kw): pass\n",
+                "class LightingPreset:\n",
+                "    def __init__(self, **kw): pass\n",
+                "class OutputSpec:\n",
+                "    def __init__(self, **kw): self.path = kw.get('path')\n",
+                "class MapScene:\n",
+                "    def __init__(self, **kw):\n",
+                "        self.output = kw.get('output')\n",
+                "        self.recipe = {}\n",
+                "        self.last_aov_frame = None\n",
+                "        self.last_terrain_params = None\n",
+                "    def render(self):\n",
+                "        from pathlib import Path\n",
+                "        Path(self.output.path).write_bytes(b'stub')\n",
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -2014,11 +3161,28 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            installed.join("numpy/__init__.py"),
+            "float32 = float\ndef array(v, dtype=None): return v\ndef full(shape, val, dtype=None): return val\ndef asarray(v): return v\n",
+        )
+        .unwrap();
+        std::fs::write(
             installed.join("rasterio/__init__.py"),
             "class Env: pass\ndef open(*args, **kwargs): pass\n",
         )
         .unwrap();
-        std::fs::write(installed.join("PIL/__init__.py"), "class Image: pass\n").unwrap();
+        std::fs::write(
+            installed.join("PIL/__init__.py"),
+            concat!(
+                "class _Img:\n",
+                "    size = (64, 64)\n",
+                "    def __enter__(self): return self\n",
+                "    def __exit__(self, *a): return False\n",
+                "class Image:\n",
+                "    @staticmethod\n",
+                "    def open(p): return _Img()\n",
+            ),
+        )
+        .unwrap();
 
         let candidates = super::python_path_candidates_for(
             Some(checkout.to_string_lossy().into_owned()),
@@ -2326,5 +3490,162 @@ fn a_failed_probe_stays_unavailable() {
             .expect("probe JSON parses");
     let status = engine_status_from_probe("python3", None, &value);
     assert!(!status.available);
+    assert_eq!(status.readiness, EngineReadiness::Missing);
     assert_eq!(status.detail, "import forge3d failed: no module");
+    assert!(status.verified_capabilities().is_empty());
+}
+
+#[test]
+fn readiness_tiers_and_unprobed_capabilities_are_distinguished() {
+    // Missing
+    let missing = engine_status_from_probe(
+        "python3",
+        None,
+        &serde_json::json!({"ok": false, "detail": "import forge3d failed: No module named 'forge3d'"}),
+    );
+    assert_eq!(missing.readiness, EngineReadiness::Missing);
+    assert_eq!(missing.readiness.exit_code(), 1);
+    assert!(!missing.available);
+    assert!(missing.verified_capabilities().is_empty());
+
+    // Incompatible (namespace shadow / missing native)
+    let shadow = engine_status_from_probe(
+        "python3",
+        None,
+        &serde_json::json!({"ok": false, "incompatible": true, "detail": "import forge3d found a folder without the package"}),
+    );
+    assert_eq!(shadow.readiness, EngineReadiness::Incompatible);
+    assert_eq!(shadow.readiness.exit_code(), 3);
+    assert!(!shadow.available);
+    assert!(shadow.verified_capabilities().is_empty());
+
+    // Legacy probe with no capability map: unprobed capabilities stay Unknown
+    let unprobed = engine_status_from_probe(
+        "python3",
+        None,
+        &serde_json::json!({"ok": true, "version": "1.53.1", "detail": "engine ready"}),
+    );
+    assert_eq!(unprobed.readiness, EngineReadiness::Limited);
+    assert_eq!(
+        unprobed.capability_state("mesh.camera_projection"),
+        CapabilityState::Unknown
+    );
+    assert!(!unprobed.is_capability_verified("mesh.camera_projection"));
+
+    // Limited (like public 1.53.1: basic terrain still verified, advanced unsupported)
+    let mut caps = serde_json::Map::new();
+    for cap in CONTRACT_CAPABILITIES {
+        let st = if matches!(
+            cap,
+            "render.terrain_still" | "render.keyed_frame" | "frame.terrain_projection"
+        ) {
+            "verified"
+        } else {
+            "unsupported"
+        };
+        caps.insert(
+            cap.to_owned(),
+            serde_json::json!({"status": st, "probeKind": "behavior_probe", "detail": st}),
+        );
+    }
+    let limited = engine_status_from_probe(
+        "python3",
+        None,
+        &serde_json::json!({"ok": true, "version": "1.53.1", "capabilities": caps, "detail": "limited"}),
+    );
+    assert!(limited.available);
+    assert_eq!(limited.readiness, EngineReadiness::Limited);
+    assert_eq!(limited.readiness.exit_code(), 2);
+    assert!(limited.is_capability_verified("render.terrain_still"));
+    assert!(!limited.is_capability_verified("mesh.camera_projection"));
+    assert!(!limited.is_capability_verified("lighting.ibl_intensity"));
+
+    // Verified (all 12 capabilities verified)
+    let mut all_caps = serde_json::Map::new();
+    for cap in CONTRACT_CAPABILITIES {
+        all_caps.insert(
+            cap.to_owned(),
+            serde_json::json!({"status": "verified", "probeKind": "behavior_probe", "detail": "ok"}),
+        );
+    }
+    let verified = engine_status_from_probe(
+        "python3",
+        None,
+        &serde_json::json!({"ok": true, "version": "1.49.0", "capabilities": all_caps, "detail": "verified"}),
+    );
+    assert!(verified.available);
+    assert_eq!(verified.readiness, EngineReadiness::Verified);
+    assert_eq!(verified.readiness.exit_code(), 0);
+    assert_eq!(
+        verified.verified_capabilities().len(),
+        CONTRACT_CAPABILITIES.len()
+    );
+}
+
+#[test]
+fn byte_change_without_version_change_invalidates_cached_identity() {
+    let root = std::env::temp_dir().join(format!(
+        "forge3d-b01-invalidation-{}",
+        studio_core::ids::new_id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let fake_py = root.join("python.exe");
+    let fake_pkg = root.join("__init__.py");
+    let fake_ext = root.join("_forge3d.pyd");
+    std::fs::write(&fake_py, b"python-binary-v1").unwrap();
+    std::fs::write(&fake_pkg, b"__version__ = '1.49.0'\n").unwrap();
+    std::fs::write(&fake_ext, b"native-extension-bytes-v1").unwrap();
+
+    let status = engine_status_from_probe(
+        fake_py.to_str().unwrap(),
+        None,
+        &serde_json::json!({
+            "ok": true,
+            "version": "1.49.0",
+            "pythonExecutable": fake_py.to_str().unwrap(),
+            "forge3dFile": fake_pkg.to_str().unwrap(),
+            "nativeExtensionPath": fake_ext.to_str().unwrap(),
+            "adapter": "Test GPU",
+            "backend": "Vulkan",
+            "detail": "verified"
+        }),
+    );
+    assert!(Forge3dState::is_status_fresh(&status));
+    let original_fp = status.fingerprint().unwrap().to_owned();
+
+    // Mutate native extension bytes WITHOUT changing version string or path
+    std::fs::write(&fake_ext, b"native-extension-bytes-v2-mutated").unwrap();
+    assert!(
+        !Forge3dState::is_status_fresh(&status),
+        "extension byte change must invalidate cached probe"
+    );
+
+    let re_probed = engine_status_from_probe(
+        fake_py.to_str().unwrap(),
+        None,
+        &serde_json::json!({
+            "ok": true,
+            "version": "1.49.0",
+            "pythonExecutable": fake_py.to_str().unwrap(),
+            "forge3dFile": fake_pkg.to_str().unwrap(),
+            "nativeExtensionPath": fake_ext.to_str().unwrap(),
+            "adapter": "Test GPU",
+            "backend": "Vulkan",
+            "detail": "verified"
+        }),
+    );
+    assert_ne!(
+        re_probed.fingerprint().unwrap(),
+        original_fp,
+        "fingerprint must change when extension bytes change"
+    );
+
+    // Mutate interpreter bytes too
+    std::fs::write(&fake_py, b"python-binary-v2").unwrap();
+    assert!(
+        !Forge3dState::is_status_fresh(&re_probed),
+        "interpreter byte change must invalidate cached probe"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

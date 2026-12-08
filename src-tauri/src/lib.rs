@@ -34,9 +34,9 @@ pub fn run() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
-    // `--engine-check` answers the one question a headless stranger has:
-    // can this machine run Forge3D Studio? Probe without starting the GUI.
-    if std::env::args().any(|arg| arg == "--engine-check") {
+    // `--engine-check` (and `--engine-check-json`) answers the one question a
+    // headless stranger or CI lane has: can this machine run Forge3D Studio?
+    if std::env::args().any(|arg| arg == "--engine-check" || arg == "--engine-check-json") {
         std::process::exit(forge3d::engine_check());
     }
 
@@ -126,6 +126,7 @@ pub fn run() {
             commands::add_vector_layer,
             commands::add_polygon_layer,
             commands::forge3d_probe,
+            commands::check_render_admission,
             commands::render_frame,
             commands::render_still,
             commands::render_status,

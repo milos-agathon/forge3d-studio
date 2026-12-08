@@ -10,6 +10,7 @@ import type {
   MeshFilePayload,
   PlayheadResult,
   RecoveryEntry,
+  RenderAdmissionResult,
   RenderFrame,
   RenderStatus,
   ScenePreset,
@@ -79,6 +80,11 @@ export const tauriBridge: StudioBridge = {
       quality: request.quality ?? null,
       output: request.output,
       expectedSequence: request.expectedSequence,
+      expectedEngineFingerprint: request.expectedEngineFingerprint ?? null,
+      jobId: request.jobId ?? null,
+      requestId: request.requestId ?? null,
+      sequenceId: request.sequenceId ?? null,
+      totalFrames: request.totalFrames ?? null,
     }),
 
   autosaveNow: () => invoke("autosave_now"),
@@ -157,6 +163,25 @@ export const tauriBridge: StudioBridge = {
 
   forge3dProbe: (force) => invoke<EngineStatus>("forge3d_probe", { force: force ?? false }),
 
+  checkRenderAdmission: (
+    sessionId,
+    kind,
+    quality,
+    expectedSequence,
+    expectedEngineFingerprint,
+    jobId,
+    requestId,
+  ) =>
+    invoke<RenderAdmissionResult>("check_render_admission", {
+      sessionId,
+      kind,
+      quality: quality ?? null,
+      expectedSequence: expectedSequence ?? null,
+      expectedEngineFingerprint: expectedEngineFingerprint ?? null,
+      jobId: jobId ?? null,
+      requestId: requestId ?? null,
+    }),
+
   renderFrame: (width, height, quality, view) =>
     invoke<RenderFrame>("render_frame", {
       width,
@@ -165,8 +190,26 @@ export const tauriBridge: StudioBridge = {
       view: view ?? null,
     }),
 
-  renderStill: (path, view, sessionId, exclusive, expectedSequence) =>
-    invoke<RenderFrame>("render_still", { path, view: view ?? null, sessionId, exclusive, expectedSequence }),
+  renderStill: (
+    path,
+    view,
+    sessionId,
+    exclusive,
+    expectedSequence,
+    expectedEngineFingerprint,
+    jobId,
+    requestId,
+  ) =>
+    invoke<RenderFrame>("render_still", {
+      path,
+      view: view ?? null,
+      sessionId,
+      exclusive,
+      expectedSequence,
+      expectedEngineFingerprint: expectedEngineFingerprint ?? null,
+      jobId: jobId ?? null,
+      requestId: requestId ?? null,
+    }),
 
   renderPolicy: (lowRam, reserved) => invoke<number>("render_policy", { lowRam, reserved }),
   renderHibernate: (epoch, manual) => invoke<boolean>("render_hibernate", { epoch, manual }),

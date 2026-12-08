@@ -3931,3 +3931,29 @@ input[type="range"]:disabled {
   .topbar .brand__name { display: none; }
   .topbar .segmented button { padding-inline: 5px; }
 }
+
+.status-chip--limited {
+  border-color: #c2822a;
+  color: #f4c67a;
+}
+
+.viewport-rendered__warning {
+  padding: 6px 10px;
+  background: rgba(145, 76, 12, 0.92);
+  color: #fff6e8;
+  font-size: 12px;
+  border-top: 1px solid #d4893b;
+}
+
+.render-job__remediation,
+.render-job__caps {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.render-job__meshes {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #f4c67a;
+}

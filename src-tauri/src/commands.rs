@@ -1695,10 +1695,11 @@ pub fn raster_preview(
     ))
 }
 
-/// Visible imported meshes for the render payload. Primitives have no asset to
-/// import; invisible objects are not rendered. Placement is converted once,
-/// by the core's viewport -> render mapping, so the still and the Solid view
-/// cannot disagree about where a model sits.
+/// Visible imported meshes for the render payload. Primitives and hidden
+/// objects are intentionally excluded before request assembly (A04 §5.2).
+/// Visible glTF meshes carry stable `objectId` and `name` so every requested
+/// subject receives an exact disposition (B03); a missing asset record is
+/// preserved with an empty path rather than silently dropped.
 fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandoff> {
     let Some((terrain, placement)) = project
         .visible_terrain_object()
@@ -1720,18 +1721,114 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
                 .assets
                 .iter()
                 .find(|item| item.id == *asset)
-                .map(|item| item.path.clone())?;
+                .map(|item| item.path.clone())
+                .unwrap_or_default();
+            let transform = studio_core::workspace::mesh_render_matrix_with_placement(
+                &object.transform,
+                terrain,
+                placement,
+            )
+            .unwrap_or([
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]);
             Some(crate::render::MeshHandoff {
+                object_id: object.id.to_string(),
+                name: object.name.clone(),
                 path,
-                transform: studio_core::workspace::mesh_render_matrix_with_placement(
-                    &object.transform,
-                    terrain,
-                    placement,
-                )?,
+                transform,
                 node: node.clone(),
             })
         })
         .collect()
+}
+
+/// Shared native render admission check (B02): derives capabilities from the
+/// exact frozen project request and checks them against the verified live
+/// engine identity before enqueueing or dispatching.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+pub fn check_render_admission(
+    forge: State<'_, Forge3dState>,
+    state: State<'_, AppState>,
+    session_id: u64,
+    kind: String,
+    quality: Option<String>,
+    expected_sequence: Option<u64>,
+    expected_engine_fingerprint: Option<String>,
+    job_id: Option<String>,
+    request_id: Option<String>,
+) -> Result<crate::render::RenderAdmissionResult, String> {
+    let (handoff, settings, meshes, revision, sequence) = {
+        let session = lock_project(&state, Some(session_id))?;
+        if expected_sequence.is_some_and(|seq| !session.matches_project_snapshot(seq)) {
+            return Err(format!(
+                "{SESSION_MISMATCH}: project changed before render admission"
+            ));
+        }
+        let snapshot = session
+            .state()
+            .ok_or_else(|| "no project is open".to_owned())?;
+        let meshes = scene_meshes(&snapshot.project);
+        (
+            studio_core::workspace::handoff(
+                &snapshot.project,
+                snapshot.revision,
+                Workspace::Forge3d,
+            ),
+            snapshot.project.render,
+            meshes,
+            snapshot.revision,
+            snapshot.project_sequence,
+        )
+    };
+    let request = build_request(
+        &handoff,
+        &settings,
+        settings.width,
+        settings.height,
+        None,
+        meshes,
+    )?;
+    let quality = quality.unwrap_or_else(|| {
+        if kind == "preview" {
+            "preview".to_owned()
+        } else {
+            "final".to_owned()
+        }
+    });
+    let ctx = crate::render::ReceiptContext {
+        job_id: job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string()),
+        request_id: request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string()),
+        session_id,
+        revision,
+        sequence,
+        kind: kind.clone(),
+        sequence_id: None,
+        frame_index: None,
+        expected_files: Vec::new(),
+    };
+    let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint.as_deref()) {
+        Ok(engine) => engine,
+        Err(boxed) => {
+            let (engine, _) = *boxed;
+            return Ok(crate::render::admit_render_request(
+                &engine,
+                &request,
+                &kind,
+                &quality,
+                expected_engine_fingerprint.as_deref(),
+                &ctx,
+            ));
+        }
+    };
+    Ok(crate::render::admit_render_request(
+        &engine,
+        &request,
+        &kind,
+        &quality,
+        expected_engine_fingerprint.as_deref(),
+        &ctx,
+    ))
 }
 
 /// One render request from a handoff — the single place the payload's camera,
@@ -1760,7 +1857,7 @@ pub fn render_frame(
     quality: Option<String>,
     view: Option<RenderView>,
 ) -> Result<RenderFrame, String> {
-    let (handoff, settings, meshes, source) = {
+    let (handoff, settings, meshes, source, session_id, revision, sequence) = {
         let session = lock(&state)?;
         let snapshot = session
             .state()
@@ -1781,6 +1878,9 @@ pub fn render_frame(
             snapshot.project.render,
             meshes,
             source,
+            snapshot.session_id,
+            snapshot.revision,
+            snapshot.project_sequence,
         )
     };
     let engine = forge.ready_render_engine()?;
@@ -1793,12 +1893,40 @@ pub fn render_frame(
         meshes,
     )?;
     let quality = quality.unwrap_or_else(|| "final".to_owned());
+    let ctx = crate::render::ReceiptContext {
+        job_id: studio_core::ids::new_id().to_string(),
+        request_id: studio_core::ids::new_id().to_string(),
+        session_id,
+        revision,
+        sequence,
+        kind: "preview".to_owned(),
+        sequence_id: None,
+        frame_index: None,
+        expected_files: Vec::new(),
+    };
+    let admission =
+        crate::render::admit_render_request(&engine, &request, "preview", &quality, None, &ctx);
+    if !admission.admitted {
+        let err = admission
+            .error
+            .as_ref()
+            .map(|e| format!("{}: {}", e.code, e.message))
+            .unwrap_or_else(|| "render rejected by admission guard".to_owned());
+        return Err(err);
+    }
     let mut frame = render.render(
         &engine,
         &request.dem,
         &mut request.to_payload(&quality, None),
         crate::render::PREVIEW_TIMEOUT,
     )?;
+    if let Err((code, msg)) = crate::render::validate_mesh_report_for_request(
+        &request.meshes,
+        frame.mesh_report.as_ref(),
+        false,
+    ) {
+        return Err(format!("{code}: {msg}"));
+    }
     frame.source = source;
     Ok(frame)
 }
@@ -1871,8 +1999,11 @@ fn validate_destination_location(path: &Path, extension: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Files are known before admission. A plate can be skipped by the engine,
-/// but its name must still be safe if the renderer produces it.
+/// Exact file manifest computed from a frozen render request (B05).
+///
+/// Every expected file (beauty, JSON sidecar when applicable, `_albedo.png`,
+/// `_normal.png`, `_depth.png`, `_plate.png`) is enumerated before admission
+/// and validated before publication.
 struct OutputManifest {
     required: Vec<PathBuf>,
     plate: Option<PathBuf>,
@@ -1899,19 +2030,49 @@ impl OutputManifest {
             ("normal", final_quality && request.aov_normal),
             (
                 "depth",
-                (final_quality && request.aov_depth) || request.has_plate(),
+                final_quality && (request.aov_depth || request.has_plate()),
             ),
         ] {
             if enabled {
                 required.push(companion(channel));
             }
         }
+        let plate_path = (final_quality && request.has_plate()).then(|| companion("plate"));
+        if let Some(ref plate) = plate_path {
+            required.push(plate.clone());
+        }
+        // Reject duplicate destinations (case-insensitive on Windows).
+        let mut seen = std::collections::HashSet::new();
+        for path in &required {
+            let key = if cfg!(windows) {
+                path.to_string_lossy().to_ascii_lowercase()
+            } else {
+                path.to_string_lossy().into_owned()
+            };
+            if !seen.insert(key) {
+                return Err(format!(
+                    "Duplicate output destination in manifest: {}",
+                    path.display()
+                ));
+            }
+        }
         let manifest = Self {
             required,
-            plate: request.has_plate().then(|| companion("plate")),
+            plate: plate_path,
         };
         manifest.preflight()?;
         Ok(manifest)
+    }
+
+    fn expected_file_strings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for path in self.required.iter().chain(self.plate.iter()) {
+            let s = path.display().to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
     }
 
     fn preflight(&self) -> Result<(), String> {
@@ -1925,9 +2086,182 @@ impl OutputManifest {
                 "png"
             };
             validate_destination(path, extension)?;
+            if let Some(parent) = path.parent() {
+                if crate::render::is_reparse_or_symlink(parent) {
+                    return Err(format!(
+                        "Refusing redirected output folder (symlink or junction): {}",
+                        parent.display()
+                    ));
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Optional deep-content validation expectations enforced before publishing (B05).
+struct StagedValidation<'a> {
+    expected_width: u32,
+    expected_height: u32,
+    expected_job_id: &'a str,
+    expected_request_id: &'a str,
+    expected_session_id: u64,
+    expected_revision: u64,
+    expected_sequence: u64,
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Validate a staged PNG signature, IHDR CRC, dimensions, channel encoding and
+/// IEND trailer before publication (B05 DoD #1).
+fn validate_png_artifact(
+    path: &Path,
+    expected_dims: Option<(u32, u32)>,
+    allow_grayscale: bool,
+) -> Result<(), String> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("Cannot read staged PNG {}: {err}", path.display()))?;
+    if bytes.len() < 33 || bytes[..8] != PNG_SIG {
+        return Err(format!(
+            "Malformed PNG signature in staged file {}",
+            path.display()
+        ));
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return Err(format!(
+            "Malformed PNG IHDR chunk in staged file {}",
+            path.display()
+        ));
+    }
+    let stored_crc = u32::from_be_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]);
+    let computed_crc = crc32_ieee(&bytes[12..29]);
+    if stored_crc != computed_crc {
+        return Err(format!(
+            "Corrupt PNG IHDR CRC in staged file {}",
+            path.display()
+        ));
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!(
+            "Invalid PNG dimensions {width}x{height} in {}",
+            path.display()
+        ));
+    }
+    if let Some((exp_w, exp_h)) = expected_dims {
+        if width != exp_w || height != exp_h {
+            return Err(format!(
+                "PNG dimension mismatch in {}: expected {exp_w}x{exp_h}, got {width}x{height}",
+                path.display()
+            ));
+        }
+    }
+    let depth_ok = matches!(bit_depth, 8 | 16);
+    let color_ok = if allow_grayscale {
+        matches!(color_type, 0 | 2 | 4 | 6)
+    } else {
+        matches!(color_type, 2 | 6)
+    };
+    if !depth_ok || !color_ok {
+        return Err(format!(
+            "Unsupported PNG channel encoding (bitDepth={bit_depth}, colorType={color_type}) in {}",
+            path.display()
+        ));
+    }
+    // Walk chunk framing to confirm an intact IEND trailer (prevents truncated PNGs).
+    let mut offset: usize = 8;
+    let mut saw_iend = false;
+    while offset + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        let next = offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(len))
+            .ok_or_else(|| format!("Malformed PNG chunk length in {}", path.display()))?;
+        if next > bytes.len() {
+            return Err(format!("Truncated PNG chunk in {}", path.display()));
+        }
+        if kind == b"IEND" {
+            saw_iend = true;
+            break;
+        }
+        offset = next;
+    }
+    if !saw_iend {
+        return Err(format!(
+            "Malformed PNG missing IEND trailer in {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate staged JSON sidecar identity against the frozen job context (B05 DoD #1).
+fn validate_sidecar_artifact(path: &Path, check: &StagedValidation<'_>) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("Cannot read staged sidecar {}: {err}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("Malformed JSON sidecar {}: {err}", path.display()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!("Sidecar {} is not a JSON object", path.display()));
+    };
+    if obj.get("contractVersion").and_then(|v| v.as_str())
+        != Some(studio_core::renderer_contract::CONTRACT_VERSION)
+    {
+        return Err(format!(
+            "Sidecar {} contractVersion mismatch",
+            path.display()
+        ));
+    }
+    if obj.get("jobId").and_then(|v| v.as_str()) != Some(check.expected_job_id)
+        || obj.get("requestId").and_then(|v| v.as_str()) != Some(check.expected_request_id)
+        || obj.get("sessionId").and_then(|v| v.as_u64()) != Some(check.expected_session_id)
+        || obj.get("revision").and_then(|v| v.as_u64()) != Some(check.expected_revision)
+        || obj.get("sequence").and_then(|v| v.as_u64()) != Some(check.expected_sequence)
+        || obj.get("width").and_then(|v| v.as_u64()) != Some(u64::from(check.expected_width))
+        || obj.get("height").and_then(|v| v.as_u64()) != Some(u64::from(check.expected_height))
+    {
+        return Err(format!(
+            "Sidecar {} identity mismatch against frozen render request",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct StructuredOutputFailure {
+    pub code: String,
+    pub status: String,
+    pub message: String,
+    #[serde(rename = "outputFiles")]
+    pub output_files: Vec<String>,
+    #[serde(rename = "missingCapabilities", skip_serializing_if = "Vec::is_empty")]
+    pub missing_capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<crate::render::JobReceipt>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1939,6 +2273,7 @@ pub enum OutputFailure {
         #[serde(rename = "outputFiles")]
         output_files: Vec<String>,
     },
+    Structured(Box<StructuredOutputFailure>),
 }
 
 impl From<String> for OutputFailure {
@@ -1953,45 +2288,142 @@ impl From<&str> for OutputFailure {
     }
 }
 
-/// Staging keeps command exports private until every file has been produced.
-/// The temporary folder is a fresh sibling, never a user-supplied directory.
-struct StillOutput(PathBuf);
+/// Staging keeps command exports private until every file has been produced and
+/// validated. Tracks parent directory canonical identity to detect parent
+/// junction swaps before publication (B05 DoD #3).
+struct StillOutput {
+    root: PathBuf,
+    parent: PathBuf,
+    parent_canonical: PathBuf,
+}
+
 impl StillOutput {
     fn create(target: &Path) -> Result<Self, String> {
-        let root = target
+        let parent = target
             .parent()
             .ok_or("Missing output folder")?
-            .join(format!(".forge-export-{}", studio_core::ids::new_id()));
+            .to_path_buf();
+        if crate::render::is_reparse_or_symlink(&parent) {
+            return Err(format!(
+                "Refusing redirected output folder (symlink or junction): {}",
+                parent.display()
+            ));
+        }
+        let parent_canonical = std::fs::canonicalize(&parent)
+            .map_err(|err| format!("Cannot resolve {}: {err}", parent.display()))?;
+        let root = parent.join(format!(".forge-export-{}", studio_core::ids::new_id()));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
-        Ok(Self(root))
+        Ok(Self {
+            root,
+            parent,
+            parent_canonical,
+        })
     }
 
+    fn verify_parent_identity(&self) -> Result<(), String> {
+        if crate::render::is_reparse_or_symlink(&self.parent) {
+            return Err(format!(
+                "stale_session_or_engine: output folder became a symlink or junction before commit: {}",
+                self.parent.display()
+            ));
+        }
+        let current = std::fs::canonicalize(&self.parent)
+            .map_err(|err| format!("Cannot re-resolve {}: {err}", self.parent.display()))?;
+        if current != self.parent_canonical {
+            return Err(format!(
+                "stale_session_or_engine: output folder identity changed before commit ({} != {})",
+                current.display(),
+                self.parent_canonical.display()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn publish(&self, manifest: &OutputManifest) -> Result<Vec<String>, OutputFailure> {
         self.publish_with(manifest, |src, dst| std::fs::hard_link(src, dst))
     }
 
+    fn publish_validated(
+        &self,
+        manifest: &OutputManifest,
+        validation: &StagedValidation<'_>,
+    ) -> Result<Vec<String>, OutputFailure> {
+        self.publish_validated_with(manifest, Some(validation), |src, dst| {
+            std::fs::hard_link(src, dst)
+        })
+    }
+
+    #[cfg(test)]
     fn publish_with(
         &self,
         manifest: &OutputManifest,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<Vec<String>, OutputFailure> {
+        self.publish_validated_with(manifest, None, link)
+    }
+
+    fn publish_validated_with(
+        &self,
+        manifest: &OutputManifest,
+        validation: Option<&StagedValidation<'_>>,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Vec<String>, OutputFailure> {
+        self.verify_parent_identity()?;
         let target = &manifest.required[0];
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(&self.0).map_err(|e| e.to_string())? {
+        let mut seen_dests = std::collections::HashSet::new();
+        for entry in std::fs::read_dir(&self.root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
+            let staged_path = entry.path();
+            if crate::render::is_reparse_or_symlink(&staged_path) {
+                return Err(format!(
+                    "malformed_reply: refusing symlinked staged file {}",
+                    staged_path.display()
+                )
+                .into());
+            }
             let destination = target.with_file_name(entry.file_name());
+            let dest_key = if cfg!(windows) {
+                destination.to_string_lossy().to_ascii_lowercase()
+            } else {
+                destination.to_string_lossy().into_owned()
+            };
             if !entry.file_type().map_err(|e| e.to_string())?.is_file()
+                || !seen_dests.insert(dest_key)
                 || (!manifest.required.contains(&destination)
                     && manifest.plate.as_ref() != Some(&destination))
                 || destination.symlink_metadata().is_ok()
             {
                 return Err(format!("Cannot publish output: {}", destination.display()).into());
             }
-            files.push((entry.path(), destination));
+            files.push((staged_path, destination));
         }
         for expected in &manifest.required {
             if !files.iter().any(|(_, dest)| dest == expected) {
                 return Err(format!("Renderer did not produce {}", expected.display()).into());
+            }
+        }
+        if let Some(check) = validation {
+            for (source, dest) in &files {
+                let is_json = dest
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+                if is_json {
+                    validate_sidecar_artifact(source, check)?;
+                } else {
+                    let is_plate = manifest.plate.as_ref() == Some(dest);
+                    let is_depth = dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_depth.png"));
+                    let expected_dims = if is_plate {
+                        None
+                    } else {
+                        Some((check.expected_width, check.expected_height))
+                    };
+                    validate_png_artifact(source, expected_dims, is_depth)?;
+                }
             }
         }
         for (source, _) in &files {
@@ -2001,6 +2433,8 @@ impl StillOutput {
                 .and_then(|file| file.sync_all())
                 .map_err(|error| format!("Cannot flush {}: {error}", source.display()))?;
         }
+        // Final parent re-verification immediately prior to exclusive linking.
+        self.verify_parent_identity()?;
         files.sort_by_key(|(_, dest)| (dest == target, dest.clone()));
         let mut published = Vec::new();
         for (source, dest) in files {
@@ -2022,13 +2456,54 @@ impl StillOutput {
 }
 impl Drop for StillOutput {
     fn drop(&mut self) {
-        if let Ok(entries) = std::fs::read_dir(&self.0) {
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
             for entry in entries.flatten() {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let _ = std::fs::remove_dir(&self.0);
+        let _ = std::fs::remove_dir(&self.root);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn structured_output_failure(
+    ctx: &crate::render::ReceiptContext,
+    engine: &crate::forge3d::EngineStatus,
+    required_capabilities: Vec<String>,
+    status: &str,
+    code: &str,
+    message: String,
+    published_files: Vec<String>,
+    missing_capabilities: Vec<String>,
+    remediation: Option<String>,
+    mesh_report: Option<crate::render::MeshReport>,
+) -> OutputFailure {
+    let err_info = crate::render::RenderErrorInfo {
+        code: code.to_owned(),
+        message: message.clone(),
+        retryable: matches!(status, "stale" | "cancelled"),
+        missing_capabilities: (!missing_capabilities.is_empty())
+            .then_some(missing_capabilities.clone()),
+        remediation: remediation.clone(),
+    };
+    let receipt = crate::render::build_job_receipt(
+        ctx,
+        engine,
+        required_capabilities,
+        published_files.clone(),
+        status,
+        mesh_report,
+        Some(err_info),
+    );
+    OutputFailure::Structured(Box::new(StructuredOutputFailure {
+        code: code.to_owned(),
+        status: status.to_owned(),
+        message,
+        output_files: published_files,
+        missing_capabilities,
+        remediation,
+        receipt: Some(receipt),
+    }))
 }
 
 /// Render a final still at the project's configured resolution and write it to
@@ -2045,6 +2520,9 @@ pub fn render_still(
     session_id: u64,
     exclusive: Option<bool>,
     expected_sequence: Option<u64>,
+    expected_engine_fingerprint: Option<String>,
+    job_id: Option<String>,
+    request_id: Option<String>,
 ) -> Result<RenderFrame, OutputFailure> {
     if exclusive == Some(false) {
         return Err("Choose a new destination for the render".into());
@@ -2052,7 +2530,7 @@ pub fn render_still(
     if let Some(ref output) = path {
         validate_destination(Path::new(output), "png")?;
     }
-    let (handoff, settings, project_name, project_path, meshes) = {
+    let (handoff, settings, project_name, project_path, meshes, revision, sequence) = {
         let session = lock_project(&state, Some(session_id))?;
         if expected_sequence.is_some_and(|seq| !session.matches_project_snapshot(seq)) {
             return Err(
@@ -2073,10 +2551,97 @@ pub fn render_still(
             snapshot.project.name.clone(),
             snapshot.path.clone(),
             meshes,
+            snapshot.revision,
+            snapshot.project_sequence,
         )
     };
 
-    let engine = forge.ready_render_engine()?;
+    let request = build_request(
+        &handoff,
+        &settings,
+        settings.width,
+        settings.height,
+        view.as_ref(),
+        meshes,
+    )?;
+
+    let job_id = job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
+    let request_id = request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
+
+    // B02: Native admission guard runs BEFORE creating directories, staging
+    // folders, PNGs, or sidecars.
+    let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint.as_deref()) {
+        Ok(engine) => engine,
+        Err(boxed) => {
+            let (engine, _) = *boxed;
+            let pre_ctx = crate::render::ReceiptContext {
+                job_id,
+                request_id,
+                session_id,
+                revision,
+                sequence,
+                kind: "still".to_owned(),
+                sequence_id: None,
+                frame_index: None,
+                expected_files: Vec::new(),
+            };
+            let admission = crate::render::admit_render_request(
+                &engine,
+                &request,
+                "still",
+                "final",
+                expected_engine_fingerprint.as_deref(),
+                &pre_ctx,
+            );
+            let err = admission.error.unwrap();
+            return Err(OutputFailure::Structured(Box::new(
+                StructuredOutputFailure {
+                    code: err.code,
+                    status: admission.status,
+                    message: err.message,
+                    output_files: Vec::new(),
+                    missing_capabilities: admission.missing_capabilities,
+                    remediation: err.remediation,
+                    receipt: admission.receipt,
+                },
+            )));
+        }
+    };
+
+    let pre_ctx = crate::render::ReceiptContext {
+        job_id: job_id.clone(),
+        request_id: request_id.clone(),
+        session_id,
+        revision,
+        sequence,
+        kind: "still".to_owned(),
+        sequence_id: None,
+        frame_index: None,
+        expected_files: Vec::new(),
+    };
+    let admission = crate::render::admit_render_request(
+        &engine,
+        &request,
+        "still",
+        "final",
+        expected_engine_fingerprint.as_deref(),
+        &pre_ctx,
+    );
+    if !admission.admitted {
+        let err = admission.error.unwrap();
+        return Err(OutputFailure::Structured(Box::new(
+            StructuredOutputFailure {
+                code: err.code,
+                status: admission.status,
+                message: err.message,
+                output_files: Vec::new(),
+                missing_capabilities: admission.missing_capabilities,
+                remediation: err.remediation,
+                receipt: admission.receipt,
+            },
+        )));
+    }
+    let required_capabilities = admission.required_capabilities;
 
     // Default output lives with the project, under renders/, and carries a
     // sidecar describing exactly what produced it.
@@ -2109,35 +2674,265 @@ pub fn render_still(
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
 
-    let request = build_request(
-        &handoff,
-        &settings,
-        settings.width,
-        settings.height,
-        view.as_ref(),
-        meshes,
-    )?;
     let manifest = OutputManifest::for_render(&target, &request, true, true)?;
+    let ctx = crate::render::ReceiptContext {
+        job_id: job_id.clone(),
+        request_id: request_id.clone(),
+        session_id,
+        revision,
+        sequence,
+        kind: "still".to_owned(),
+        sequence_id: None,
+        frame_index: None,
+        expected_files: manifest.expected_file_strings(),
+    };
     let staging = StillOutput::create(&target)?;
     let output = staging
-        .0
+        .root
         .join(target.file_name().ok_or("Missing file name")?);
     let mut payload = request.to_payload("final", Some(&output.to_string_lossy()));
-    let mut frame = render.render(
+    let mut frame = match render.render(
         &engine,
         &request.dem,
         &mut payload,
         crate::render::FRAME_TIMEOUT,
-    )?;
+    ) {
+        Ok(frame) => frame,
+        Err(err) => {
+            let code = if err.contains("mesh_missing_or_failed") {
+                "mesh_missing_or_failed"
+            } else if err.contains("malformed_reply") {
+                "malformed_reply"
+            } else if err.contains("stopped") {
+                "cancelled"
+            } else {
+                "renderer_failed"
+            };
+            let status = if code == "cancelled" {
+                "cancelled"
+            } else if code == "malformed_reply" {
+                "malformed"
+            } else {
+                "failed"
+            };
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                status,
+                code,
+                err,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            ));
+        }
+    };
+
+    // B03: Strict final-boundary mesh disposition verification before publication.
+    if let Err((code, msg)) = crate::render::validate_mesh_report_for_request(
+        &request.meshes,
+        frame.mesh_report.as_ref(),
+        true,
+    ) {
+        let status = if code == "malformed_reply" {
+            "malformed"
+        } else {
+            "failed"
+        };
+        return Err(structured_output_failure(
+            &ctx,
+            &engine,
+            required_capabilities,
+            status,
+            code,
+            msg,
+            Vec::new(),
+            Vec::new(),
+            None,
+            frame.mesh_report,
+        ));
+    }
+    if request.has_plate() && (!frame.plate_composited || frame.plate_skipped_for.is_some()) {
+        return Err(structured_output_failure(
+            &ctx,
+            &engine,
+            required_capabilities,
+            "failed",
+            "plate_depth_unavailable",
+            format!(
+                "Requested map plate was not composited ({})",
+                frame
+                    .plate_skipped_for
+                    .as_deref()
+                    .unwrap_or("depth AOV missing")
+            ),
+            Vec::new(),
+            Vec::new(),
+            None,
+            frame.mesh_report,
+        ));
+    }
+
+    // B05 DoD #3: Commit-time identity revalidation (project replacement/edit or engine swap).
+    {
+        let session = lock_project(&state, Some(session_id)).map_err(|msg| {
+            structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities.clone(),
+                "stale",
+                "stale_session_or_engine",
+                msg,
+                Vec::new(),
+                Vec::new(),
+                None,
+                frame.mesh_report.clone(),
+            )
+        })?;
+        let rev_matches = session
+            .state()
+            .is_some_and(|snap| snap.revision == revision);
+        let seq_matches = expected_sequence.is_none_or(|seq| session.matches_project_snapshot(seq));
+        if !rev_matches || !seq_matches {
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                "stale",
+                "stale_session_or_engine",
+                format!("{SESSION_MISMATCH}: project changed before publication commit"),
+                Vec::new(),
+                Vec::new(),
+                None,
+                frame.mesh_report,
+            ));
+        }
+    }
+    if !Forge3dState::is_status_fresh(&engine) {
+        forge.invalidate();
+        return Err(structured_output_failure(
+            &ctx,
+            &engine,
+            required_capabilities,
+            "stale",
+            "stale_session_or_engine",
+            "Engine binaries changed on disk before publication commit".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            frame.mesh_report,
+        ));
+    }
+
     frame.path = Some(target.display().to_string());
 
     let sidecar = output.with_extension("json");
-    let description = still_sidecar(&request, payload, &handoff, frame.ms);
+    let mut description = still_sidecar(&request, payload, &handoff, frame.ms);
+    if let Some(map) = description.as_object_mut() {
+        map.insert(
+            "contractVersion".into(),
+            serde_json::json!(studio_core::renderer_contract::CONTRACT_VERSION),
+        );
+        map.insert("jobId".into(), serde_json::json!(ctx.job_id));
+        map.insert("requestId".into(), serde_json::json!(ctx.request_id));
+        map.insert("sessionId".into(), serde_json::json!(ctx.session_id));
+        map.insert("sequence".into(), serde_json::json!(ctx.sequence));
+        map.insert(
+            "engineIdentity".into(),
+            engine.contract_engine_identity_json(),
+        );
+        map.insert(
+            "requiredCapabilities".into(),
+            serde_json::json!(required_capabilities),
+        );
+        map.insert(
+            "expectedFiles".into(),
+            serde_json::json!(ctx.expected_files),
+        );
+        if let Some(ref mr) = frame.mesh_report {
+            map.insert("meshReport".into(), serde_json::json!(mr));
+        }
+    }
     let bytes = serde_json::to_vec_pretty(&description)
         .map_err(|error| format!("Could not encode render metadata: {error}"))?;
     std::fs::write(&sidecar, bytes)
         .map_err(|error| format!("Could not write render metadata: {error}"))?;
-    frame.output_files = staging.publish(&manifest)?;
+
+    let validation = StagedValidation {
+        expected_width: request.width,
+        expected_height: request.height,
+        expected_job_id: &ctx.job_id,
+        expected_request_id: &ctx.request_id,
+        expected_session_id: ctx.session_id,
+        expected_revision: ctx.revision,
+        expected_sequence: ctx.sequence,
+    };
+    let published = match staging.publish_validated(&manifest, &validation) {
+        Ok(files) => files,
+        Err(OutputFailure::Partial {
+            message,
+            output_files,
+        }) => {
+            let code = if message.contains("exists") || message.contains("AlreadyExists") {
+                "destination_collision"
+            } else {
+                "publication_io_error"
+            };
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                "partial",
+                code,
+                message,
+                output_files,
+                Vec::new(),
+                None,
+                frame.mesh_report,
+            ));
+        }
+        Err(OutputFailure::Message(message)) => {
+            let (status, code) = if message.contains("stale_session_or_engine") {
+                ("stale", "stale_session_or_engine")
+            } else if message.contains("malformed")
+                || message.contains("Malformed")
+                || message.contains("mismatch")
+            {
+                ("malformed", "malformed_reply")
+            } else if message.contains("already exists") || message.contains("AlreadyExists") {
+                ("failed", "destination_collision")
+            } else {
+                ("failed", "publication_io_error")
+            };
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                status,
+                code,
+                message,
+                Vec::new(),
+                Vec::new(),
+                None,
+                frame.mesh_report,
+            ));
+        }
+        Err(other) => return Err(other),
+    };
+
+    let receipt = crate::render::build_job_receipt(
+        &ctx,
+        &engine,
+        required_capabilities,
+        published.clone(),
+        "ok",
+        frame.mesh_report.clone(),
+        None,
+    );
+    frame.output_files = published;
+    frame.receipt = Some(receipt);
     Ok(frame)
 }
 
@@ -2149,16 +2944,6 @@ pub fn render_status(render: State<'_, RenderState>) -> RenderStatus {
 /// One frame of an offline sequence export: what the frontend's per-frame
 /// loop calls. The shell evaluates the timeline on a **clone** at `frame`,
 /// hands the evaluated camera to Forge3D, renders, and writes `output`.
-///
-/// The clone matters: exporting must not move the session's playhead or
-/// dirty the project. Evaluation runs through the same
-/// `studio_core::timeline::evaluate` the playhead uses, so the sequence is
-/// byte-for-byte the state you scrubbed (the Phase 6 exit criterion).
-///
-/// One frame per IPC call keeps the command short-lived: the UI gets
-/// progress and a working Stop for free, instead of one long blocking call.
-// Tauri commands take their IPC fields as arguments; the wire schema is the
-// point, so the argument count is not a code smell here.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 pub fn render_animation_frame(
@@ -2172,9 +2957,14 @@ pub fn render_animation_frame(
     output: String,
     session_id: u64,
     expected_sequence: Option<u64>,
+    expected_engine_fingerprint: Option<String>,
+    job_id: Option<String>,
+    request_id: Option<String>,
+    sequence_id: Option<String>,
+    total_frames: Option<u32>,
 ) -> Result<WrittenFrame, OutputFailure> {
-    // Evaluate a clone: the session's own playhead stays where the user left it.
-    let (mut project, revision) = {
+    let _ = total_frames;
+    let (mut project, revision, sequence) = {
         let session = lock_project(&state, Some(session_id))?;
         if expected_sequence.is_some_and(|seq| !session.matches_project_snapshot(seq)) {
             return Err(
@@ -2184,16 +2974,16 @@ pub fn render_animation_frame(
         let snapshot = session
             .state()
             .ok_or_else(|| "no project is open".to_owned())?;
-        (snapshot.project, snapshot.revision)
+        (
+            snapshot.project,
+            snapshot.revision,
+            snapshot.project_sequence,
+        )
     };
-    let engine = forge.ready_render_engine()?;
     let frame = studio_core::timeline::evaluate(&mut project, frame);
+    let frame_index = frame.max(0.0).round() as u64;
 
     let handoff = studio_core::workspace::handoff(&project, revision, Workspace::Forge3d);
-    // The evaluated camera's own view, not the viewport's live orbit: a frame
-    // must match a camera-view still of the same object (the export used to
-    // fall back to `terrain_camera`, which ignores the camera's rotation and
-    // distance). The view also carries the FOV and the terrain-centred aim.
     let view = studio_core::workspace::camera_render_view(&project);
     let request = build_request(
         &handoff,
@@ -2204,6 +2994,72 @@ pub fn render_animation_frame(
         scene_meshes(&project),
     )?;
 
+    let quality = quality.unwrap_or_else(|| "final".to_owned());
+    let job_id = job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
+    let request_id = request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
+    let sequence_id = sequence_id.unwrap_or_else(|| job_id.clone());
+
+    let pre_ctx = crate::render::ReceiptContext {
+        job_id: job_id.clone(),
+        request_id: request_id.clone(),
+        session_id,
+        revision,
+        sequence,
+        kind: "keyed-frame".to_owned(),
+        sequence_id: Some(sequence_id.clone()),
+        frame_index: Some(frame_index),
+        expected_files: Vec::new(),
+    };
+    let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint.as_deref()) {
+        Ok(engine) => engine,
+        Err(boxed) => {
+            let (engine, _) = *boxed;
+            let admission = crate::render::admit_render_request(
+                &engine,
+                &request,
+                "keyed-frame",
+                &quality,
+                expected_engine_fingerprint.as_deref(),
+                &pre_ctx,
+            );
+            let err = admission.error.unwrap();
+            return Err(OutputFailure::Structured(Box::new(
+                StructuredOutputFailure {
+                    code: err.code,
+                    status: admission.status,
+                    message: err.message,
+                    output_files: Vec::new(),
+                    missing_capabilities: admission.missing_capabilities,
+                    remediation: err.remediation,
+                    receipt: admission.receipt,
+                },
+            )));
+        }
+    };
+    let admission = crate::render::admit_render_request(
+        &engine,
+        &request,
+        "keyed-frame",
+        &quality,
+        expected_engine_fingerprint.as_deref(),
+        &pre_ctx,
+    );
+    if !admission.admitted {
+        let err = admission.error.unwrap();
+        return Err(OutputFailure::Structured(Box::new(
+            StructuredOutputFailure {
+                code: err.code,
+                status: admission.status,
+                message: err.message,
+                output_files: Vec::new(),
+                missing_capabilities: admission.missing_capabilities,
+                remediation: err.remediation,
+                receipt: admission.receipt,
+            },
+        )));
+    }
+    let required_capabilities = admission.required_capabilities;
+
     let target = std::path::PathBuf::from(&output);
     validate_local_path(&target)?;
     if let Some(parent) = target.parent() {
@@ -2211,12 +3067,20 @@ pub fn render_animation_frame(
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
 
-    let quality = quality.unwrap_or_else(|| "final".to_owned());
     validate_destination(&target, "png")?;
     let manifest = OutputManifest::for_render(&target, &request, false, quality == "final")?;
+    let ctx = crate::render::ReceiptContext {
+        job_id: job_id.clone(),
+        request_id: request_id.clone(),
+        session_id,
+        revision,
+        sequence,
+        kind: "keyed-frame".to_owned(),
+        sequence_id: Some(sequence_id),
+        frame_index: Some(frame_index),
+        expected_files: manifest.expected_file_strings(),
+    };
     if expected_sequence.is_some() && frame == 0.0 {
-        // Check the complete sequence before spending time rendering frame zero.
-        // Publication still uses exclusive links, including after this check.
         let parent = target.parent().ok_or("Missing output folder")?;
         let names = std::fs::read_dir(parent)
             .map_err(|e| e.to_string())?
@@ -2246,31 +3110,220 @@ pub fn render_animation_frame(
                         == Some(suffix)
                 })
             {
-                return Err(format!(
-                    "Sequence output already exists: {}",
-                    parent.join(name).display()
-                )
-                .into());
+                return Err(structured_output_failure(
+                    &ctx,
+                    &engine,
+                    required_capabilities,
+                    "failed",
+                    "destination_collision",
+                    format!(
+                        "Sequence output already exists: {}",
+                        parent.join(name).display()
+                    ),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                ));
             }
         }
     }
     let staged = StillOutput::create(&target)?;
-    let output = staged
-        .0
+    let output_path = staged
+        .root
         .join(target.file_name().ok_or("Missing file name")?);
-    let written = render.render(
+    let written = match render.render(
         &engine,
         &request.dem,
-        &mut request.to_payload(&quality, Some(&output.to_string_lossy())),
+        &mut request.to_payload(&quality, Some(&output_path.to_string_lossy())),
         crate::render::FRAME_TIMEOUT,
-    )?;
-    let output_files = staged.publish(&manifest)?;
+    ) {
+        Ok(frame) => frame,
+        Err(err) => {
+            let code = if err.contains("mesh_missing_or_failed") {
+                "mesh_missing_or_failed"
+            } else if err.contains("malformed_reply") {
+                "malformed_reply"
+            } else if err.contains("stopped") {
+                "cancelled"
+            } else {
+                "renderer_failed"
+            };
+            let status = if code == "cancelled" {
+                "cancelled"
+            } else if code == "malformed_reply" {
+                "malformed"
+            } else {
+                "failed"
+            };
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                status,
+                code,
+                err,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            ));
+        }
+    };
+
+    if let Err((code, msg)) = crate::render::validate_mesh_report_for_request(
+        &request.meshes,
+        written.mesh_report.as_ref(),
+        true,
+    ) {
+        let status = if code == "malformed_reply" {
+            "malformed"
+        } else {
+            "failed"
+        };
+        return Err(structured_output_failure(
+            &ctx,
+            &engine,
+            required_capabilities,
+            status,
+            code,
+            msg,
+            Vec::new(),
+            Vec::new(),
+            None,
+            written.mesh_report,
+        ));
+    }
+
+    // Commit-time session / revision / engine revalidation (B05 DoD #3).
+    {
+        let session = lock_project(&state, Some(session_id)).map_err(|msg| {
+            structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities.clone(),
+                "stale",
+                "stale_session_or_engine",
+                msg,
+                Vec::new(),
+                Vec::new(),
+                None,
+                written.mesh_report.clone(),
+            )
+        })?;
+        let rev_matches = session
+            .state()
+            .is_some_and(|snap| snap.revision == revision);
+        let seq_matches = expected_sequence.is_none_or(|seq| session.matches_project_snapshot(seq));
+        if !rev_matches || !seq_matches {
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                "stale",
+                "stale_session_or_engine",
+                format!("{SESSION_MISMATCH}: project changed before sequence frame commit"),
+                Vec::new(),
+                Vec::new(),
+                None,
+                written.mesh_report,
+            ));
+        }
+    }
+    if !Forge3dState::is_status_fresh(&engine) {
+        forge.invalidate();
+        return Err(structured_output_failure(
+            &ctx,
+            &engine,
+            required_capabilities,
+            "stale",
+            "stale_session_or_engine",
+            "Engine binaries changed on disk before sequence frame commit".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            written.mesh_report,
+        ));
+    }
+
+    let validation = StagedValidation {
+        expected_width: request.width,
+        expected_height: request.height,
+        expected_job_id: &ctx.job_id,
+        expected_request_id: &ctx.request_id,
+        expected_session_id: ctx.session_id,
+        expected_revision: ctx.revision,
+        expected_sequence: ctx.sequence,
+    };
+    let output_files = match staged.publish_validated(&manifest, &validation) {
+        Ok(files) => files,
+        Err(OutputFailure::Partial {
+            message,
+            output_files,
+        }) => {
+            let code = if message.contains("exists") || message.contains("AlreadyExists") {
+                "destination_collision"
+            } else {
+                "publication_io_error"
+            };
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                "partial",
+                code,
+                message,
+                output_files,
+                Vec::new(),
+                None,
+                written.mesh_report,
+            ));
+        }
+        Err(OutputFailure::Message(message)) => {
+            let (status, code) = if message.contains("stale_session_or_engine") {
+                ("stale", "stale_session_or_engine")
+            } else if message.contains("malformed")
+                || message.contains("Malformed")
+                || message.contains("mismatch")
+            {
+                ("malformed", "malformed_reply")
+            } else if message.contains("already exists") || message.contains("AlreadyExists") {
+                ("failed", "destination_collision")
+            } else {
+                ("failed", "publication_io_error")
+            };
+            return Err(structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities,
+                status,
+                code,
+                message,
+                Vec::new(),
+                Vec::new(),
+                None,
+                written.mesh_report,
+            ));
+        }
+        Err(other) => return Err(other),
+    };
+    let receipt = crate::render::build_job_receipt(
+        &ctx,
+        &engine,
+        required_capabilities,
+        output_files.clone(),
+        "ok",
+        written.mesh_report.clone(),
+        None,
+    );
 
     Ok(WrittenFrame {
         path: target.display().to_string(),
         ms: written.ms,
         evaluated_frame: frame,
         output_files,
+        mesh_report: written.mesh_report,
+        receipt: Some(receipt),
     })
 }
 
@@ -2284,6 +3337,10 @@ pub struct WrittenFrame {
     /// request only when the request was out of range).
     pub evaluated_frame: f32,
     pub output_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_report: Option<crate::render::MeshReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<crate::render::JobReceipt>,
 }
 
 #[tauri::command(async)]
@@ -2334,8 +3391,8 @@ mod tests {
             plate: None,
         };
         let staged = StillOutput::create(&target).unwrap();
-        std::fs::write(staged.0.join("map.png"), b"image").unwrap();
-        std::fs::write(staged.0.join("map.json"), b"metadata").unwrap();
+        std::fs::write(staged.root.join("map.png"), b"image").unwrap();
+        std::fs::write(staged.root.join("map.json"), b"metadata").unwrap();
         std::fs::write(&sidecar, b"original").unwrap();
         assert!(staged.publish(&manifest).is_err());
         assert!(!target.exists());
@@ -2361,11 +3418,11 @@ mod tests {
             plate: None,
         };
         let stage = StillOutput::create(&target).unwrap();
-        std::fs::write(stage.0.join("scene.png"), b"new").unwrap();
+        std::fs::write(stage.root.join("scene.png"), b"new").unwrap();
         assert!(matches!(stage.publish(&manifest),
             Err(OutputFailure::Message(message)) if message.contains("did not produce")));
-        std::fs::write(stage.0.join("scene_depth.png"), b"depth").unwrap();
-        let extra = stage.0.join("other.png");
+        std::fs::write(stage.root.join("scene_depth.png"), b"depth").unwrap();
+        let extra = stage.root.join("other.png");
         std::fs::write(&extra, b"unrelated").unwrap();
         assert!(stage.publish(&manifest).is_err());
         assert!(!target.exists() && !depth.exists());
@@ -3161,14 +4218,283 @@ mod tests {
 
         let meshes = scene_meshes(&project);
         assert_eq!(meshes.len(), 1, "a visible import must reach the handoff");
+        let expected_id = meshes[0].object_id.clone();
+        assert!(!expected_id.is_empty(), "objectId must be populated (B03)");
+        assert_eq!(meshes[0].name, "Imported");
         let handoff = studio_core::workspace::handoff(&project, 1, Workspace::Forge3d);
         let request = build_request(&handoff, &project.render, 256, 256, None, meshes).unwrap();
         let payload = request.to_payload("final", None);
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/mesh-handoff.json")).unwrap();
+        let actual = payload["meshes"][0].as_object().unwrap();
+        let expected = fixture[0].as_object().unwrap();
         assert_eq!(
-            payload["meshes"], fixture,
-            "the serialized handoff must match the fixture Python renders"
+            actual.get("objectId").and_then(|v| v.as_str()),
+            Some(expected_id.as_str())
         );
+        assert_eq!(
+            actual.get("name").and_then(|v| v.as_str()),
+            Some("Imported")
+        );
+        assert_eq!(actual.get("path"), expected.get("path"));
+        assert_eq!(actual.get("node"), expected.get("node"));
+        assert_eq!(actual.get("transform"), expected.get("transform"));
+    }
+
+    fn make_valid_png(width: u32, height: u32, color_type: u8, bit_depth: u8) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(bit_depth);
+        ihdr.push(color_type);
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        let ihdr_crc = crc32_ieee(&ihdr);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&ihdr_crc.to_be_bytes());
+        let iend_crc = crc32_ieee(b"IEND");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&iend_crc.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn b05_manifest_validates_png_sidecar_and_injects_collisions_at_every_index() {
+        let root = std::env::temp_dir().join(format!(
+            "studio-b05-manifest-{}",
+            studio_core::ids::new_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("still.png");
+        let sidecar = root.join("still.json");
+        let albedo = root.join("still_albedo.png");
+        let normal = root.join("still_normal.png");
+        let depth = root.join("still_depth.png");
+        let plate = root.join("still_plate.png");
+
+        let manifest = OutputManifest {
+            required: vec![
+                target.clone(),
+                sidecar.clone(),
+                albedo.clone(),
+                normal.clone(),
+                depth.clone(),
+                plate.clone(),
+            ],
+            plate: Some(plate.clone()),
+        };
+        let validation = StagedValidation {
+            expected_width: 320,
+            expected_height: 240,
+            expected_job_id: "job-b05",
+            expected_request_id: "req-b05",
+            expected_session_id: 7,
+            expected_revision: 4,
+            expected_sequence: 9,
+        };
+        let valid_sidecar = serde_json::json!({
+            "contractVersion": studio_core::renderer_contract::CONTRACT_VERSION,
+            "jobId": "job-b05",
+            "requestId": "req-b05",
+            "sessionId": 7,
+            "revision": 4,
+            "sequence": 9,
+            "width": 320,
+            "height": 240,
+        });
+
+        let populate = |stage: &StillOutput| {
+            std::fs::write(stage.root.join("still.png"), make_valid_png(320, 240, 2, 8)).unwrap();
+            std::fs::write(
+                stage.root.join("still.json"),
+                serde_json::to_vec(&valid_sidecar).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                stage.root.join("still_albedo.png"),
+                make_valid_png(320, 240, 2, 8),
+            )
+            .unwrap();
+            std::fs::write(
+                stage.root.join("still_normal.png"),
+                make_valid_png(320, 240, 2, 8),
+            )
+            .unwrap();
+            std::fs::write(
+                stage.root.join("still_depth.png"),
+                make_valid_png(320, 240, 0, 16),
+            )
+            .unwrap();
+            std::fs::write(
+                stage.root.join("still_plate.png"),
+                make_valid_png(480, 360, 2, 8),
+            )
+            .unwrap();
+        };
+
+        // 1. Corrupt PNG signature rejected before publishing anything
+        let stage = StillOutput::create(&target).unwrap();
+        populate(&stage);
+        std::fs::write(stage.root.join("still_albedo.png"), b"not a png").unwrap();
+        assert!(stage.publish_validated(&manifest, &validation).is_err());
+        assert!(!target.exists() && !sidecar.exists());
+
+        // 2. Wrong dimensions on beauty/AOV rejected before publication
+        std::fs::write(
+            stage.root.join("still_albedo.png"),
+            make_valid_png(640, 480, 2, 8),
+        )
+        .unwrap();
+        assert!(stage.publish_validated(&manifest, &validation).is_err());
+        assert!(!target.exists());
+
+        // 3. Mismatched sidecar identity rejected before publication
+        std::fs::write(
+            stage.root.join("still_albedo.png"),
+            make_valid_png(320, 240, 2, 8),
+        )
+        .unwrap();
+        std::fs::write(
+            stage.root.join("still.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "contractVersion": "1.0.0",
+                "jobId": "wrong-job",
+                "requestId": "req-b05",
+                "sessionId": 7,
+                "revision": 4,
+                "sequence": 9,
+                "width": 320,
+                "height": 240,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(stage.publish_validated(&manifest, &validation).is_err());
+        assert!(!target.exists());
+        drop(stage);
+
+        // 4. Inject collision/I/O error at EVERY publication index 0..6
+        for fail_idx in 0..6usize {
+            let sub = root.join(format!("idx-{fail_idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let sub_target = sub.join("still.png");
+            let sub_manifest = OutputManifest {
+                required: vec![
+                    sub.join("still.png"),
+                    sub.join("still.json"),
+                    sub.join("still_albedo.png"),
+                    sub.join("still_normal.png"),
+                    sub.join("still_depth.png"),
+                    sub.join("still_plate.png"),
+                ],
+                plate: Some(sub.join("still_plate.png")),
+            };
+            let st = StillOutput::create(&sub_target).unwrap();
+            populate(&st);
+            let call = std::cell::Cell::new(0usize);
+            let err = st
+                .publish_validated_with(&sub_manifest, Some(&validation), |src, dst| {
+                    let current = call.get();
+                    call.set(current + 1);
+                    if current == fail_idx {
+                        std::fs::write(dst, b"pre-existing-sentinel")?;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "injected collision",
+                        ));
+                    }
+                    std::fs::hard_link(src, dst)
+                })
+                .unwrap_err();
+            if fail_idx == 0 {
+                assert!(matches!(err, OutputFailure::Message(_)));
+            } else {
+                let OutputFailure::Partial { output_files, .. } = err else {
+                    panic!("expected Partial at index {fail_idx}");
+                };
+                assert_eq!(output_files.len(), fail_idx);
+                for f in &output_files {
+                    assert!(Path::new(f).is_file(), "published file must survive: {f}");
+                }
+            }
+            drop(st);
+        }
+
+        // 5. Full valid publication succeeds with all 6 files
+        let final_stage = StillOutput::create(&target).unwrap();
+        populate(&final_stage);
+        let published = final_stage
+            .publish_validated(&manifest, &validation)
+            .unwrap();
+        assert_eq!(published.len(), 6);
+        drop(final_stage);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b05_parent_junction_swap_is_rejected_before_publication() {
+        let root = std::env::temp_dir().join(format!(
+            "studio-b05-junction-{}",
+            studio_core::ids::new_id()
+        ));
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let target = dir_a.join("map.png");
+        let manifest = OutputManifest {
+            required: vec![target.clone()],
+            plate: None,
+        };
+        let stage = StillOutput::create(&target).unwrap();
+        std::fs::write(stage.root.join("map.png"), make_valid_png(64, 64, 2, 8)).unwrap();
+
+        // Simulate a parent directory identity swap by mutating parent_canonical
+        // OR swapping the parent folder with a junction pointing to dir_b.
+        let swapped_stage = StillOutput {
+            root: stage.root.clone(),
+            parent: stage.parent.clone(),
+            parent_canonical: std::fs::canonicalize(&dir_b).unwrap(),
+        };
+        let err = swapped_stage.publish(&manifest).unwrap_err();
+        let OutputFailure::Message(msg) = err else {
+            panic!("expected stale_session_or_engine rejection on parent swap");
+        };
+        assert!(msg.contains("stale_session_or_engine"), "{msg}");
+        assert!(!target.exists(), "no file may be written after parent swap");
+        std::mem::forget(swapped_stage);
+        drop(stage);
+
+        // Also test actual Windows NTFS junction parent rejected at StillOutput::create
+        let junction = root.join("junction_parent");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                dir_b.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        if status.success() {
+            let j_target = junction.join("map.png");
+            let j_err = StillOutput::create(&j_target)
+                .err()
+                .expect("junction parent must fail");
+            assert!(j_err.contains("symlink or junction"), "{j_err}");
+            let _ = std::process::Command::new("cmd")
+                .args(["/c", "rmdir", junction.to_str().unwrap()])
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

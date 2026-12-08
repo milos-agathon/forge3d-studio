@@ -1,5 +1,10 @@
 import { useSession } from "../state/session-context";
-import { engineLabel } from "../state/engineLabel";
+import {
+  engineChipLabel,
+  engineDiagnosticsLines,
+  engineLabel,
+  engineReadiness,
+} from "../state/engineLabel";
 
 function count(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
@@ -19,31 +24,24 @@ export function StatusBar({ viewport }: { viewport: string }) {
 
   const objects = state?.project.scene.objects.length ?? 0;
   const selected = state?.project.selection.length ?? 0;
+  const readiness = engineReadiness(engine);
+  const diagnosticText = engineDiagnosticsLines(engine).join("\n");
 
   return (
     <footer className="statusbar">
       <button
         type="button"
-        className={`status-chip status-chip--button ${engine?.available ? "status-chip--ready" : "status-chip--waiting"}`}
-        title={`Click to recheck. ${engine?.detail ?? "Probing for the Forge3D engine…"}`}
-        aria-label="Recheck Forge3D engine"
+        data-engine-readiness={readiness}
+        className={`status-chip status-chip--button ${readiness === "verified" ? "status-chip--ready" : readiness === "limited" ? "status-chip--limited" : "status-chip--waiting"}`}
+        title={`Click to recheck.\n${diagnosticText}`}
+        aria-label={`Recheck Forge3D engine (${readiness})`}
         onClick={() => void actions.refreshEngine(true)}
       >
-        {engine ? (engine.available ? "Engine ready" : "No engine") : "Engine…"}
+        {engineChipLabel(engine)}
       </button>
       <span
         className={`status-engine ${engine?.available ? "is-ready" : ""}`}
-        title={[
-          engine?.detail,
-          engine?.backend && engine.adapter
-            ? `${engine.backend} · ${engine.adapter}`
-            : null,
-          engine?.software
-            ? "software fallback: the engine did not get a GPU adapter"
-            : null,
-        ]
-          .filter(Boolean)
-          .join("\n") ?? "Probing for the Forge3D engine…"}
+        title={diagnosticText}
       >
         {engineLabel(engine)}
       </span>
@@ -90,7 +88,9 @@ export function StatusBar({ viewport }: { viewport: string }) {
       <details className="statusbar__compact">
         <summary>Status</summary>
         <div className="statusbar__details">
-          <div>{engineLabel(engine)}</div>
+          <div>{engineLabel(engine)} · {readiness}</div>
+          {engine?.python && <div className="mono">{engine.python}</div>}
+          {engine?.remediation && <div role="note">{engine.remediation}</div>}
           {viewport && <div>{viewport}</div>}
           {state && <div>{count(objects, "object")} · {selected} selected · rev {state.revision} · {count(state.historyLen, "undo step")} · {state.dirty ? "unsaved" : "saved"}</div>}
           {busy && <div role="status">Working…</div>}

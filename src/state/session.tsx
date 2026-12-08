@@ -25,6 +25,7 @@ import {
   canCancelJob,
   clearFinishedJobs as dropFinishedJobs,
   enqueueJob,
+  evaluateRenderAdmission,
   newRenderJob,
   nextQueuedJob,
   patchJob,
@@ -182,7 +183,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const sessionIdRef = useRef<number | undefined>(sessionId);
   sessionIdRef.current = sessionId;
   /** Render settings captured when the job was queued. */
-  const jobSpecs = useRef(new Map<string, { width: number; height: number; exclusive?: boolean; sequence?: number; view?: Promise<RenderView | undefined> }>());
+  const jobSpecs = useRef(
+    new Map<
+      string,
+      {
+        width: number;
+        height: number;
+        exclusive?: boolean;
+        sequence?: number;
+        engineFingerprint?: string | null;
+        view?: Promise<RenderView | undefined>;
+      }
+    >(),
+  );
   const cancelledJobs = useRef(new Set<string>());
   const queueBusy = useRef(false);
   const noticeTimer = useRef<number | null>(null);
@@ -1163,7 +1176,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               updateJob(job.id, { status: "cancelled" });
               continue;
             }
-            const frame = await bridge.renderStill(job.output || null, view, job.sessionId, spec?.exclusive, spec?.sequence);
+            const frame = await bridge.renderStill(
+              job.output || null,
+              view,
+              job.sessionId,
+              spec?.exclusive,
+              spec?.sequence,
+              spec?.engineFingerprint ?? job.engineFingerprint ?? null,
+              job.id,
+              job.requestId ?? job.id,
+            );
             // A still cannot be interrupted mid-frame; a cancel requested
             // while it ran still writes the file, so report the truth.
             const cancelled = cancelledJobs.current.has(job.id);
@@ -1172,6 +1194,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               done: 1,
               output: frame.path ?? job.output,
               outputFiles: frame.outputFiles,
+              meshReport: frame.meshReport ?? null,
+              receipt: frame.receipt ?? null,
             });
             flash(frame.path ? `Saved ${frame.path}` : "Rendered");
           } else {
@@ -1179,6 +1203,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             const width = spec?.width ?? 1920;
             const height = spec?.height ?? 1080;
             let index = 0;
+            let lastReceipt = job.receipt ?? null;
+            let lastMeshReport = job.meshReport ?? null;
             for (; index < job.total; index += 1) {
               if (cancelledJobs.current.has(job.id)) break;
               if (job.sessionId !== sessionIdRef.current) break;
@@ -1191,15 +1217,37 @@ export function SessionProvider({ children }: { children: ReactNode }) {
                 height,
                 quality: "final",
                 output,
+                expectedEngineFingerprint: spec?.engineFingerprint ?? job.engineFingerprint ?? null,
+                jobId: job.id,
+                requestId: `${job.requestId ?? job.id}:frame-${index}`,
+                sequenceId: job.id,
+                totalFrames: job.total,
               });
               published.push(...(written.outputFiles ?? [written.path]));
-              updateJob(job.id, { done: index + 1 });
+              if (written.receipt) lastReceipt = written.receipt;
+              if (written.meshReport) lastMeshReport = written.meshReport;
+              updateJob(job.id, {
+                done: index + 1,
+                outputFiles: [...published],
+                receipt: lastReceipt,
+                meshReport: lastMeshReport,
+              });
             }
             if (index < job.total) {
-              updateJob(job.id, { status: "cancelled", outputFiles: published });
+              updateJob(job.id, {
+                status: "cancelled",
+                outputFiles: published,
+                receipt: lastReceipt,
+                meshReport: lastMeshReport,
+              });
               flash(`Export stopped at frame ${index} of ${job.total}`);
             } else {
-              updateJob(job.id, { status: "done", outputFiles: published });
+              updateJob(job.id, {
+                status: "done",
+                outputFiles: published,
+                receipt: lastReceipt,
+                meshReport: lastMeshReport,
+              });
               flash(`Exported ${job.total} frames to ${job.output}`);
             }
           }
@@ -1225,7 +1273,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [fail, flash, updateJob]);
 
   const enqueueRenderJob = useCallback(
-    (job: RenderJob, spec: { width: number; height: number; exclusive?: boolean; sequence?: number; view?: Promise<RenderView | undefined> }) => {
+    (
+      job: RenderJob,
+      spec: {
+        width: number;
+        height: number;
+        exclusive?: boolean;
+        sequence?: number;
+        engineFingerprint?: string | null;
+        view?: Promise<RenderView | undefined>;
+      },
+    ) => {
       jobSpecs.current.set(job.id, spec);
       commitJobs(enqueueJob(jobsRef.current, job));
       void pumpJobs();
@@ -1233,44 +1291,128 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [commitJobs, pumpJobs],
   );
 
+  /** Shared pre-enqueue native admission check (B02). */
+  const verifyAdmissionBeforeEnqueue = useCallback(
+    async (
+      snapshot: SessionState,
+      kind: "still" | "keyed-frame",
+      jobId: string,
+      requestId: string,
+    ): Promise<string | null> => {
+      const fingerprint = engine?.identity?.fingerprint ?? null;
+      if (bridge.kind === "tauri") {
+        const admission = await bridge.checkRenderAdmission(
+          snapshot.sessionId,
+          kind,
+          "final",
+          snapshot.projectSequence,
+          fingerprint,
+          jobId,
+          requestId,
+        );
+        if (!admission.admitted) {
+          const msg = admission.error?.message ?? "Render rejected by engine capability guard.";
+          const rem = admission.error?.remediation ? ` ${admission.error.remediation}` : "";
+          throw new CommandFailure(
+            admission.status === "stale" ? "stale" : "unavailable",
+            `${msg}${rem}`,
+          );
+        }
+        return admission.engineFingerprint ?? fingerprint;
+      }
+      const local = evaluateRenderAdmission(snapshot.project, engine, kind, "final", fingerprint);
+      if (!local.admitted) {
+        const msg = local.error?.message ?? "Render rejected by engine capability guard.";
+        const rem = local.error?.remediation ? ` ${local.error.remediation}` : "";
+        throw new CommandFailure(
+          local.status === "stale" ? "stale" : "unavailable",
+          `${msg}${rem}`,
+        );
+      }
+      return local.engineFingerprint ?? fingerprint;
+    },
+    [engine],
+  );
+
   /** Queue one still; its path is already chosen (null in the preview). */
   const enqueueStill = useCallback(
-    (path: string | null, exclusive = false) => {
+    (
+      path: string | null,
+      exclusive = false,
+      engineFingerprint?: string | null,
+      jobId?: string,
+      requestId?: string,
+    ) => {
       if (!state) return;
-      const {width, height} = state.project.render;
-      const job = newRenderJob({ sessionId: state.sessionId, kind: "still",
-        label: path ? "Still → " + path.split(/[\\/]/).pop() : "Still", total: 1, output: path ?? "" });
+      const { width, height } = state.project.render;
+      const fp = engineFingerprint ?? engine?.identity?.fingerprint ?? null;
+      const job = newRenderJob({
+        id: jobId,
+        requestId,
+        sessionId: state.sessionId,
+        revision: state.revision,
+        sequence: state.projectSequence,
+        engineFingerprint: fp,
+        kind: "still",
+        label: path ? "Still → " + path.split(/[\\/]/).pop() : "Still",
+        total: 1,
+        output: path ?? "",
+      });
       const view = exclusive ? viewStore.resolve?.() : undefined;
       void view?.catch(() => {});
-      enqueueRenderJob(job, {width, height, exclusive, sequence: exclusive ? state.projectSequence : undefined, view});
+      enqueueRenderJob(job, {
+        width,
+        height,
+        exclusive,
+        sequence: exclusive ? state.projectSequence : undefined,
+        engineFingerprint: fp,
+        view,
+      });
       return job.id;
-    }, [enqueueRenderJob, state],
+    },
+    [engine, enqueueRenderJob, state],
   );
 
   /**
-   * Queue the whole timeline as a PNG sequence. The shell evaluates a clone
-   * per frame — the same studio-core `evaluate` the playhead uses — so the
-   * session's playhead and dirty state never move during export.
+   * Queue the whole timeline as a PNG sequence. Runs B02 admission before
+   * enqueueing and freezes the engine fingerprint for dispatch verification.
    */
   const exportFrames = useCallback(
     async (directory: string) => {
       const snapshot = state;
       if (!snapshot) return;
-      const { timeline, render: renderSettings } = snapshot.project;
-      const total = timeline.length + 1;
-      const name = directory.split(/[\\/]/).filter(Boolean).pop() ?? "sequence";
-      enqueueRenderJob(
-        newRenderJob({
-          sessionId: snapshot.sessionId,
-          kind: "sequence",
-          label: `Sequence · ${total} frames → ${name}`,
-          total,
-          output: directory,
-        }),
-        { width: renderSettings.width, height: renderSettings.height, sequence: snapshot.projectSequence },
-      );
+      const jobId = crypto.randomUUID();
+      const requestId = crypto.randomUUID();
+      try {
+        const fp = await verifyAdmissionBeforeEnqueue(snapshot, "keyed-frame", jobId, requestId);
+        const { timeline, render: renderSettings } = snapshot.project;
+        const total = timeline.length + 1;
+        const name = directory.split(/[\\/]/).filter(Boolean).pop() ?? "sequence";
+        enqueueRenderJob(
+          newRenderJob({
+            id: jobId,
+            requestId,
+            sessionId: snapshot.sessionId,
+            revision: snapshot.revision,
+            sequence: snapshot.projectSequence,
+            engineFingerprint: fp,
+            kind: "sequence",
+            label: `Sequence · ${total} frames → ${name}`,
+            total,
+            output: directory,
+          }),
+          {
+            width: renderSettings.width,
+            height: renderSettings.height,
+            sequence: snapshot.projectSequence,
+            engineFingerprint: fp,
+          },
+        );
+      } catch (cause) {
+        fail(cause);
+      }
     },
-    [enqueueRenderJob, state],
+    [enqueueRenderJob, fail, state, verifyAdmissionBeforeEnqueue],
   );
 
   /** Stop the running sequence and drop anything queued behind it. */
@@ -1468,22 +1610,35 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
       async commandStill(requestKey, path) {
         if (!state) throw new Error("No project is open");
-        return admissions.current.admit(state.sessionId, requestKey,
-          JSON.stringify([state.projectSequence, path ?? null]), () => {
-            const id = enqueueStill(path ?? null, true);
+        const jobId = crypto.randomUUID();
+        const fp = await verifyAdmissionBeforeEnqueue(state, "still", jobId, requestKey);
+        return admissions.current.admit(
+          state.sessionId,
+          requestKey,
+          JSON.stringify([state.projectSequence, path ?? null]),
+          () => {
+            const id = enqueueStill(path ?? null, true, fp, jobId, requestKey);
             if (!id) throw new Error("No project is open");
             return id;
-          }, id => jobsRef.current.some(job => job.id === id &&
-            (job.status === "queued" || job.status === "running")));
+          },
+          (id) =>
+            jobsRef.current.some(
+              (job) => job.id === id && (job.status === "queued" || job.status === "running"),
+            ),
+        );
       },
 
       async renderStill() {
-        // The still goes where the user points the save dialog; the folder
-        // defaults to <project>/renders/<name>-<timestamp>.png so a render
-        // can always be traced to its settings (JSON sidecar next to it).
-        // It is queued like every offline render, so one worker owns the
-        // engine and progress/cancel are uniform.
         if (!state) return;
+        const jobId = crypto.randomUUID();
+        const requestId = crypto.randomUUID();
+        let fp: string | null = null;
+        try {
+          fp = await verifyAdmissionBeforeEnqueue(state, "still", jobId, requestId);
+        } catch (cause) {
+          fail(cause);
+          return;
+        }
         const name = (state.project.name || "untitled").replace(/[^A-Za-z0-9-_]+/g, "-");
         const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
         const slash = Math.max(
@@ -1498,7 +1653,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           filters: [{ name: "PNG image", extensions: ["png"] }],
         });
         if (!picked) return;
-        enqueueStill(picked, true);
+        enqueueStill(picked, true, fp, jobId, requestId);
       },
 
       exportFrames,
@@ -1655,6 +1810,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       replaceProject,
       requestProjectSnapshot,
       enqueueStill,
+      verifyAdmissionBeforeEnqueue,
       renderViewport,
       clearRenderFrame,
       exportFrames,
