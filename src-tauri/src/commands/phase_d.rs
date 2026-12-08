@@ -194,7 +194,7 @@ fn change_project(app: &AppState, action: &str) {
     if action == "replacement" {
         session.new_project(Some("Replacement".into()));
     } else {
-        let mut viewport = session.state().unwrap().project.viewport.clone();
+        let mut viewport = session.state().unwrap().project.viewport;
         viewport.mode = studio_core::ViewportMode::Rendered;
         session.apply(Command::SetViewport { viewport }).unwrap();
     }
