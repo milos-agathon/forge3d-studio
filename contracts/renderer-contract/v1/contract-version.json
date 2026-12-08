@@ -1,0 +1,15 @@
+{
+  "contractId": "forge3d-studio-renderer-contract",
+  "version": "1.0.0",
+  "schemaVersion": "1.0.0",
+  "schemaPath": "contracts/renderer-contract/v1/schema.json",
+  "capabilityMatrixPath": "contracts/renderer-contract/v1/capability-matrix.json",
+  "specificationPath": "docs/renderer-contract.md",
+  "status": "frozen-phase-a04",
+  "createdAtUtc": "2026-12-07T00:00:00Z",
+  "appliesTo": [
+    "Forge3D Studio shell (Rust / studio-core)",
+    "Forge3D Studio render service (Python / studio_render.py)",
+    "Forge3D Engine Python & native contract (Phase C)"
+  ]
+}

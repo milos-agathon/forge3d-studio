@@ -1,0 +1,256 @@
+{
+  "contractVersion": "1.0.0",
+  "capabilities": {
+    "render.terrain_still": {
+      "description": "Basic MapScene terrain still rendering with analytic sky and PNG output.",
+      "probeKind": "import_and_gpu_device"
+    },
+    "mesh.camera_projection": {
+      "description": "Caller-controlled orbit camera (eye, target, up, aspect, near/far, vertical FOV) in instance_mesh_gpu_render.",
+      "probeKind": "signature_and_behavior"
+    },
+    "io.write_hdr": {
+      "description": "Deterministic Radiance RGBE HDR writer exposed as forge3d.io.write_hdr.",
+      "probeKind": "symbol_and_bytes"
+    },
+    "sky.hdri_backdrop": {
+      "description": "SkySettings(model='hdri') with sky_exposure decoupled from IBL illumination and analytic sky parameters.",
+      "probeKind": "validation_and_behavior"
+    },
+    "lighting.ibl_intensity": {
+      "description": "IBL.from_hdr intensity honored across explicit 0.0 and non-default values with (content_hash, intensity) cache keying.",
+      "probeKind": "behavior_probe"
+    },
+    "frame.in_memory_aov": {
+      "description": "Per-render in-memory AOV frame retained for beauty pass with lifetime guarantee and aligned buffers.",
+      "probeKind": "behavior_probe"
+    },
+    "frame.terrain_projection": {
+      "description": "Resolved terrain projection parameters from the beauty pass available for overlays/meshes.",
+      "probeKind": "behavior_probe"
+    },
+    "aov.albedo": {
+      "description": "Aligned linear RGB albedo AOV plane matching beauty dimensions.",
+      "requires": ["frame.in_memory_aov"],
+      "probeKind": "behavior_probe"
+    },
+    "aov.normal": {
+      "description": "Aligned world-space unit normal AOV plane matching beauty dimensions.",
+      "requires": ["frame.in_memory_aov"],
+      "probeKind": "behavior_probe"
+    },
+    "aov.depth": {
+      "description": "Aligned float32 depth AOV plane matching beauty dimensions with <=0 invalid/background sentinel.",
+      "requires": ["frame.in_memory_aov"],
+      "probeKind": "behavior_probe"
+    },
+    "denoise.oidn_runtime": {
+      "description": "OIDN runtime available and operational on linear beauty + linear albedo/normal guidance.",
+      "probeKind": "runtime_probe"
+    },
+    "render.keyed_frame": {
+      "description": "Deterministic per-frame sequence rendering bound to (sessionId, jobId, sequenceId, frameIndex) with exclusive output publication.",
+      "requires": ["render.terrain_still"],
+      "probeKind": "contract_policy"
+    }
+  },
+  "features": [
+    {
+      "id": "ordinary_still",
+      "label": "Ordinary still",
+      "directCapabilities": ["render.terrain_still"],
+      "expandedCapabilities": ["render.terrain_still"],
+      "implicitExpansionNotes": "Base terrain still with analytic sky (or sky off), no meshes, no HDRI, default IBL 1.0, no AOVs, no denoise, no visible plate.",
+      "requiredProjectInputs": ["dem", "camera", "sun", "exposure", "width", "height"],
+      "outputFiles": ["<stem>.png", "<stem>.json"],
+      "units": {
+        "dimensions": "px (uint32, 64..=4096)",
+        "cameraAngles": "deg (phiDeg from +X east toward +Y north, thetaDeg from +Z zenith, rollDeg around optical axis, vertical fovDeg)",
+        "distanceAndTarget": "metres in right-handed Z-up DEM frame",
+        "exposure": "linear positive multiplier"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "verified",
+        "public-1.49.0": "untested_static_only"
+      }
+    },
+    {
+      "id": "mesh",
+      "label": "Imported GLB mesh compositing",
+      "directCapabilities": ["render.terrain_still", "mesh.camera_projection", "frame.terrain_projection"],
+      "expandedCapabilities": ["render.terrain_still", "mesh.camera_projection", "frame.terrain_projection"],
+      "implicitExpansionNotes": "Every requested visible mesh carries a stable objectId and must receive exactly one disposition in meshReport. Final export fails before publication if any required mesh cannot render.",
+      "requiredProjectInputs": ["dem", "camera", "meshes[].objectId", "meshes[].path", "meshes[].transform"],
+      "outputFiles": ["<stem>.png", "<stem>.json"],
+      "units": {
+        "transform": "row-major 4x4 float32 affine matrix in scaled metre Z-up frame",
+        "fovDeg": "vertical degrees (explicit null resolves to 45.0)"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "hdri",
+      "label": "HDRI environment background",
+      "directCapabilities": ["render.terrain_still", "sky.hdri_backdrop"],
+      "expandedCapabilities": ["render.terrain_still", "sky.hdri_backdrop"],
+      "implicitExpansionNotes": "When quality.sky is true and environment is set, sky uses model='hdri', aerial_perspective=false, turbidity=2.0, sky_exposure=environmentBackgroundIntensity. Analytic sky fields are ignored.",
+      "requiredProjectInputs": ["dem", "environment", "environmentBackgroundIntensity", "quality.sky=true"],
+      "outputFiles": ["<stem>.png", "<stem>.json"],
+      "units": {
+        "environment": "local Radiance .hdr file path (equirectangular -Y zenith)",
+        "environmentBackgroundIntensity": "linear backdrop exposure multiplier >= 0.0"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "non_default_ibl",
+      "label": "Non-default IBL intensity (including explicit 0.0)",
+      "directCapabilities": ["render.terrain_still", "lighting.ibl_intensity"],
+      "expandedCapabilities": ["render.terrain_still", "lighting.ibl_intensity"],
+      "implicitExpansionNotes": "Any request with |iblIntensity - 1.0| > 1e-6 (including explicit 0.0) requires verified IBL intensity propagation and (content_sha256, intensity) cache keying.",
+      "requiredProjectInputs": ["dem", "iblIntensity"],
+      "outputFiles": ["<stem>.png", "<stem>.json"],
+      "units": {
+        "iblIntensity": "linear non-negative illumination multiplier (0.0 disables environment illumination)"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "aov_albedo",
+      "label": "Albedo AOV export",
+      "directCapabilities": ["render.terrain_still", "aov.albedo"],
+      "expandedCapabilities": ["render.terrain_still", "frame.in_memory_aov", "aov.albedo"],
+      "implicitExpansionNotes": "Requires in-memory aligned AOV frame from the beauty pass. Output matches beauty (width, height), linear RGB.",
+      "requiredProjectInputs": ["dem", "quality.aov.albedo=true"],
+      "outputFiles": ["<stem>.png", "<stem>.json", "<stem>_albedo.png"],
+      "units": {
+        "inMemory": "float32 linear RGB [H, W, 3]",
+        "exported": "8-bit PNG matching beauty dimensions"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "aov_normal",
+      "label": "Normal AOV export",
+      "directCapabilities": ["render.terrain_still", "aov.normal"],
+      "expandedCapabilities": ["render.terrain_still", "frame.in_memory_aov", "aov.normal"],
+      "implicitExpansionNotes": "Requires in-memory aligned AOV frame from the beauty pass. Output matches beauty (width, height), world-space unit normals.",
+      "requiredProjectInputs": ["dem", "quality.aov.normal=true"],
+      "outputFiles": ["<stem>.png", "<stem>.json", "<stem>_normal.png"],
+      "units": {
+        "inMemory": "float32 unit vector [H, W, 3]",
+        "exported": "8-bit PNG matching beauty dimensions (nearest resample on roll)"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "aov_depth",
+      "label": "Depth AOV export",
+      "directCapabilities": ["render.terrain_still", "aov.depth"],
+      "expandedCapabilities": ["render.terrain_still", "frame.in_memory_aov", "aov.depth"],
+      "implicitExpansionNotes": "Requires in-memory aligned AOV frame from the beauty pass. Background/invalid sentinel is <= 0.0; valid foreground is finite > 0.0.",
+      "requiredProjectInputs": ["dem", "quality.aov.depth=true"],
+      "outputFiles": ["<stem>.png", "<stem>.json", "<stem>_depth.png"],
+      "units": {
+        "inMemory": "float32 linear depth [H, W] or [H, W, 1] (<= 0.0 invalid/background sentinel)",
+        "exported": "PNG matching beauty dimensions (nearest resample on roll)"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "denoise",
+      "label": "OIDN beauty denoising",
+      "directCapabilities": ["render.terrain_still", "denoise.oidn_runtime"],
+      "expandedCapabilities": [
+        "render.terrain_still",
+        "denoise.oidn_runtime",
+        "frame.in_memory_aov",
+        "aov.albedo",
+        "aov.normal",
+        "aov.depth"
+      ],
+      "implicitExpansionNotes": "Studio requests ('albedo', 'normal', 'depth') when quality.denoise is true, decodes sRGB beauty to linear float32, supplies linear albedo and normal guidance from the same frame, and re-encodes linear to sRGB. OIDN availability alone is insufficient without aligned in-memory AOV channels.",
+      "requiredProjectInputs": ["dem", "quality.denoise=true"],
+      "outputFiles": ["<stem>.png", "<stem>.json"],
+      "units": {
+        "beautyGuidanceSpace": "linear float32 [0, 1] decoded via sRGB EOTF before OIDN and encoded via inverse EOTF after"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified_when_oidn_installed",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "plate",
+      "label": "Cartographic map plate",
+      "directCapabilities": ["render.terrain_still"],
+      "expandedCapabilities": ["render.terrain_still", "frame.in_memory_aov", "aov.depth"],
+      "implicitExpansionNotes": "A visible plate layer implicitly requires depth (frame.in_memory_aov + aov.depth) even when quality.aov.depth is false, because silhouette cut-out uses depth > 0. A hidden plate (visible=false) does NOT expand depth requirements. If vector/label/graticule layers are also visible, frame.terrain_projection is additionally required.",
+      "requiredProjectInputs": ["dem", "cartography[type='plate', visible=true]"],
+      "outputFiles": ["<stem>.png", "<stem>.json", "<stem>_depth.png", "<stem>_plate.png"],
+      "units": {
+        "cutoutMask": "depth > 0.0 (float32, top-left pixel origin)",
+        "northRotationDeg": "(phiDeg + 90.0 + rollDeg) mod 360.0"
+      },
+      "failureMode": "explicit_error_zero_final_files",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "unsupported",
+        "public-1.49.0": "unsupported"
+      }
+    },
+    {
+      "id": "keyed_frame",
+      "label": "Animation keyed sequence frame",
+      "directCapabilities": ["render.terrain_still", "render.keyed_frame"],
+      "expandedCapabilities": ["render.terrain_still", "render.keyed_frame"],
+      "implicitExpansionNotes": "Inherits all feature capability expansions of the frame's frozen request (mesh, hdri, non-default IBL, AOVs, denoise, visible plate). Bound to (sessionId, jobId, revision, sequenceId, frameIndex) with zero sidecar by default (frame PNG + enabled AOVs/plate) and partial-publication accounting across sequence frames.",
+      "requiredProjectInputs": ["dem", "camera", "keyedFrame.sequenceId", "keyedFrame.frameIndex", "keyedFrame.totalFrames", "keyedFrame.timeSec"],
+      "outputFiles": ["<frame_stem>.png"],
+      "units": {
+        "frameIndex": "0-based integer index < totalFrames",
+        "timeSec": "non-negative finite seconds"
+      },
+      "failureMode": "explicit_error_or_structured_partial_receipt",
+      "laneSupport": {
+        "control-98040910": "verified",
+        "public-1.53.1": "limited_ordinary_frames_only",
+        "public-1.49.0": "untested_static_only"
+      }
+    }
+  ]
+}

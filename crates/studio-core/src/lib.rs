@@ -41,6 +41,7 @@ pub mod integrity;
 pub mod math;
 pub mod persist;
 pub mod project;
+pub mod renderer_contract;
 pub mod scene;
 pub mod session;
 pub mod timeline;

@@ -1,0 +1,42 @@
+{
+  "contractVersion": "1.0.0",
+  "messageType": "render_reply",
+  "requestId": "req-aov-normal",
+  "sessionId": 1,
+  "revision": 4,
+  "sequence": 12,
+  "status": "unsupported",
+  "engineIdentity": {
+    "pythonExecutable": "D:/forge3d-studio/.worktrees/phase-a-baseline/.phase-a-env/py313/Scripts/python.exe",
+    "packageVersion": "1.53.1",
+    "forge3dFile": "D:/forge3d-studio/.worktrees/phase-a-baseline/.phase-a-env/lanes/public-1.53.1/forge3d/__init__.py",
+    "nativeExtensionPath": "D:/forge3d-studio/.worktrees/phase-a-baseline/.phase-a-env/lanes/public-1.53.1/forge3d/_forge3d.pyd",
+    "nativeExtensionSha256": "6b498e32328a039ae4db6153dccda98ba976717c6c28fcf6b7eb4ac094471ff1",
+    "wheelSha256": "b250fb266f7e4015df1dd5c8402761bdc55bbbdbd0d6cf5e93744f3487c99f71",
+    "adapter": "NVIDIA GeForce RTX 3070",
+    "backend": "Vulkan",
+    "driverVersion": "610.60",
+    "contractVersion": "1.0.0"
+  },
+  "width": null,
+  "height": null,
+  "renderPath": null,
+  "temporal": null,
+  "pixelOrigin": null,
+  "planes": [],
+  "meshReport": null,
+  "plateProduced": null,
+  "plateSkippedFor": null,
+  "projectionAvailable": null,
+  "publishedFiles": [],
+  "error": {
+    "code": "aov_unavailable",
+    "message": "Selected Forge3D 1.53.1 does not retain an in-memory AOV frame for normal export.",
+    "retryable": false,
+    "remediation": "Select a verified Forge3D build supporting all required capabilities.",
+    "missingCapabilities": [
+      "frame.in_memory_aov",
+      "aov.normal"
+    ]
+  }
+}
