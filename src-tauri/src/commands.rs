@@ -2418,31 +2418,14 @@ impl StillOutput {
         self.publish_with(manifest, |src, dst| std::fs::hard_link(src, dst))
     }
 
-    fn publish_validated(
-        &self,
-        manifest: &OutputManifest,
-        validation: &StagedValidation<'_>,
-    ) -> Result<Vec<String>, OutputFailure> {
-        self.publish_validated_with(manifest, Some(validation), |src, dst| {
-            std::fs::hard_link(src, dst)
-        })
-    }
-
-    #[cfg(test)]
-    fn publish_with(
-        &self,
-        manifest: &OutputManifest,
-        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
-    ) -> Result<Vec<String>, OutputFailure> {
-        self.publish_validated_with(manifest, None, link)
-    }
-
-    fn publish_validated_with(
+    /// Phase 1 (unlocked): validate staged files, CRCs, full PNG decode,
+    /// sidecar identity, and fsync every staged artifact before taking the
+    /// project lock for commit.
+    fn prepare_staged(
         &self,
         manifest: &OutputManifest,
         validation: Option<&StagedValidation<'_>>,
-        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
-    ) -> Result<Vec<String>, OutputFailure> {
+    ) -> Result<Vec<(PathBuf, PathBuf)>, OutputFailure> {
         self.verify_parent_identity()?;
         let target = &manifest.required[0];
         let mut files = Vec::new();
@@ -2507,9 +2490,19 @@ impl StillOutput {
                 .and_then(|file| file.sync_all())
                 .map_err(|error| format!("Cannot flush {}: {error}", source.display()))?;
         }
-        // Final parent re-verification immediately prior to exclusive linking.
-        self.verify_parent_identity()?;
         files.sort_by_key(|(_, dest)| (dest == target, dest.clone()));
+        Ok(files)
+    }
+
+    /// Phase 2 (called while holding the project session lock): re-verify
+    /// parent directory identity immediately prior to linking and publish
+    /// companions before the primary target.
+    fn commit_prepared_with(
+        &self,
+        files: Vec<(PathBuf, PathBuf)>,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Vec<String>, OutputFailure> {
+        self.verify_parent_identity()?;
         let mut published = Vec::new();
         for (source, dest) in files {
             if let Err(error) = link(&source, &dest) {
@@ -2527,6 +2520,175 @@ impl StillOutput {
         }
         Ok(published)
     }
+
+    #[cfg(test)]
+    fn publish_validated(
+        &self,
+        manifest: &OutputManifest,
+        validation: &StagedValidation<'_>,
+    ) -> Result<Vec<String>, OutputFailure> {
+        self.publish_validated_with(manifest, Some(validation), |src, dst| {
+            std::fs::hard_link(src, dst)
+        })
+    }
+
+    #[cfg(test)]
+    fn publish_with(
+        &self,
+        manifest: &OutputManifest,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Vec<String>, OutputFailure> {
+        self.publish_validated_with(manifest, None, link)
+    }
+
+    #[cfg(test)]
+    fn publish_validated_with(
+        &self,
+        manifest: &OutputManifest,
+        validation: Option<&StagedValidation<'_>>,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Vec<String>, OutputFailure> {
+        let files = self.prepare_staged(manifest, validation)?;
+        self.commit_prepared_with(files, link)
+    }
+}
+
+/// Commit staged files ONLY while holding the authoritative project session
+/// lock, revalidating session ID, project revision, sequence, engine binary
+/// freshness, and destination parent identity immediately before linking (B05).
+#[allow(clippy::too_many_arguments)]
+fn publish_under_project_lock_with(
+    state: &AppState,
+    forge: &Forge3dState,
+    engine: &crate::forge3d::EngineStatus,
+    staging: &StillOutput,
+    manifest: &OutputManifest,
+    validation: &StagedValidation<'_>,
+    ctx: &crate::render::ReceiptContext,
+    required_capabilities: &[String],
+    mesh_report: Option<crate::render::MeshReport>,
+    expected_sequence: Option<u64>,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Vec<String>, OutputFailure> {
+    let map_failure = |err: OutputFailure, mesh_rep: Option<crate::render::MeshReport>| match err {
+        OutputFailure::Partial {
+            message,
+            output_files,
+        } => {
+            let code = if message.contains("exists") || message.contains("AlreadyExists") {
+                "destination_collision"
+            } else {
+                "publication_io_error"
+            };
+            structured_output_failure(
+                ctx,
+                engine,
+                required_capabilities.to_vec(),
+                "partial",
+                code,
+                message,
+                output_files,
+                Vec::new(),
+                None,
+                mesh_rep,
+            )
+        }
+        OutputFailure::Message(message) => {
+            let (status, code) = if message.contains("stale_session_or_engine") {
+                ("stale", "stale_session_or_engine")
+            } else if message.contains("malformed")
+                || message.contains("Malformed")
+                || message.contains("mismatch")
+                || message.contains("Corrupt")
+                || message.contains("Truncated")
+                || message.contains("Unsupported PNG")
+            {
+                ("malformed", "malformed_reply")
+            } else if message.contains("already exists") || message.contains("AlreadyExists") {
+                ("failed", "destination_collision")
+            } else {
+                ("failed", "publication_io_error")
+            };
+            structured_output_failure(
+                ctx,
+                engine,
+                required_capabilities.to_vec(),
+                status,
+                code,
+                message,
+                Vec::new(),
+                Vec::new(),
+                None,
+                mesh_rep,
+            )
+        }
+        other => other,
+    };
+
+    // 1. Validate PNGs/sidecar and fsync staged files before acquiring the lock.
+    let prepared = match staging.prepare_staged(manifest, Some(validation)) {
+        Ok(files) => files,
+        Err(err) => return Err(map_failure(err, mesh_report)),
+    };
+
+    // 2. Acquire the authoritative project lock and hold it through ALL
+    //    revalidation checks AND every hard-link commit so no concurrent
+    //    replacement or edit can interleave between check and publication.
+    let session = lock_project(state, Some(ctx.session_id)).map_err(|msg| {
+        structured_output_failure(
+            ctx,
+            engine,
+            required_capabilities.to_vec(),
+            "stale",
+            "stale_session_or_engine",
+            msg,
+            Vec::new(),
+            Vec::new(),
+            None,
+            mesh_report.clone(),
+        )
+    })?;
+    let rev_matches = session
+        .state()
+        .is_some_and(|snap| snap.revision == ctx.revision);
+    let seq_matches = expected_sequence.is_none_or(|seq| session.matches_project_snapshot(seq));
+    if !rev_matches || !seq_matches {
+        return Err(structured_output_failure(
+            ctx,
+            engine,
+            required_capabilities.to_vec(),
+            "stale",
+            "stale_session_or_engine",
+            format!("{SESSION_MISMATCH}: project changed before publication commit"),
+            Vec::new(),
+            Vec::new(),
+            None,
+            mesh_report,
+        ));
+    }
+    if !Forge3dState::is_status_fresh(engine) {
+        forge.invalidate();
+        return Err(structured_output_failure(
+            ctx,
+            engine,
+            required_capabilities.to_vec(),
+            "stale",
+            "stale_session_or_engine",
+            "Engine binaries changed on disk before publication commit".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            mesh_report,
+        ));
+    }
+
+    // 3. Link every validated staged file while holding `session`.
+    let published = match staging.commit_prepared_with(prepared, link) {
+        Ok(files) => files,
+        Err(err) => return Err(map_failure(err, mesh_report)),
+    };
+    drop(session);
+    Ok(published)
 }
 impl Drop for StillOutput {
     fn drop(&mut self) {
@@ -2537,6 +2699,89 @@ impl Drop for StillOutput {
         }
         let _ = std::fs::remove_dir(&self.root);
     }
+}
+
+/// Shared native export admission guard exercised by both `render_still` /
+/// `render_animation_frame` and end-to-end native negative tests (B02).
+#[allow(clippy::too_many_arguments)]
+fn admit_export_for_session(
+    forge: &Forge3dState,
+    request: &RenderRequest,
+    kind: &str,
+    quality_arg: Option<&str>,
+    expected_engine_fingerprint: Option<&str>,
+    ctx: &crate::render::ReceiptContext,
+) -> Result<(crate::forge3d::EngineStatus, &'static str, Vec<String>), OutputFailure> {
+    let quality = match validate_render_quality(kind, quality_arg) {
+        Ok(q) => q,
+        Err(msg) => {
+            let engine = forge.probe(false);
+            let req_caps = request.required_capabilities(kind, "final");
+            return Err(structured_output_failure(
+                ctx,
+                &engine,
+                req_caps,
+                "malformed",
+                "malformed_reply",
+                msg,
+                Vec::new(),
+                Vec::new(),
+                Some("File exports require quality='final'.".to_owned()),
+                None,
+            ));
+        }
+    };
+    let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint) {
+        Ok(engine) => engine,
+        Err(boxed) => {
+            let (engine, _) = *boxed;
+            let admission = crate::render::admit_render_request(
+                &engine,
+                request,
+                kind,
+                quality,
+                expected_engine_fingerprint,
+                ctx,
+            );
+            let err = admission.error.unwrap();
+            return Err(OutputFailure::Structured(Box::new(
+                StructuredOutputFailure {
+                    code: err.code,
+                    status: admission.status,
+                    message: err.message,
+                    output_files: Vec::new(),
+                    missing_capabilities: admission.missing_capabilities,
+                    remediation: err.remediation,
+                    mesh_report: None,
+                    receipt: admission.receipt,
+                },
+            )));
+        }
+    };
+    let admission = crate::render::admit_render_request(
+        &engine,
+        request,
+        kind,
+        quality,
+        expected_engine_fingerprint,
+        ctx,
+    );
+    if !admission.admitted {
+        let err = admission.error.unwrap();
+        return Err(OutputFailure::Structured(Box::new(
+            StructuredOutputFailure {
+                code: err.code,
+                status: admission.status,
+                message: err.message,
+                output_files: Vec::new(),
+                missing_capabilities: admission.missing_capabilities,
+                remediation: err.remediation,
+                mesh_report: None,
+                receipt: admission.receipt,
+            },
+        )));
+    }
+    Ok((engine, quality, admission.required_capabilities))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2645,45 +2890,6 @@ pub fn render_still(
 
     // B02: Native admission guard runs BEFORE creating directories, staging
     // folders, PNGs, or sidecars.
-    let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint.as_deref()) {
-        Ok(engine) => engine,
-        Err(boxed) => {
-            let (engine, _) = *boxed;
-            let pre_ctx = crate::render::ReceiptContext {
-                job_id,
-                request_id,
-                session_id,
-                revision,
-                sequence,
-                kind: "still".to_owned(),
-                sequence_id: None,
-                frame_index: None,
-                expected_files: Vec::new(),
-            };
-            let admission = crate::render::admit_render_request(
-                &engine,
-                &request,
-                "still",
-                "final",
-                expected_engine_fingerprint.as_deref(),
-                &pre_ctx,
-            );
-            let err = admission.error.unwrap();
-            return Err(OutputFailure::Structured(Box::new(
-                StructuredOutputFailure {
-                    code: err.code,
-                    status: admission.status,
-                    message: err.message,
-                    output_files: Vec::new(),
-                    missing_capabilities: admission.missing_capabilities,
-                    remediation: err.remediation,
-                    mesh_report: None,
-                    receipt: admission.receipt,
-                },
-            )));
-        }
-    };
-
     let pre_ctx = crate::render::ReceiptContext {
         job_id: job_id.clone(),
         request_id: request_id.clone(),
@@ -2695,30 +2901,14 @@ pub fn render_still(
         frame_index: None,
         expected_files: Vec::new(),
     };
-    let admission = crate::render::admit_render_request(
-        &engine,
+    let (engine, _quality, required_capabilities) = admit_export_for_session(
+        &forge,
         &request,
         "still",
-        "final",
+        Some("final"),
         expected_engine_fingerprint.as_deref(),
         &pre_ctx,
-    );
-    if !admission.admitted {
-        let err = admission.error.unwrap();
-        return Err(OutputFailure::Structured(Box::new(
-            StructuredOutputFailure {
-                code: err.code,
-                status: admission.status,
-                message: err.message,
-                output_files: Vec::new(),
-                missing_capabilities: admission.missing_capabilities,
-                remediation: err.remediation,
-                mesh_report: None,
-                receipt: admission.receipt,
-            },
-        )));
-    }
-    let required_capabilities = admission.required_capabilities;
+    )?;
 
     // Default output lives with the project, under renders/, and carries a
     // sidecar describing exactly what produced it.
@@ -2850,57 +3040,6 @@ pub fn render_still(
         ));
     }
 
-    // B05 DoD #3: Commit-time identity revalidation (project replacement/edit or engine swap).
-    {
-        let session = lock_project(&state, Some(session_id)).map_err(|msg| {
-            structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities.clone(),
-                "stale",
-                "stale_session_or_engine",
-                msg,
-                Vec::new(),
-                Vec::new(),
-                None,
-                frame.mesh_report.clone(),
-            )
-        })?;
-        let rev_matches = session
-            .state()
-            .is_some_and(|snap| snap.revision == revision);
-        let seq_matches = expected_sequence.is_none_or(|seq| session.matches_project_snapshot(seq));
-        if !rev_matches || !seq_matches {
-            return Err(structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities,
-                "stale",
-                "stale_session_or_engine",
-                format!("{SESSION_MISMATCH}: project changed before publication commit"),
-                Vec::new(),
-                Vec::new(),
-                None,
-                frame.mesh_report,
-            ));
-        }
-    }
-    if !Forge3dState::is_status_fresh(&engine) {
-        forge.invalidate();
-        return Err(structured_output_failure(
-            &ctx,
-            &engine,
-            required_capabilities,
-            "stale",
-            "stale_session_or_engine",
-            "Engine binaries changed on disk before publication commit".to_owned(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            frame.mesh_report,
-        ));
-    }
-
     frame.path = Some(target.display().to_string());
 
     let sidecar = output.with_extension("json");
@@ -2944,58 +3083,19 @@ pub fn render_still(
         expected_revision: ctx.revision,
         expected_sequence: ctx.sequence,
     };
-    let published = match staging.publish_validated(&manifest, &validation) {
-        Ok(files) => files,
-        Err(OutputFailure::Partial {
-            message,
-            output_files,
-        }) => {
-            let code = if message.contains("exists") || message.contains("AlreadyExists") {
-                "destination_collision"
-            } else {
-                "publication_io_error"
-            };
-            return Err(structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities,
-                "partial",
-                code,
-                message,
-                output_files,
-                Vec::new(),
-                None,
-                frame.mesh_report,
-            ));
-        }
-        Err(OutputFailure::Message(message)) => {
-            let (status, code) = if message.contains("stale_session_or_engine") {
-                ("stale", "stale_session_or_engine")
-            } else if message.contains("malformed")
-                || message.contains("Malformed")
-                || message.contains("mismatch")
-            {
-                ("malformed", "malformed_reply")
-            } else if message.contains("already exists") || message.contains("AlreadyExists") {
-                ("failed", "destination_collision")
-            } else {
-                ("failed", "publication_io_error")
-            };
-            return Err(structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities,
-                status,
-                code,
-                message,
-                Vec::new(),
-                Vec::new(),
-                None,
-                frame.mesh_report,
-            ));
-        }
-        Err(other) => return Err(other),
-    };
+    let published = publish_under_project_lock_with(
+        &state,
+        &forge,
+        &engine,
+        &staging,
+        &manifest,
+        &validation,
+        &ctx,
+        &required_capabilities,
+        frame.mesh_report.clone(),
+        expected_sequence,
+        |src, dst| std::fs::hard_link(src, dst),
+    )?;
 
     let receipt = crate::render::build_job_receipt(
         &ctx,
@@ -3084,76 +3184,14 @@ pub fn render_animation_frame(
         frame_index: Some(frame_index),
         expected_files: Vec::new(),
     };
-    let quality = match validate_render_quality("keyed-frame", quality.as_deref()) {
-        Ok(q) => q,
-        Err(msg) => {
-            let engine = forge.probe(false);
-            let req_caps = request.required_capabilities("keyed-frame", "final");
-            return Err(structured_output_failure(
-                &pre_ctx,
-                &engine,
-                req_caps,
-                "malformed",
-                "malformed_reply",
-                msg,
-                Vec::new(),
-                Vec::new(),
-                Some("Exported animation frames must use quality='final'.".to_owned()),
-                None,
-            ));
-        }
-    };
-    let engine = match forge.verify_engine_for_admission(expected_engine_fingerprint.as_deref()) {
-        Ok(engine) => engine,
-        Err(boxed) => {
-            let (engine, _) = *boxed;
-            let admission = crate::render::admit_render_request(
-                &engine,
-                &request,
-                "keyed-frame",
-                quality,
-                expected_engine_fingerprint.as_deref(),
-                &pre_ctx,
-            );
-            let err = admission.error.unwrap();
-            return Err(OutputFailure::Structured(Box::new(
-                StructuredOutputFailure {
-                    code: err.code,
-                    status: admission.status,
-                    message: err.message,
-                    output_files: Vec::new(),
-                    missing_capabilities: admission.missing_capabilities,
-                    remediation: err.remediation,
-                    mesh_report: None,
-                    receipt: admission.receipt,
-                },
-            )));
-        }
-    };
-    let admission = crate::render::admit_render_request(
-        &engine,
+    let (engine, quality, required_capabilities) = admit_export_for_session(
+        &forge,
         &request,
         "keyed-frame",
-        quality,
+        quality.as_deref(),
         expected_engine_fingerprint.as_deref(),
         &pre_ctx,
-    );
-    if !admission.admitted {
-        let err = admission.error.unwrap();
-        return Err(OutputFailure::Structured(Box::new(
-            StructuredOutputFailure {
-                code: err.code,
-                status: admission.status,
-                message: err.message,
-                output_files: Vec::new(),
-                missing_capabilities: admission.missing_capabilities,
-                remediation: err.remediation,
-                mesh_report: None,
-                receipt: admission.receipt,
-            },
-        )));
-    }
-    let required_capabilities = admission.required_capabilities;
+    )?;
 
     let target = std::path::PathBuf::from(&output);
     validate_local_path(&target)?;
@@ -3288,57 +3326,6 @@ pub fn render_animation_frame(
         ));
     }
 
-    // Commit-time session / revision / engine revalidation (B05 DoD #3).
-    {
-        let session = lock_project(&state, Some(session_id)).map_err(|msg| {
-            structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities.clone(),
-                "stale",
-                "stale_session_or_engine",
-                msg,
-                Vec::new(),
-                Vec::new(),
-                None,
-                written.mesh_report.clone(),
-            )
-        })?;
-        let rev_matches = session
-            .state()
-            .is_some_and(|snap| snap.revision == revision);
-        let seq_matches = expected_sequence.is_none_or(|seq| session.matches_project_snapshot(seq));
-        if !rev_matches || !seq_matches {
-            return Err(structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities,
-                "stale",
-                "stale_session_or_engine",
-                format!("{SESSION_MISMATCH}: project changed before sequence frame commit"),
-                Vec::new(),
-                Vec::new(),
-                None,
-                written.mesh_report,
-            ));
-        }
-    }
-    if !Forge3dState::is_status_fresh(&engine) {
-        forge.invalidate();
-        return Err(structured_output_failure(
-            &ctx,
-            &engine,
-            required_capabilities,
-            "stale",
-            "stale_session_or_engine",
-            "Engine binaries changed on disk before sequence frame commit".to_owned(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            written.mesh_report,
-        ));
-    }
-
     let validation = StagedValidation {
         expected_width: request.width,
         expected_height: request.height,
@@ -3348,58 +3335,19 @@ pub fn render_animation_frame(
         expected_revision: ctx.revision,
         expected_sequence: ctx.sequence,
     };
-    let output_files = match staged.publish_validated(&manifest, &validation) {
-        Ok(files) => files,
-        Err(OutputFailure::Partial {
-            message,
-            output_files,
-        }) => {
-            let code = if message.contains("exists") || message.contains("AlreadyExists") {
-                "destination_collision"
-            } else {
-                "publication_io_error"
-            };
-            return Err(structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities,
-                "partial",
-                code,
-                message,
-                output_files,
-                Vec::new(),
-                None,
-                written.mesh_report,
-            ));
-        }
-        Err(OutputFailure::Message(message)) => {
-            let (status, code) = if message.contains("stale_session_or_engine") {
-                ("stale", "stale_session_or_engine")
-            } else if message.contains("malformed")
-                || message.contains("Malformed")
-                || message.contains("mismatch")
-            {
-                ("malformed", "malformed_reply")
-            } else if message.contains("already exists") || message.contains("AlreadyExists") {
-                ("failed", "destination_collision")
-            } else {
-                ("failed", "publication_io_error")
-            };
-            return Err(structured_output_failure(
-                &ctx,
-                &engine,
-                required_capabilities,
-                status,
-                code,
-                message,
-                Vec::new(),
-                Vec::new(),
-                None,
-                written.mesh_report,
-            ));
-        }
-        Err(other) => return Err(other),
-    };
+    let output_files = publish_under_project_lock_with(
+        &state,
+        &forge,
+        &engine,
+        &staged,
+        &manifest,
+        &validation,
+        &ctx,
+        &required_capabilities,
+        written.mesh_report.clone(),
+        expected_sequence,
+        |src, dst| std::fs::hard_link(src, dst),
+    )?;
     let receipt = crate::render::build_job_receipt(
         &ctx,
         &engine,
@@ -4917,6 +4865,719 @@ mod tests {
         assert_eq!(before_dir, after_dir);
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b02_end_to_end_engine_switch_and_rejected_exports_emit_indexed_receipts() {
+        let root =
+            std::env::temp_dir().join(format!("studio-b02-e2e-{}", studio_core::ids::new_id()));
+        let out_dir = root.join("exports");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let sentinel = out_dir.join("existing-keep.txt");
+        std::fs::write(&sentinel, b"must-not-change").unwrap();
+        let dir_inventory = || -> Vec<String> {
+            let mut entries: Vec<String> = std::fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            entries
+        };
+        let before_dir = dir_inventory();
+
+        let state = AppState::new(root.join("autosave"));
+        {
+            let mut session = state.session.lock().unwrap();
+            let seed = studio_core::TerrainSeed {
+                title: Some("Bryce".to_owned()),
+                name: "Bryce".to_owned(),
+                path: root.join("dem.tif").to_string_lossy().into_owned(),
+                byte_size: 4096,
+                overlay: None,
+                dimensions: Some([64, 64]),
+                elevation_range: Some([0.0, 100.0]),
+                world_origin_xz: Some([0.0, 0.0]),
+                world_span_xz: Some([400.0, 400.0]),
+                span_metres_per_unit: None,
+            };
+            session.new_project_seeded(Some("B02 E2E".to_owned()), Some(seed));
+        }
+        let snap0 = state.session.lock().unwrap().state().unwrap();
+
+        // Create real dummy interpreter + native extension files on disk so
+        // Forge3dState::is_status_fresh verifies real SHA-256 hashes.
+        let fake_py = root.join("python_a.exe");
+        let fake_ext = root.join("_forge3d.pyd");
+        let fake_init = root.join("__init__.py");
+        std::fs::write(&fake_py, b"python-a-bytes").unwrap();
+        std::fs::write(&fake_ext, b"ext-control-1490-bytes").unwrap();
+        std::fs::write(&fake_init, b"__version__ = '1.49.0'\n").unwrap();
+        let py_sha = crate::forge3d::sha256_file(&fake_py).unwrap();
+        let ext_a_sha = crate::forge3d::sha256_file(&fake_ext).unwrap();
+
+        let all_verified = serde_json::json!({
+            "ok": true,
+            "readiness": "verified",
+            "version": "1.49.0",
+            "adapter": "RTX 3070",
+            "backend": "Vulkan",
+            "pythonExecutable": fake_py.to_string_lossy(),
+            "pythonExecutableSha256": py_sha,
+            "forge3dFile": fake_init.to_string_lossy(),
+            "nativeExtensionPath": fake_ext.to_string_lossy(),
+            "nativeExtensionSha256": ext_a_sha,
+            "capabilities": {
+                "render.terrain_still": { "status": "verified", "probeKind": "import_and_gpu_device", "detail": "ok" },
+                "render.keyed_frame": { "status": "verified", "probeKind": "contract_policy", "detail": "ok" },
+                "frame.terrain_projection": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "mesh.camera_projection": { "status": "verified", "probeKind": "signature_and_behavior", "detail": "ok" },
+                "io.write_hdr": { "status": "verified", "probeKind": "symbol_and_bytes", "detail": "ok" },
+                "sky.hdri_backdrop": { "status": "verified", "probeKind": "validation_and_behavior", "detail": "ok" },
+                "lighting.ibl_intensity": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "frame.in_memory_aov": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "aov.albedo": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "aov.normal": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "aov.depth": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "denoise.oidn_runtime": { "status": "verified", "probeKind": "runtime_probe", "detail": "ok" }
+            }
+        });
+        let eng_control = crate::forge3d::engine_status_from_probe(
+            &fake_py.to_string_lossy(),
+            None,
+            &all_verified,
+        );
+        let control_fp = eng_control.fingerprint().unwrap().to_owned();
+
+        let fake_ext_b = root.join("_forge3d_1531.pyd");
+        std::fs::write(&fake_ext_b, b"ext-public-1531-bytes").unwrap();
+        let ext_b_sha = crate::forge3d::sha256_file(&fake_ext_b).unwrap();
+        let limited_1531_json = serde_json::json!({
+            "ok": true,
+            "readiness": "limited",
+            "version": "1.53.1",
+            "adapter": "RTX 3070",
+            "backend": "Vulkan",
+            "pythonExecutable": fake_py.to_string_lossy(),
+            "pythonExecutableSha256": py_sha,
+            "forge3dFile": fake_init.to_string_lossy(),
+            "nativeExtensionPath": fake_ext_b.to_string_lossy(),
+            "nativeExtensionSha256": ext_b_sha,
+            "capabilities": {
+                "render.terrain_still": { "status": "verified", "probeKind": "import_and_gpu_device", "detail": "ok" },
+                "render.keyed_frame": { "status": "verified", "probeKind": "contract_policy", "detail": "ok" },
+                "frame.terrain_projection": { "status": "verified", "probeKind": "behavior_probe", "detail": "ok" },
+                "mesh.camera_projection": { "status": "unsupported", "probeKind": "signature_and_behavior", "detail": "no camera" },
+                "io.write_hdr": { "status": "unsupported", "probeKind": "symbol_and_bytes", "detail": "absent" },
+                "sky.hdri_backdrop": { "status": "unsupported", "probeKind": "validation_and_behavior", "detail": "no hdri" },
+                "lighting.ibl_intensity": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "hardcoded 1.0" },
+                "frame.in_memory_aov": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                "aov.albedo": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                "aov.normal": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                "aov.depth": { "status": "unsupported", "probeKind": "behavior_probe", "detail": "absent" },
+                "denoise.oidn_runtime": { "status": "unsupported", "probeKind": "runtime_probe", "detail": "absent" }
+            }
+        });
+        let eng_1531 = crate::forge3d::engine_status_from_probe(
+            &fake_py.to_string_lossy(),
+            None,
+            &limited_1531_json,
+        );
+        let fp_1531 = eng_1531.fingerprint().unwrap().to_owned();
+        assert_ne!(control_fp, fp_1531);
+
+        let forge = Forge3dState::new();
+        // Enqueue against control engine, then switch engine to public 1.53.1 before dispatch!
+        forge.set_cached_engine_for_test(eng_control);
+        let handoff =
+            studio_core::workspace::handoff(&snap0.project, snap0.revision, Workspace::Forge3d);
+        let base_req =
+            build_request(&handoff, &snap0.project.render, 320, 240, None, Vec::new()).unwrap();
+        let make_ctx = |idx: usize, kind: &str| crate::render::ReceiptContext {
+            job_id: format!("job-b02-{idx:02}"),
+            request_id: format!("req-b02-{idx:02}"),
+            session_id: snap0.session_id,
+            revision: snap0.revision,
+            sequence: snap0.project_sequence,
+            kind: kind.to_owned(),
+            sequence_id: None,
+            frame_index: None,
+            expected_files: vec![out_dir
+                .join(format!("out_{idx:02}.png"))
+                .to_string_lossy()
+                .into_owned()],
+        };
+
+        // Switch cached engine before dispatch -> MUST reject with stale_session_or_engine
+        forge.set_cached_engine_for_test(eng_1531);
+        let mut recorded_receipts: Vec<serde_json::Value> = Vec::new();
+        let switch_err = admit_export_for_session(
+            &forge,
+            &base_req,
+            "still",
+            Some("final"),
+            Some(&control_fp),
+            &make_ctx(0, "still"),
+        )
+        .unwrap_err();
+        let switch_json = serde_json::to_value(&switch_err).unwrap();
+        assert_eq!(switch_json["code"], "stale_session_or_engine");
+        assert_eq!(switch_json["status"], "stale");
+        assert_eq!(switch_json["receipt"]["jobId"], "job-b02-00");
+        recorded_receipts.push(serde_json::json!({
+            "case": "engine_switch_between_enqueue_and_dispatch",
+            "expectedCode": "stale_session_or_engine",
+            "failure": switch_json,
+            "dirDiff": [],
+        }));
+
+        // Crafted IPC quality="preview" on keyed-frame export -> MUST reject
+        let crafted_err = admit_export_for_session(
+            &forge,
+            &base_req,
+            "keyed-frame",
+            Some("preview"),
+            Some(&fp_1531),
+            &make_ctx(1, "keyed-frame"),
+        )
+        .unwrap_err();
+        let crafted_json = serde_json::to_value(&crafted_err).unwrap();
+        assert_eq!(crafted_json["code"], "malformed_reply");
+        recorded_receipts.push(serde_json::json!({
+            "case": "crafted_ipc_preview_quality_on_keyed_frame_export",
+            "expectedCode": "malformed_reply",
+            "failure": crafted_json,
+            "dirDiff": [],
+        }));
+
+        // Basic qualified terrain still on public 1.53.1 -> ADMITTED
+        let ok_basic = admit_export_for_session(
+            &forge,
+            &base_req,
+            "still",
+            Some("final"),
+            Some(&fp_1531),
+            &make_ctx(2, "still"),
+        );
+        assert!(
+            ok_basic.is_ok(),
+            "basic qualified terrain still must pass on 1.53.1"
+        );
+
+        // Every unsupported feature case on public 1.53.1 -> REJECTED with indexed receipt & zero files
+        let mut cases: Vec<(&str, RenderRequest, &str)> = Vec::new();
+        let mut r_mesh = base_req.clone();
+        r_mesh.meshes.push(crate::render::MeshHandoff {
+            object_id: "mesh-1".to_owned(),
+            name: "Tower".to_owned(),
+            path: root.join("tower.glb").to_string_lossy().into_owned(),
+            node: None,
+            transform: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        });
+        cases.push(("mesh_only_on_1531", r_mesh, "capability_unsupported"));
+
+        let mut r_hdri = base_req.clone();
+        r_hdri.environment = Some(root.join("sky.hdr").to_string_lossy().into_owned());
+        cases.push(("hdri_only_on_1531", r_hdri, "capability_unsupported"));
+
+        let mut r_ibl = base_req.clone();
+        r_ibl.ibl_intensity = 0.0;
+        cases.push(("ibl_zero_on_1531", r_ibl, "capability_unsupported"));
+
+        let mut r_plate = base_req.clone();
+        r_plate
+            .cartography
+            .push(studio_core::workspace::CartographyLayerHandoff {
+                id: studio_core::ids::new_id(),
+                name: "Plate".to_owned(),
+                visible: true,
+                kind: studio_core::workspace::CartographyLayerHandoffKind::Plate {
+                    title: "T".to_owned(),
+                    caption: "C".to_owned(),
+                    north_arrow: true,
+                    scale_bar: true,
+                    legend: true,
+                },
+            });
+        cases.push((
+            "visible_plate_depth_unchecked_on_1531",
+            r_plate,
+            "plate_depth_unavailable",
+        ));
+
+        let mut r_denoise = base_req.clone();
+        r_denoise.still_denoise = true;
+        cases.push(("denoise_aovs_off_on_1531", r_denoise, "denoise_unavailable"));
+
+        let mut r_combo = base_req.clone();
+        r_combo.environment = Some(root.join("sky.hdr").to_string_lossy().into_owned());
+        r_combo.meshes.push(crate::render::MeshHandoff {
+            object_id: "mesh-2".to_owned(),
+            name: "Cabin".to_owned(),
+            path: root.join("cabin.glb").to_string_lossy().into_owned(),
+            node: None,
+            transform: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        });
+        r_combo
+            .cartography
+            .push(studio_core::workspace::CartographyLayerHandoff {
+                id: studio_core::ids::new_id(),
+                name: "Plate".to_owned(),
+                visible: true,
+                kind: studio_core::workspace::CartographyLayerHandoffKind::Plate {
+                    title: "T".to_owned(),
+                    caption: "C".to_owned(),
+                    north_arrow: true,
+                    scale_bar: true,
+                    legend: true,
+                },
+            });
+        cases.push((
+            "mesh_plus_plate_plus_hdri_on_1531",
+            r_combo,
+            "plate_depth_unavailable",
+        ));
+
+        for (offset, (label, req_case, exp_code)) in cases.into_iter().enumerate() {
+            let idx = 3 + offset;
+            let err = admit_export_for_session(
+                &forge,
+                &req_case,
+                "still",
+                Some("final"),
+                Some(&fp_1531),
+                &make_ctx(idx, "still"),
+            )
+            .unwrap_err();
+            let j = serde_json::to_value(&err).unwrap();
+            assert_eq!(j["code"], exp_code, "case {label}: {j}");
+            assert_eq!(j["outputFiles"].as_array().unwrap().len(), 0);
+            assert_eq!(j["receipt"]["publishedFiles"].as_array().unwrap().len(), 0);
+            assert!(j["remediation"].as_str().is_some_and(|s| !s.is_empty()));
+            recorded_receipts.push(serde_json::json!({
+                "case": label,
+                "expectedCode": exp_code,
+                "failure": j,
+                "dirDiff": [],
+            }));
+        }
+
+        // Assert exact zero filesystem mutations and zero project revision/history mutations
+        let after_dir = dir_inventory();
+        assert_eq!(before_dir, after_dir);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"must-not-change");
+        let snap1 = state.session.lock().unwrap().state().unwrap();
+        assert_eq!(snap1.revision, snap0.revision);
+        assert_eq!(snap1.project_sequence, snap0.project_sequence);
+        assert_eq!(snap1.history_len, snap0.history_len);
+
+        if let Ok(out_path) = std::env::var("FORGE3D_B02_EVIDENCE_OUT") {
+            let payload = serde_json::json!({
+                "beforeDir": before_dir,
+                "afterDir": after_dir,
+                "revisionBefore": snap0.revision,
+                "revisionAfter": snap1.revision,
+                "sequenceBefore": snap0.project_sequence,
+                "sequenceAfter": snap1.project_sequence,
+                "historyLenBefore": snap0.history_len,
+                "historyLenAfter": snap1.history_len,
+                "receipts": recorded_receipts,
+            });
+            std::fs::write(out_path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b05_commit_races_cancel_replacement_revision_change_and_emits_structured_receipts() {
+        let root =
+            std::env::temp_dir().join(format!("studio-b05-races-{}", studio_core::ids::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sha256_bytes = |data: &[u8]| -> String {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(data);
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        let fake_py = root.join("py.exe");
+        let fake_ext = root.join("_forge3d.pyd");
+        let fake_init = root.join("__init__.py");
+        std::fs::write(&fake_py, b"py-bytes").unwrap();
+        std::fs::write(&fake_ext, b"ext-v1-bytes").unwrap();
+        std::fs::write(&fake_init, b"__version__='1.49.0'\n").unwrap();
+        let engine = crate::forge3d::engine_status_from_probe(
+            &fake_py.to_string_lossy(),
+            None,
+            &serde_json::json!({
+                "ok": true,
+                "readiness": "verified",
+                "version": "1.49.0",
+                "adapter": "RTX 3070",
+                "backend": "Vulkan",
+                "pythonExecutable": fake_py.to_string_lossy(),
+                "pythonExecutableSha256": crate::forge3d::sha256_file(&fake_py).unwrap(),
+                "forge3dFile": fake_init.to_string_lossy(),
+                "nativeExtensionPath": fake_ext.to_string_lossy(),
+                "nativeExtensionSha256": crate::forge3d::sha256_file(&fake_ext).unwrap(),
+            }),
+        );
+        let forge = Forge3dState::new();
+        let req_caps = vec!["render.terrain_still".to_owned()];
+        let beauty_bytes = make_valid_png(32, 24, 2, 8);
+        let albedo_bytes = make_valid_png(32, 24, 2, 8);
+
+        let setup_stage = |sub: &Path, job_id: &str, snap: &studio_core::SessionState| {
+            std::fs::create_dir_all(sub).unwrap();
+            let target = sub.join("still.png");
+            let sidecar = sub.join("still.json");
+            let albedo = sub.join("still_albedo.png");
+            let manifest = OutputManifest {
+                required: vec![target.clone(), sidecar.clone(), albedo.clone()],
+                plate: None,
+            };
+            let ctx = crate::render::ReceiptContext {
+                job_id: job_id.to_owned(),
+                request_id: format!("req-{job_id}"),
+                session_id: snap.session_id,
+                revision: snap.revision,
+                sequence: snap.project_sequence,
+                kind: "still".to_owned(),
+                sequence_id: None,
+                frame_index: None,
+                expected_files: manifest.expected_file_strings(),
+            };
+            let stage = StillOutput::create(&target).unwrap();
+            std::fs::write(stage.root.join("still.png"), &beauty_bytes).unwrap();
+            std::fs::write(stage.root.join("still_albedo.png"), &albedo_bytes).unwrap();
+            let sc = serde_json::json!({
+                "contractVersion": studio_core::renderer_contract::CONTRACT_VERSION,
+                "jobId": ctx.job_id,
+                "requestId": ctx.request_id,
+                "sessionId": ctx.session_id,
+                "revision": ctx.revision,
+                "sequence": ctx.sequence,
+                "width": 32,
+                "height": 24,
+            });
+            std::fs::write(
+                stage.root.join("still.json"),
+                serde_json::to_vec(&sc).unwrap(),
+            )
+            .unwrap();
+            (target, manifest, ctx, stage)
+        };
+
+        let mut recorded: Vec<serde_json::Value> = Vec::new();
+
+        // Race 1: Project replaced between render and locked commit -> stale_session_or_engine, 0 files
+        {
+            let state = AppState::new(root.join("autosave"));
+            let snap = state
+                .session
+                .lock()
+                .unwrap()
+                .new_project(Some("Original".into()));
+            let sub = root.join("race-replacement");
+            let (target, manifest, ctx, stage) = setup_stage(&sub, "job-race-replace", &snap);
+            let validation = StagedValidation {
+                expected_width: 32,
+                expected_height: 24,
+                expected_job_id: &ctx.job_id,
+                expected_request_id: &ctx.request_id,
+                expected_session_id: ctx.session_id,
+                expected_revision: ctx.revision,
+                expected_sequence: ctx.sequence,
+            };
+            // Replace session before commit
+            state
+                .session
+                .lock()
+                .unwrap()
+                .new_project(Some("Replaced".into()));
+            let err = publish_under_project_lock_with(
+                &state,
+                &forge,
+                &engine,
+                &stage,
+                &manifest,
+                &validation,
+                &ctx,
+                &req_caps,
+                None,
+                Some(snap.project_sequence),
+                |s, d| std::fs::hard_link(s, d),
+            )
+            .unwrap_err();
+            let j = serde_json::to_value(&err).unwrap();
+            assert_eq!(j["code"], "stale_session_or_engine");
+            assert_eq!(j["status"], "stale");
+            assert!(!target.exists());
+            recorded.push(serde_json::json!({
+                "case": "project_replacement_race_at_commit",
+                "failure": j,
+                "targetExists": target.exists(),
+            }));
+        }
+
+        // Race 2: Project edited (revision bumped) between render and locked commit -> stale_session_or_engine, 0 files
+        {
+            let state = AppState::new(root.join("autosave"));
+            let snap = state
+                .session
+                .lock()
+                .unwrap()
+                .new_project(Some("Editable".into()));
+            let sub = root.join("race-revision");
+            let (target, manifest, ctx, stage) = setup_stage(&sub, "job-race-rev", &snap);
+            let validation = StagedValidation {
+                expected_width: 32,
+                expected_height: 24,
+                expected_job_id: &ctx.job_id,
+                expected_request_id: &ctx.request_id,
+                expected_session_id: ctx.session_id,
+                expected_revision: ctx.revision,
+                expected_sequence: ctx.sequence,
+            };
+            // Edit project render settings to bump revision
+            let mut next_render = snap.project.render.clone();
+            next_render.exposure = 2.0;
+            state
+                .session
+                .lock()
+                .unwrap()
+                .apply(studio_core::Command::SetRenderSettings {
+                    render: next_render,
+                })
+                .unwrap();
+            let err = publish_under_project_lock_with(
+                &state,
+                &forge,
+                &engine,
+                &stage,
+                &manifest,
+                &validation,
+                &ctx,
+                &req_caps,
+                None,
+                None,
+                |s, d| std::fs::hard_link(s, d),
+            )
+            .unwrap_err();
+            let j = serde_json::to_value(&err).unwrap();
+            assert_eq!(j["code"], "stale_session_or_engine");
+            assert!(!target.exists());
+            recorded.push(serde_json::json!({
+                "case": "project_revision_edit_race_at_commit",
+                "failure": j,
+                "targetExists": target.exists(),
+            }));
+        }
+
+        // Race 3: Multi-threaded concurrent replacement MUST block while publish_under_project_lock_with holds lock
+        {
+            let state = std::sync::Arc::new(AppState::new(root.join("autosave")));
+            let snap = state
+                .session
+                .lock()
+                .unwrap()
+                .new_project(Some("Concurrent".into()));
+            let sub = root.join("race-multithreaded-lock");
+            let (target, manifest, ctx, stage) = setup_stage(&sub, "job-race-mt", &snap);
+            let validation = StagedValidation {
+                expected_width: 32,
+                expected_height: 24,
+                expected_job_id: &ctx.job_id,
+                expected_request_id: &ctx.request_id,
+                expected_session_id: ctx.session_id,
+                expected_revision: ctx.revision,
+                expected_sequence: ctx.sequence,
+            };
+            let entered_link = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let replaced_during_link =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let entered_clone = entered_link.clone();
+            let replaced_clone = replaced_during_link.clone();
+            let state_clone = state.clone();
+            let replacer = std::thread::spawn(move || {
+                while !entered_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                state_clone
+                    .session
+                    .lock()
+                    .unwrap()
+                    .new_project(Some("ReplacementAfterCommit".into()));
+                replaced_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let published = publish_under_project_lock_with(
+                &state,
+                &forge,
+                &engine,
+                &stage,
+                &manifest,
+                &validation,
+                &ctx,
+                &req_caps,
+                None,
+                Some(snap.project_sequence),
+                |s, d| {
+                    entered_link.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    assert!(
+                        !replaced_during_link.load(std::sync::atomic::Ordering::SeqCst),
+                        "concurrent session replacement must NOT run while publication holds project lock"
+                    );
+                    std::fs::hard_link(s, d)
+                },
+            )
+            .unwrap();
+            replacer.join().unwrap();
+            assert_eq!(published.len(), 3);
+            assert!(target.is_file());
+            assert!(replaced_during_link.load(std::sync::atomic::Ordering::SeqCst));
+            let hashes: std::collections::BTreeMap<String, String> = published
+                .iter()
+                .map(|p| {
+                    (
+                        Path::new(p)
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                        sha256_bytes(&std::fs::read(p).unwrap()),
+                    )
+                })
+                .collect();
+            recorded.push(serde_json::json!({
+                "case": "multithreaded_lock_serialized_commit_vs_replacement",
+                "publishedCount": published.len(),
+                "hashes": hashes,
+            }));
+        }
+
+        // Race 4: Structured partial failure receipt with exact filesystem hashes (collision & I/O error)
+        {
+            let state = AppState::new(root.join("autosave"));
+            let snap = state
+                .session
+                .lock()
+                .unwrap()
+                .new_project(Some("Partial".into()));
+            let sub = root.join("race-partial-receipt");
+            let (_target, manifest, ctx, stage) = setup_stage(&sub, "job-race-partial", &snap);
+            let validation = StagedValidation {
+                expected_width: 32,
+                expected_height: 24,
+                expected_job_id: &ctx.job_id,
+                expected_request_id: &ctx.request_id,
+                expected_session_id: ctx.session_id,
+                expected_revision: ctx.revision,
+                expected_sequence: ctx.sequence,
+            };
+            let sentinel = b"pre-existing-companion-must-survive";
+            let sentinel_sha = sha256_bytes(sentinel);
+            let call = std::cell::Cell::new(0usize);
+            let colliding_path = std::cell::RefCell::new(None::<PathBuf>);
+            let err = publish_under_project_lock_with(
+                &state,
+                &forge,
+                &engine,
+                &stage,
+                &manifest,
+                &validation,
+                &ctx,
+                &req_caps,
+                None,
+                Some(snap.project_sequence),
+                |s, d| {
+                    let c = call.get();
+                    call.set(c + 1);
+                    if c == 1 {
+                        std::fs::write(d, sentinel)?;
+                        *colliding_path.borrow_mut() = Some(d.to_path_buf());
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "destination already exists",
+                        ));
+                    }
+                    std::fs::hard_link(s, d)
+                },
+            )
+            .unwrap_err();
+            let j = serde_json::to_value(&err).unwrap();
+            assert_eq!(j["status"], "partial");
+            assert_eq!(j["code"], "destination_collision");
+            let published_arr = j["outputFiles"].as_array().unwrap();
+            assert_eq!(published_arr.len(), 1);
+            let p0 = published_arr[0].as_str().unwrap();
+            let p0_sha = sha256_bytes(&std::fs::read(p0).unwrap());
+            let col_p = colliding_path.borrow().clone().unwrap();
+            let col_sha = sha256_bytes(&std::fs::read(&col_p).unwrap());
+            assert_eq!(col_sha, sentinel_sha);
+            recorded.push(serde_json::json!({
+                "case": "structured_partial_publication_collision_receipt",
+                "failure": j,
+                "publishedFileSha256": { p0: p0_sha },
+                "preExistingSentinelSha256Before": sentinel_sha,
+                "preExistingSentinelSha256After": col_sha,
+            }));
+        }
+
+        // Race 5: Engine native extension bytes mutated on disk before commit -> stale_session_or_engine, 0 files
+        {
+            let state = AppState::new(root.join("autosave"));
+            let snap = state
+                .session
+                .lock()
+                .unwrap()
+                .new_project(Some("EngineMutated".into()));
+            let sub = root.join("race-engine-bytes");
+            let (target, manifest, ctx, stage) = setup_stage(&sub, "job-race-eng", &snap);
+            let validation = StagedValidation {
+                expected_width: 32,
+                expected_height: 24,
+                expected_job_id: &ctx.job_id,
+                expected_request_id: &ctx.request_id,
+                expected_session_id: ctx.session_id,
+                expected_revision: ctx.revision,
+                expected_sequence: ctx.sequence,
+            };
+            std::fs::write(&fake_ext, b"ext-v1-MODIFIED-BYTES").unwrap();
+            let err = publish_under_project_lock_with(
+                &state,
+                &forge,
+                &engine,
+                &stage,
+                &manifest,
+                &validation,
+                &ctx,
+                &req_caps,
+                None,
+                Some(snap.project_sequence),
+                |s, d| std::fs::hard_link(s, d),
+            )
+            .unwrap_err();
+            let j = serde_json::to_value(&err).unwrap();
+            assert_eq!(j["code"], "stale_session_or_engine");
+            assert!(!target.exists());
+            recorded.push(serde_json::json!({
+                "case": "engine_binary_byte_change_before_commit",
+                "failure": j,
+                "targetExists": target.exists(),
+            }));
+        }
+
+        if let Ok(out_path) = std::env::var("FORGE3D_B05_EVIDENCE_OUT") {
+            std::fs::write(
+                out_path,
+                serde_json::to_vec_pretty(&serde_json::json!({ "races": recorded })).unwrap(),
+            )
+            .unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

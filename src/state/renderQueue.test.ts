@@ -19,6 +19,7 @@ import {
   newRenderJob,
   nextQueuedJob,
   patchJob,
+  reconcileCommandReceiptWithJobs,
   renderJobFailure,
   queueSummary,
 } from "./renderQueue.ts";
@@ -434,6 +435,81 @@ equal(
   meshFailPatch.receipt?.meshReport?.dispositions[1]?.disposition,
   "failed_import",
 );
+
+// B03 DoD #3: Command Forge receipt / command history MUST NOT falsely report success
+// ("queued"/"applied"/"completed") once the linked render job fails with mesh_missing_or_failed.
+const failedMeshJobInQueue = { ...meshFailureJob, ...meshFailPatch };
+const initialCommandReceipt = {
+  version: 1 as const,
+  requestId: meshFailureJob.requestId,
+  sessionId: 1,
+  revision: 2,
+  projectSequence: 4,
+  completedGroups: 1,
+  groups: [{ first: 0, end: 1 }],
+  failedIndex: null,
+  status: "queued",
+  code: null,
+  message: "1 step completed · Render queued",
+  jobId: meshFailureJob.id,
+  steps: [{ id: "render", status: "queued", jobId: meshFailureJob.id }],
+};
+const reconciled = reconcileCommandReceiptWithJobs(initialCommandReceipt, [failedMeshJobInQueue]);
+equal("B03 command history receipt status flips to failed", reconciled?.status, "failed");
+equal("B03 command history receipt code is mesh_missing_or_failed", reconciled?.code, "mesh_missing_or_failed");
+equal("B03 command history step status flips to failed", reconciled?.steps[0]?.status, "failed");
+check(
+  "B03 command history message does not report completed/queued",
+  Boolean(reconciled?.message && !/completed|queued/i.test(reconciled.message)),
+);
+
+// B02 Queue trace: rejected admission creates zero queued jobs; stale engine switch at
+// dispatch fails without entering done; bounded retry key admits once.
+const b02Trace = {
+  rejectedPreEnqueue: {
+    admission: plateDecision,
+    queueLengthAfterRejection: 0,
+  },
+  staleEngineSwitchAtDispatch: {
+    admission: staleEngineDecision,
+    failedJobPatch: renderJobFailure(
+      newRenderJob({
+        kind: "still",
+        label: "Stale Engine Still",
+        sessionId: 1,
+        output: "C:/out/stale.png",
+        total: 1,
+        engineFingerprint: "fp-old",
+      }),
+      1,
+      false,
+      {
+        code: "stale_session_or_engine",
+        status: "stale",
+        message: "Engine identity changed between enqueue and dispatch",
+        outputFiles: [],
+        remediation: "Recheck engine and resubmit.",
+      },
+    ),
+  },
+  b03CommandHistoryReconciled: {
+    beforeJobFailure: initialCommandReceipt,
+    afterJobFailure: reconciled,
+    failedJob: failedMeshJobInQueue,
+  },
+};
+const nodeProc = (
+  globalThis as unknown as {
+    process?: { env?: Record<string, string | undefined> };
+  }
+).process;
+const traceOut = nodeProc?.env?.FORGE3D_B02_QUEUE_TRACE_OUT;
+if (traceOut) {
+  const fsMod = (await import("node:" + "fs")) as {
+    writeFileSync: (p: string, data: string, enc: string) => void;
+  };
+  fsMod.writeFileSync(traceOut, JSON.stringify(b02Trace, null, 2), "utf8");
+}
 
 if (failures > 0) {
   throw new Error(`${failures} renderQueue assertion(s) failed`);

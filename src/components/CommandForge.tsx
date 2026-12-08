@@ -3,6 +3,7 @@ import {
   CommandFailure, completionStart, expandEditGroup, parsePipeline, registry,
   resolveNamedTarget, resolveSelectedTarget, type Edit, type Step,
 } from "../state/agentCommands";
+import { reconcileCommandReceiptWithJobs } from "../state/renderQueue";
 import { useSession } from "../state/session-context";
 import { viewStore } from "../viewport/viewStore";
 import type { PropsTab } from "./Sidebar";
@@ -46,6 +47,7 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
       else document.querySelector<HTMLElement>(".command-trigger")?.focus();
     };
   }, []);
+  const displayedReceipt = reconcileCommandReceiptWithJobs(receipt, session.renderJobs);
   const start = completionStart(text);
   const term = text.slice(start).trim().toLowerCase().split(/\s/)[0];
   const matches = registry.filter(r => r.syntax.includes(term));
@@ -282,15 +284,15 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
       <button className="button button--primary" disabled={pending || !text.trim()} onClick={()=>setIndex(-1)}>Run</button>
     </form>
     <label><input type="checkbox" checked={atomic} disabled={pending} onChange={e=>setAtomic(e.target.checked)} /> Atomic · edits only</label>
-    <div aria-live="polite" role="status" data-agent-id="command-result" data-error={receipt?.code}
-      data-failed-index={receipt?.failedIndex} data-status={pending
+    <div aria-live="polite" role="status" data-agent-id="command-result" data-error={displayedReceipt?.code}
+      data-failed-index={displayedReceipt?.failedIndex} data-status={pending
         ? (session.awaitingReplacementDecision ? "awaiting_confirmation" : "running")
-        : receipt?.status}
-      data-request-id={receipt?.requestId} data-receipt-version={receipt?.version}>
+        : displayedReceipt?.status}
+      data-request-id={displayedReceipt?.requestId} data-receipt-version={displayedReceipt?.version}>
       {pending ? (session.awaitingReplacementDecision ? "Choose how to handle unsaved changes." : "Running…")
-        : receipt?.message ?? "Separate commands with a semicolon. Quote paths containing spaces."}
-      {!pending && receipt && receipt.steps.length>1 && <div>{receipt.steps.map(s=>s.id+" "+s.status).join(" · ")}</div>}
-      {!pending && receipt?.steps.map(step => {
+        : displayedReceipt?.message ?? "Separate commands with a semicolon. Quote paths containing spaces."}
+      {!pending && displayedReceipt && displayedReceipt.steps.length>1 && <div>{displayedReceipt.steps.map(s=>s.id+" "+s.status).join(" · ")}</div>}
+      {!pending && displayedReceipt?.steps.map(step => {
         if (!step.jobId) return null;
         const job = session.renderJobs.find(item => item.id === step.jobId);
         return job && <div key={job.id}>Render {job.status} · {[job.error, ...job.outputFiles ?? []].filter(Boolean).join(" · ") || job.output || "Default output folder"}</div>;

@@ -449,17 +449,40 @@ time.sleep(60)
         }
     )
 
+    release_a_flag = tmp_path / "release_a.flag"
     worker_script = f"""
-import importlib.util, json, os, sys
+import importlib.util, json, os, sys, time
 from pathlib import Path
 sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
 os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{scratch}"
 spec = importlib.util.spec_from_file_location("sr", r"{SERVICE_PATH}")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-out_path = sys.argv[1]
+out_path = Path(sys.argv[1])
 req = json.loads(sys.argv[2])
-req["output"] = out_path
+role = sys.argv[3]
+req["output"] = str(out_path)
+orig_write_bytes = Path.write_bytes
+def _instrumented_write_bytes(self, data):
+    if self == out_path and role in ("survivor", "cancel"):
+        mid = max(1, len(data) // 2)
+        with self.open("wb") as fh:
+            fh.write(data[:mid])
+            fh.flush()
+            print(f"WRITING_START {{time.time():.6f}}", flush=True)
+            if role == "survivor":
+                flag = Path(r"{release_a_flag}")
+                deadline = time.time() + 30.0
+                while not flag.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+            else:
+                time.sleep(30.0)
+            fh.write(data[mid:])
+            fh.flush()
+        print(f"WRITING_END {{time.time():.6f}}", flush=True)
+        return len(data)
+    return orig_write_bytes(self, data)
+Path.write_bytes = _instrumented_write_bytes
 renderer = mod.StudioRenderer(r"{dem}", z_scale=1.0)
 print("STARTED", renderer._scratch_session.dir, flush=True)
 try:
@@ -470,7 +493,7 @@ finally:
 """
     # 1. Control render
     ctrl_proc = subprocess.run(
-        [sys.executable, "-c", worker_script, str(ctrl_png), render_req_json],
+        [sys.executable, "-c", worker_script, str(ctrl_png), render_req_json, "control"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -480,15 +503,16 @@ finally:
     ctrl_bytes = ctrl_png.read_bytes()
     assert len(ctrl_bytes) > 500
 
-    # 2. Launch two concurrent real renders with identical basename `map.png`
+    # 2. Launch two concurrent real renders with identical basename `map.png`,
+    #    cancelling proc_b strictly WHILE proc_a is actively writing dir_a/map.png!
     proc_a = subprocess.Popen(
-        [sys.executable, "-c", worker_script, str(out_a), render_req_json],
+        [sys.executable, "-c", worker_script, str(out_a), render_req_json, "survivor"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     proc_b = subprocess.Popen(
-        [sys.executable, "-c", worker_script, str(out_b), render_req_json],
+        [sys.executable, "-c", worker_script, str(out_b), render_req_json, "cancel"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -498,12 +522,26 @@ finally:
         started_b = proc_b.stdout.readline().strip()
         assert started_a.startswith("STARTED ")
         assert started_b.startswith("STARTED ")
-        # Cancel/kill process B mid-render while process A runs to completion
+        # Wait until BOTH processes are actively mid-write on their respective map.png files
+        write_start_a_line = proc_a.stdout.readline().strip()
+        write_start_b_line = proc_b.stdout.readline().strip()
+        assert write_start_a_line.startswith("WRITING_START "), write_start_a_line
+        assert write_start_b_line.startswith("WRITING_START "), write_start_b_line
+        t_a_start = float(write_start_a_line.split(" ", 1)[1])
+        # Kill proc_b WHILE proc_a holds its mid-write handle open
+        t_kill_b = time.time()
         proc_b.kill()
         proc_b.wait(timeout=10)
+        # Release proc_a to finish writing the second half of dir_a/map.png
+        release_a_flag.write_text("go", encoding="utf-8")
         rest_a, err_a = proc_a.communicate(timeout=120)
         assert proc_a.returncode == 0, f"proc_a failed: {err_a}"
         assert "DONE" in rest_a
+        end_line = next(ln for ln in rest_a.splitlines() if ln.startswith("WRITING_END "))
+        t_a_end = float(end_line.split(" ", 1)[1])
+        assert t_a_start <= t_kill_b <= t_a_end, (
+            f"expected cancellation during active write: start={t_a_start}, kill={t_kill_b}, end={t_a_end}"
+        )
     finally:
         for p in (proc_a, proc_b):
             if p.poll() is None:

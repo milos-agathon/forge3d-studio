@@ -1037,6 +1037,14 @@ impl Forge3dState {
         }
     }
 
+    /// Seed the cached engine status for deterministic end-to-end native tests.
+    #[cfg(test)]
+    pub(crate) fn set_cached_engine_for_test(&self, status: EngineStatus) {
+        if let Ok(mut guard) = self.engine.lock() {
+            *guard = Some(status);
+        }
+    }
+
     /// Verify the live engine identity against an optional expected fingerprint
     /// (recorded at enqueue time). If binaries changed on disk, invalidates the
     /// cache and re-probes; if the fingerprint disagrees with `expected`, blocks

@@ -388,6 +388,46 @@ export function clearFinishedJobs(jobs: RenderJob[]): RenderJob[] {
   return jobs.filter((job) => job.status === "queued" || job.status === "running");
 }
 
+/**
+ * Reconcile a Command Forge receipt with live render queue jobs so command
+ * history / receipts can NEVER falsely report success ("applied"/"queued") when
+ * a render fails at the final mesh boundary (`mesh_missing_or_failed`) or
+ * publication boundary (B03 DoD #3).
+ */
+export function reconcileCommandReceiptWithJobs<
+  T extends {
+    status: string;
+    code: string | null;
+    message: string;
+    jobId?: string;
+    steps: { id: string; status: string; jobId?: string }[];
+  },
+>(receipt: T | undefined, jobs: RenderJob[]): T | undefined {
+  if (!receipt) return undefined;
+  const linkedId =
+    receipt.jobId ?? receipt.steps.find((s) => Boolean(s.jobId))?.jobId;
+  if (!linkedId) return receipt;
+  const job = jobs.find((j) => j.id === linkedId);
+  if (!job || (job.status !== "failed" && job.status !== "cancelled")) {
+    return receipt;
+  }
+  const terminalStatus = job.status === "cancelled" ? "cancelled" : "failed";
+  const terminalCode =
+    job.errorCode ?? (terminalStatus === "cancelled" ? "cancelled" : "failed");
+  const detail = [job.error, job.remediation].filter(Boolean).join(" ");
+  return {
+    ...receipt,
+    status: terminalStatus,
+    code: terminalCode,
+    message: detail || `Render job ${terminalStatus}`,
+    steps: receipt.steps.map((step) =>
+      step.jobId === linkedId || step.id === "render"
+        ? { ...step, status: terminalStatus }
+        : step,
+    ),
+  };
+}
+
 // A transport retry reuses the same key. A deliberate new Run gets a fresh key.
 // Admission is synchronous, including insertion into the authoritative job list.
 export class StillAdmissions {

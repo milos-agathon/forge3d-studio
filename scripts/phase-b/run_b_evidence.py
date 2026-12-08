@@ -78,6 +78,9 @@ def run_logged(
     label: str,
     cmd: list[str],
     *,
+    requirement: str = "",
+    fixture: str = "",
+    expected: str = "exitCode=0",
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     timeout: int = 240,
@@ -95,6 +98,11 @@ def run_logged(
     ledger.append(
         {
             "label": label,
+            "requirement": requirement or label.split(" ", 1)[0],
+            "fixture": fixture or "repo-workspace",
+            "expected": expected,
+            "observed": f"exitCode={proc.returncode}",
+            "passed": proc.returncode == 0,
             "cmd": cmd,
             "exitCode": proc.returncode,
             "elapsedMs": elapsed_ms,
@@ -251,9 +259,22 @@ def main() -> int:
                 ),
                 "detail": eng.get("detail"),
             }
+            expected_exit = {
+                "absent-engine": 1,
+                "global-shadow": 3,
+                "pinned-control-98040910": 0,
+                "public-1.49.0": 2,
+                "public-1.53.1": 2,
+                "missing-oidn": 2,
+            }.get(lane_name, 0)
             ledger_steps.append(
                 {
                     "label": f"B01 --engine-check ({lane_name})",
+                    "requirement": "B01",
+                    "fixture": lane_name,
+                    "expected": f"exitCode={expected_exit}",
+                    "observed": f"exitCode={res['exitCode']}, readiness={eng.get('readiness')}, verified={len(b01_summary['lanes'][lane_name]['verifiedCapabilities'])}/12",
+                    "passed": res["exitCode"] == expected_exit,
                     "exitCode": res["exitCode"],
                     "readiness": eng.get("readiness"),
                     "elapsedMs": res["elapsedMs"],
@@ -293,12 +314,15 @@ def main() -> int:
         )
 
         # =====================================================================
-        # B02: Native Admission Tests + Queue Trace + Public 1.53.1 Still & Dir Diff
+        # B02: Native Admission Tests + Rejection Receipts + Queue Trace + Public 1.53.1 Still & Dir Diff
         # =====================================================================
         print("[B02] Running native Rust B02 admission tests & TS queue trace ...", flush=True)
+        b02_receipts_path = b02_dir / "rejection-receipts.json"
+        b02_cargo_env = dict(cargo_env)
+        b02_cargo_env["FORGE3D_B02_EVIDENCE_OUT"] = str(b02_receipts_path)
         b02_rust = run_logged(
             ledger_steps,
-            "B02 Rust native admission tests",
+            "B02 Rust native admission, engine switch, and crafted-IPC tests",
             [
                 "cargo",
                 "test",
@@ -312,16 +336,31 @@ def main() -> int:
                 "--test-threads=1",
                 "--nocapture",
             ],
-            env=cargo_env,
+            requirement="B02",
+            fixture="native-session-and-forge3d-state",
+            env=b02_cargo_env,
         )
         (b02_dir / "native-negative-tests.txt").write_text(
             b02_rust.stdout + "\n" + b02_rust.stderr, encoding="utf-8"
         )
+        b02_queue_trace_path = b02_dir / "queue-traces.json"
+        b02_ts_env = dict(os.environ)
+        b02_ts_env["FORGE3D_B02_QUEUE_TRACE_OUT"] = str(b02_queue_trace_path)
         b02_ts = run_logged(
             ledger_steps,
-            "B02/B03/B05 TypeScript renderQueue tests",
+            "B02/B03/B05 TypeScript renderQueue & command history reconciliation tests",
             ["node", "--experimental-strip-types", "src/state/renderQueue.test.ts"],
+            requirement="B02/B03/B05",
+            fixture="src/state/renderQueue.test.ts",
+            env=b02_ts_env,
         )
+        if b02_queue_trace_path.is_file():
+            q_data = json.loads(b02_queue_trace_path.read_text(encoding="utf-8"))
+            if "b03CommandHistoryReconciled" in q_data:
+                (b03_dir / "command-history-trace.json").write_text(
+                    json.dumps(q_data["b03CommandHistoryReconciled"], indent=2),
+                    encoding="utf-8",
+                )
 
         dem = REPO / "assets" / "tif" / "Bryce_Canyon_1024.tif"
         public_1531_still: dict[str, Any] | None = None
@@ -756,15 +795,40 @@ print(json.dumps({{
                     "quality": {"shadows": False, "aov": {"albedo": False, "normal": False, "depth": False}, "denoise": False},
                 }
             )
+            release_a_flag = cancel_root / "release_a.flag"
             worker_code = f"""
-import importlib.util, json, os, sys
+import importlib.util, json, os, sys, time
+from pathlib import Path
 sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
 os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{cancel_scratch}"
 spec = importlib.util.spec_from_file_location("sr", r"{REPO / 'src-tauri' / 'src' / 'studio_render.py'}")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+out_path = Path(sys.argv[1])
 req = json.loads(sys.argv[2])
-req["output"] = sys.argv[1]
+role = sys.argv[3]
+req["output"] = str(out_path)
+orig_write_bytes = Path.write_bytes
+def _instrumented_write_bytes(self, data):
+    if self == out_path and role in ("survivor", "cancel"):
+        mid = max(1, len(data) // 2)
+        with self.open("wb") as fh:
+            fh.write(data[:mid])
+            fh.flush()
+            print(f"WRITING_START {{time.time():.6f}}", flush=True)
+            if role == "survivor":
+                flag = Path(r"{release_a_flag}")
+                deadline = time.time() + 30.0
+                while not flag.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+            else:
+                time.sleep(30.0)
+            fh.write(data[mid:])
+            fh.flush()
+        print(f"WRITING_END {{time.time():.6f}}", flush=True)
+        return len(data)
+    return orig_write_bytes(self, data)
+Path.write_bytes = _instrumented_write_bytes
 r = mod.StudioRenderer(r"{dem}", z_scale=1.0)
 print("STARTED", r._scratch_session.dir, flush=True)
 try:
@@ -779,33 +843,47 @@ finally:
             run_logged(
                 ledger_steps,
                 "B04 control render (pinned-control-98040910)",
-                [py, "-c", worker_code, str(ctrl_png), req_json],
+                [py, "-c", worker_code, str(ctrl_png), req_json, "control"],
+                requirement="B04",
+                fixture="Bryce_Canyon_1024.tif",
                 env=env_ctrl,
                 timeout=120,
             )
             ctrl_hash = sha256_file(ctrl_png)
 
             pa = subprocess.Popen(
-                [py, "-c", worker_code, str(out_a), req_json],
+                [py, "-c", worker_code, str(out_a), req_json, "survivor"],
                 env=env_ctrl,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
             pb = subprocess.Popen(
-                [py, "-c", worker_code, str(out_b), req_json],
+                [py, "-c", worker_code, str(out_b), req_json, "cancel"],
                 env=env_ctrl,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            t_a_start = 0.0
+            t_kill_b = 0.0
+            t_a_end = 0.0
             try:
                 sa = pa.stdout.readline().strip()
                 sb = pb.stdout.readline().strip()
+                wa = pa.stdout.readline().strip()
+                wb = pb.stdout.readline().strip()
+                if not wa.startswith("WRITING_START ") or not wb.startswith("WRITING_START "):
+                    raise RuntimeError(f"Expected WRITING_START from both concurrent workers: wa={wa!r} wb={wb!r}")
+                t_a_start = float(wa.split(" ", 1)[1])
                 pb_pid = pb.pid
+                t_kill_b = time.time()
                 pb.kill()
                 pb.wait(timeout=10)
+                release_a_flag.write_text("go", encoding="utf-8")
                 pa_out, pa_err = pa.communicate(timeout=120)
+                end_line = next(ln for ln in pa_out.splitlines() if ln.startswith("WRITING_END "))
+                t_a_end = float(end_line.split(" ", 1)[1])
             finally:
                 for p in (pa, pb):
                     if p.poll() is None:
@@ -861,6 +939,10 @@ print(json.dumps({{
                 "survivorBytes": out_a.stat().st_size if out_a.is_file() else 0,
                 "survivorSha256": a_hash,
                 "byteIdenticalToControl": a_hash == ctrl_hash,
+                "survivorWriteStartEpoch": t_a_start,
+                "cancelledKilledEpoch": t_kill_b,
+                "survivorWriteEndEpoch": t_a_end,
+                "cancelledDuringActiveWrite": t_a_start <= t_kill_b <= t_a_end,
                 "cancelledPid": pb_pid,
                 "cancelledSessionLine": sb,
                 "survivorSessionLine": sa,
@@ -884,10 +966,13 @@ print(json.dumps({{
         # =====================================================================
         # B05: Real Rust Publication/PNG/Fault-Injection Tests + Pillow Cross-Check
         # =====================================================================
-        print("[B05] Running native Rust B05 publication & PNG validation tests ...", flush=True)
+        print("[B05] Running native Rust B05 publication, locked commit races & PNG validation tests ...", flush=True)
+        b05_race_receipts_path = b05_dir / "structured-race-receipts.json"
+        b05_cargo_env = dict(cargo_env)
+        b05_cargo_env["FORGE3D_B05_EVIDENCE_OUT"] = str(b05_race_receipts_path)
         b05_rust = run_logged(
             ledger_steps,
-            "B05 Rust manifest, full PNG decode, collision+IO fault injection, junction swap tests",
+            "B05 Rust manifest, full PNG decode, collision+IO fault injection, locked commit races, junction swap tests",
             [
                 "cargo",
                 "test",
@@ -901,7 +986,9 @@ print(json.dumps({{
                 "--test-threads=1",
                 "--nocapture",
             ],
-            env=cargo_env,
+            requirement="B05",
+            fixture="native-manifest-and-locked-commit-races",
+            env=b05_cargo_env,
         )
         (b05_dir / "native-publication-tests.txt").write_text(
             b05_rust.stdout + "\n" + b05_rust.stderr, encoding="utf-8"
@@ -947,6 +1034,10 @@ print(json.dumps({
                 "summaryLines": [ln for ln in b05_rust.stdout.splitlines() if "test " in ln or "test result:" in ln],
             },
             "pillowCrossCheck": json.loads(pillow_line),
+            "structuredRaceReceiptsFile": str(b05_race_receipts_path.name) if b05_race_receipts_path.is_file() else None,
+            "structuredRaceReceipts": json.loads(b05_race_receipts_path.read_text(encoding="utf-8"))
+            if b05_race_receipts_path.is_file()
+            else None,
         }
         (b05_dir / "publication-receipts.json").write_text(
             json.dumps(b05_summary, indent=2), encoding="utf-8"
