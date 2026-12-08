@@ -1024,10 +1024,7 @@ impl Forge3dState {
                 return false;
             }
         }
-        if !identity.forge3d_file.is_empty() && !Path::new(&identity.forge3d_file).is_file() {
-            return false;
-        }
-        true
+        identity.forge3d_file.is_empty() || Path::new(&identity.forge3d_file).is_file()
     }
 
     /// Drop any cached engine probe (e.g. after environment or binary changes).

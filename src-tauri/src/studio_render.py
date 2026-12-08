@@ -1219,6 +1219,14 @@ class StudioRenderer:
             draw_camera = {**camera, "fovDeg": rolled.fov}
         sun = request.get("sun") or {}
         quality = request.get("quality") or {}
+        render_mode = str(
+            quality.get("mode") or ("final" if request.get("output") else "preview")
+        ).lower()
+        if request.get("output") and render_mode != "final":
+            raise StructuredRenderError(
+                "malformed_reply",
+                f"malformed_reply: file export requires quality.mode='final' (got {render_mode!r})",
+            )
         # Final-quality extras: AOV export and OIDN denoise of the beauty.
         # Viewport previews send neither, so the interactive path is unchanged.
         aov = quality.get("aov") or {}
