@@ -29,6 +29,10 @@ REPO = Path(__file__).resolve().parents[1]
 SERVICE_PATH = REPO / "src-tauri" / "src" / "studio_render.py"
 if str(REPO / "src-tauri" / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src-tauri" / "src"))
+if str(REPO / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO / "tests"))
+
+from _engine_gate import engine_required  # noqa: E402
 
 
 def _load_service():
@@ -329,7 +333,7 @@ def test_b04_20_cycles_zero_orphans_on_success_failure_throw_after_exr(tmp_path,
     assert sentinel.read_text(encoding="utf-8") == "do not delete"
 
 
-def test_b04_same_basename_concurrent_isolation_and_midwrite_kill_reclaim(tmp_path):
+def test_b04_midwrite_kill_and_restart_reclamation(tmp_path):
     service = _load_service()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -403,11 +407,21 @@ time.sleep(60)
         else:
             redirected.unlink()
 
-    # Concurrent identical-basename isolation with REAL StudioRenderer renders:
-    # render a control Bryce_Canyon still first, then launch two concurrent
-    # child renderers writing identical basename `map.png` into dir_a and dir_b
-    # under the same scratch root. Kill dir_b mid-render; dir_a MUST finish
-    # byte-identical to the control, and similarly named sentinels MUST survive.
+
+@engine_required
+def test_b04_same_basename_concurrent_isolation_and_midwrite_kill_reclaim(tmp_path):
+    """Concurrent identical-basename isolation with REAL StudioRenderer renders:
+    render a control Bryce_Canyon still first, then launch two concurrent
+    child renderers writing identical basename `map.png` into dir_a and dir_b
+    under the same scratch root. Kill dir_b strictly while dir_a is actively
+    writing; dir_a MUST finish byte-identical to the control, and similarly
+    named sentinels MUST survive.
+    """
+    service = _load_service()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    sentinel = scratch / "session-99999999-similar.txt"
+    sentinel.write_text("sentinel-intact", encoding="utf-8")
     dem = REPO / "assets" / "tif" / "Bryce_Canyon_1024.tif"
     assert dem.is_file(), f"missing DEM fixture: {dem}"
     ctrl_dir = tmp_path / "control"
