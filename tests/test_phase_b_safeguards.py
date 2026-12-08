@@ -469,7 +469,7 @@ def _instrumented_write_bytes(self, data):
         with self.open("wb") as fh:
             fh.write(data[:mid])
             fh.flush()
-            print(f"WRITING_START {{time.time():.6f}}", flush=True)
+            print(f"WRITING_START {{time.time_ns()}}", flush=True)
             if role == "survivor":
                 flag = Path(r"{release_a_flag}")
                 deadline = time.time() + 30.0
@@ -479,7 +479,7 @@ def _instrumented_write_bytes(self, data):
                 time.sleep(30.0)
             fh.write(data[mid:])
             fh.flush()
-        print(f"WRITING_END {{time.time():.6f}}", flush=True)
+        print(f"WRITING_END {{time.time_ns()}}", flush=True)
         return len(data)
     return orig_write_bytes(self, data)
 Path.write_bytes = _instrumented_write_bytes
@@ -527,20 +527,22 @@ finally:
         write_start_b_line = proc_b.stdout.readline().strip()
         assert write_start_a_line.startswith("WRITING_START "), write_start_a_line
         assert write_start_b_line.startswith("WRITING_START "), write_start_b_line
-        t_a_start = float(write_start_a_line.split(" ", 1)[1])
-        # Kill proc_b WHILE proc_a holds its mid-write handle open
-        t_kill_b = time.time()
+        t_a_start_ns = int(write_start_a_line.split(" ", 1)[1])
+        # Hold briefly so both processes are unambiguously mid-write, then kill proc_b
+        time.sleep(0.05)
+        t_kill_b_ns = time.time_ns()
         proc_b.kill()
         proc_b.wait(timeout=10)
+        time.sleep(0.05)
         # Release proc_a to finish writing the second half of dir_a/map.png
         release_a_flag.write_text("go", encoding="utf-8")
         rest_a, err_a = proc_a.communicate(timeout=120)
         assert proc_a.returncode == 0, f"proc_a failed: {err_a}"
         assert "DONE" in rest_a
         end_line = next(ln for ln in rest_a.splitlines() if ln.startswith("WRITING_END "))
-        t_a_end = float(end_line.split(" ", 1)[1])
-        assert t_a_start <= t_kill_b <= t_a_end, (
-            f"expected cancellation during active write: start={t_a_start}, kill={t_kill_b}, end={t_a_end}"
+        t_a_end_ns = int(end_line.split(" ", 1)[1])
+        assert t_a_start_ns < t_kill_b_ns < t_a_end_ns, (
+            f"expected cancellation strictly during active write: start={t_a_start_ns}, kill={t_kill_b_ns}, end={t_a_end_ns}"
         )
     finally:
         for p in (proc_a, proc_b):

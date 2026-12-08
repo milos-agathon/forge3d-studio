@@ -815,7 +815,7 @@ def _instrumented_write_bytes(self, data):
         with self.open("wb") as fh:
             fh.write(data[:mid])
             fh.flush()
-            print(f"WRITING_START {{time.time():.6f}}", flush=True)
+            print(f"WRITING_START {{time.time_ns()}}", flush=True)
             if role == "survivor":
                 flag = Path(r"{release_a_flag}")
                 deadline = time.time() + 30.0
@@ -825,7 +825,7 @@ def _instrumented_write_bytes(self, data):
                 time.sleep(30.0)
             fh.write(data[mid:])
             fh.flush()
-        print(f"WRITING_END {{time.time():.6f}}", flush=True)
+        print(f"WRITING_END {{time.time_ns()}}", flush=True)
         return len(data)
     return orig_write_bytes(self, data)
 Path.write_bytes = _instrumented_write_bytes
@@ -865,9 +865,10 @@ finally:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            t_a_start = 0.0
-            t_kill_b = 0.0
-            t_a_end = 0.0
+            t_a_start_ns = 0
+            t_kill_b_ns = 0
+            t_a_end_ns = 0
+            t_cancel_t0 = time.perf_counter()
             try:
                 sa = pa.stdout.readline().strip()
                 sb = pb.stdout.readline().strip()
@@ -875,20 +876,30 @@ finally:
                 wb = pb.stdout.readline().strip()
                 if not wa.startswith("WRITING_START ") or not wb.startswith("WRITING_START "):
                     raise RuntimeError(f"Expected WRITING_START from both concurrent workers: wa={wa!r} wb={wb!r}")
-                t_a_start = float(wa.split(" ", 1)[1])
+                t_a_start_ns = int(wa.split(" ", 1)[1])
                 pb_pid = pb.pid
-                t_kill_b = time.time()
+                # Hold briefly so both processes are unambiguously mid-write, then kill proc_b
+                time.sleep(0.05)
+                t_kill_b_ns = time.time_ns()
                 pb.kill()
                 pb.wait(timeout=10)
+                time.sleep(0.05)
                 release_a_flag.write_text("go", encoding="utf-8")
                 pa_out, pa_err = pa.communicate(timeout=120)
                 end_line = next(ln for ln in pa_out.splitlines() if ln.startswith("WRITING_END "))
-                t_a_end = float(end_line.split(" ", 1)[1])
+                t_a_end_ns = int(end_line.split(" ", 1)[1])
             finally:
                 for p in (pa, pb):
                     if p.poll() is None:
                         p.kill()
                         p.wait(timeout=10)
+            cancel_elapsed_ms = round((time.perf_counter() - t_cancel_t0) * 1000, 1)
+            cancelled_during_active_write = t_a_start_ns < t_kill_b_ns < t_a_end_ns
+            if not cancelled_during_active_write:
+                raise RuntimeError(
+                    f"Expected cancellation strictly during active write: "
+                    f"start={t_a_start_ns}, kill={t_kill_b_ns}, end={t_a_end_ns}"
+                )
 
             a_hash = sha256_file(out_a) if out_a.is_file() else None
             # Run restart reclamation + junction rejection test on cancel_scratch
@@ -939,10 +950,13 @@ print(json.dumps({{
                 "survivorBytes": out_a.stat().st_size if out_a.is_file() else 0,
                 "survivorSha256": a_hash,
                 "byteIdenticalToControl": a_hash == ctrl_hash,
-                "survivorWriteStartEpoch": t_a_start,
-                "cancelledKilledEpoch": t_kill_b,
-                "survivorWriteEndEpoch": t_a_end,
-                "cancelledDuringActiveWrite": t_a_start <= t_kill_b <= t_a_end,
+                "survivorWriteStartEpoch": t_a_start_ns / 1e9,
+                "cancelledKilledEpoch": t_kill_b_ns / 1e9,
+                "survivorWriteEndEpoch": t_a_end_ns / 1e9,
+                "survivorWriteStartNs": t_a_start_ns,
+                "cancelledKilledNs": t_kill_b_ns,
+                "survivorWriteEndNs": t_a_end_ns,
+                "cancelledDuringActiveWrite": cancelled_during_active_write,
                 "cancelledPid": pb_pid,
                 "cancelledSessionLine": sb,
                 "survivorSessionLine": sa,
@@ -950,6 +964,28 @@ print(json.dumps({{
                 "scratchSentinelIntact": scratch_sentinel.read_bytes() == b"KEEP-SCRATCH-SENTINEL",
                 "survivorStderr": pa_err[-300:] if pa_err else "",
             }
+            ledger_steps.append(
+                {
+                    "label": "B04 live concurrent same-basename active-write cancellation",
+                    "requirement": "B04",
+                    "fixture": "pinned-control-98040910 + Bryce_Canyon_1024.tif (same basename map.png)",
+                    "expected": "byteIdenticalToControl=True and cancelledDuringActiveWrite=True",
+                    "observed": (
+                        f"byteIdenticalToControl={cancel_log['byteIdenticalToControl']}, "
+                        f"cancelledDuringActiveWrite={cancelled_during_active_write}, "
+                        f"survivorExitCode={pa.returncode}"
+                    ),
+                    "passed": bool(
+                        cancel_log["byteIdenticalToControl"]
+                        and cancelled_during_active_write
+                        and pa.returncode == 0
+                        and cancel_log["outputSentinelIntact"]
+                        and cancel_log["scratchSentinelIntact"]
+                    ),
+                    "exitCode": pa.returncode,
+                    "elapsedMs": cancel_elapsed_ms,
+                }
+            )
             (b04_dir / "cancellation-log.json").write_text(
                 json.dumps(cancel_log, indent=2), encoding="utf-8"
             )
@@ -958,6 +994,7 @@ print(json.dumps({{
             )
             print(
                 f"      byteIdentical={cancel_log['byteIdenticalToControl']} "
+                f"cancelledDuringActiveWrite={cancelled_during_active_write} "
                 f"reclaimed={len(rec_data.get('reclamation', {}).get('reclaimed', []))} "
                 f"junctionSkipped={len(rec_data.get('reclamation', {}).get('skippedRedirected', []))}",
                 flush=True,
