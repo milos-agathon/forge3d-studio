@@ -6,6 +6,7 @@
 //! true in practice.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -82,6 +83,7 @@ struct ProtectedTerrainSource {
     reason: TerrainCompatibilityReason,
     path: PathBuf,
     canonical_path: Option<PathBuf>,
+    identity: Option<Arc<same_file::Handle>>,
 }
 
 /// Everything the desktop shell needs to render the project.
@@ -194,12 +196,16 @@ impl Editor {
             reason,
             path: path.clone(),
             canonical_path: path.canonicalize().ok(),
+            identity: same_file::Handle::from_path(path).ok().map(Arc::new),
         });
     }
 
     pub(crate) fn check_save_target(&self, target: &Path) -> Result<(), StudioError> {
         if let Some(source) = &self.protected_terrain_source {
             if target == source.path.as_path()
+                || source.identity.as_ref().is_some_and(|identity| {
+                    same_file::Handle::from_path(target).is_ok_and(|target| target == **identity)
+                })
                 || source.canonical_path.as_ref().is_some_and(|canonical| {
                     target
                         .canonicalize()
@@ -287,12 +293,22 @@ impl Editor {
     /// would silently produce a different object than undo removed.
     pub fn apply(&mut self, command: Command) -> Result<Applied, StudioError> {
         let label = command.label(&self.project);
-        let (inverse, affected) = self.apply_to_project(&command)?;
-
-        let mut scratch = self.project.clone();
-        let canonical = inverse.apply(&mut scratch)?;
-        drop(scratch);
-
+        let mut candidate = self.project.clone();
+        let crate::command::Outcome { inverse, affected } = command.apply_inner(&mut candidate)?;
+        candidate.validate().map_err(StudioError::invalid)?;
+        // Derive a stable redo before publishing any part of this edit.
+        let mut replay = candidate.clone();
+        let canonical = inverse.apply_inner(&mut replay)?.inverse;
+        if matches!(command, Command::Batch { .. }) {
+            replay.validate().map_err(StudioError::invalid)?;
+            canonical.apply_inner(&mut replay)?;
+            if replay != candidate {
+                return Err(StudioError::invalid(
+                    "redo did not reproduce the edit group",
+                ));
+            }
+        }
+        self.commit_project(candidate, &command);
         self.after_edit();
         self.redo.clear();
         self.push_undo(HistoryEntry {
@@ -311,8 +327,12 @@ impl Editor {
     /// applying the stored inverse. The entry keeps both directions, so redo
     /// re-applies the original command rather than its inverse.
     pub fn undo(&mut self) -> Result<Applied, StudioError> {
-        let entry = self.undo.pop().ok_or(StudioError::NothingToUndo)?;
-        let (_, affected) = self.apply_to_project(&entry.inverse)?;
+        let entry = self.undo.last().ok_or(StudioError::NothingToUndo)?.clone();
+        let mut candidate = self.project.clone();
+        let affected = entry.inverse.apply_inner(&mut candidate)?.affected;
+        candidate.validate().map_err(StudioError::invalid)?;
+        self.commit_project(candidate, &entry.inverse);
+        self.undo.pop();
         self.after_edit();
         self.redo.push(entry.clone());
         Ok(Applied {
@@ -324,8 +344,12 @@ impl Editor {
 
     /// Re-apply the last undone command.
     pub fn redo(&mut self) -> Result<Applied, StudioError> {
-        let entry = self.redo.pop().ok_or(StudioError::NothingToRedo)?;
-        let (_, affected) = self.apply_to_project(&entry.command)?;
+        let entry = self.redo.last().ok_or(StudioError::NothingToRedo)?.clone();
+        let mut candidate = self.project.clone();
+        let affected = entry.command.apply_inner(&mut candidate)?.affected;
+        candidate.validate().map_err(StudioError::invalid)?;
+        self.commit_project(candidate, &entry.command);
+        self.redo.pop();
         self.after_edit();
         self.undo.push(entry.clone());
         Ok(Applied {
@@ -388,19 +412,15 @@ impl Editor {
         Some((object.id, object.terrain()?.asset))
     }
 
-    fn apply_to_project(
-        &mut self,
-        command: &Command,
-    ) -> Result<(Command, Vec<ObjectId>), StudioError> {
+    fn commit_project(&mut self, candidate: Project, command: &Command) {
         let source = self.terrain_source();
-        let result = command.apply_with_effect(&mut self.project)?;
+        self.project = candidate;
         // A relink can replace raster bytes without changing its path, size or asset ID.
         if source != self.terrain_source()
             || source.is_some_and(|(terrain, asset)| edits_terrain_source(command, terrain, asset))
         {
             self.terrain_source_generation += 1;
         }
-        Ok(result)
     }
 
     fn push_undo(&mut self, entry: HistoryEntry) {
@@ -417,11 +437,6 @@ impl Editor {
         self.revision += 1;
         self.project_changed();
         self.dirty = true;
-        debug_assert!(
-            self.project.validate().is_ok(),
-            "a command produced an invalid project: {:?}",
-            self.project.validate()
-        );
     }
 }
 
@@ -451,6 +466,50 @@ mod tests {
             .find(|object| object.is_mesh())
             .expect("starter scene has a cube")
             .id
+    }
+
+    #[test]
+    fn rejected_batch_preserves_project_and_history() {
+        let mut editor = Editor::opened(Project::new(UNTITLED), "probe.studio3d");
+        let id = cube_id(&editor);
+        let rename = Command::RenameObject {
+            id,
+            name: "Changed".into(),
+        };
+        let missing = Command::DeleteObject {
+            id: crate::ids::new_id(),
+        };
+        for dirty in [false, true] {
+            if dirty {
+                editor.apply(rename.clone()).unwrap();
+                editor
+                    .apply(Command::SetVisibility { id, visible: false })
+                    .unwrap();
+                editor.undo().unwrap();
+            }
+            for index in 0..3 {
+                let mut commands = vec![
+                    Command::SetVisibility { id, visible: false },
+                    rename.clone(),
+                ];
+                commands.insert(index, missing.clone());
+                let batch = Command::Batch {
+                    commands: vec![rename.clone(), Command::Batch { commands }],
+                };
+                let before = editor.state();
+                let mut direct = before.project.clone();
+                assert!(batch.apply(&mut direct).is_err());
+                assert_eq!(direct, before.project);
+                assert!(editor.apply(batch).is_err());
+                assert_eq!(
+                    serde_json::to_value(editor.state()).unwrap(),
+                    serde_json::to_value(before).unwrap()
+                );
+            }
+        }
+        editor.redo().unwrap();
+        assert!(!editor.project.scene.object(id).unwrap().visible);
+        assert!(editor.apply(Command::Batch { commands: vec![] }).is_err());
     }
 
     #[test]

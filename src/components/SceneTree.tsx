@@ -70,6 +70,7 @@ export function SceneTree() {
               role="treeitem"
               data-object-id={object.id}
               aria-selected={selected}
+              data-agent-id={"object."+object.id}
               className={`tree-row ${selected ? "is-selected" : ""}`}
               style={{ paddingLeft: 8 + depth * 14 }}
               onClick={(event) => select(event, object.id)}
@@ -81,7 +82,7 @@ export function SceneTree() {
               <span className="tree-kind">{objectKindLabel(object.kind)}</span>
               <button
                 type="button"
-                className="tree-action"
+                data-agent-id={"object."+object.id+".visibility"} className="tree-action"
                 title={object.visible ? "Hide object" : "Show object"}
                 aria-label={object.visible ? "Hide object" : "Show object"}
                 onClick={(event) => {
@@ -97,7 +98,7 @@ export function SceneTree() {
               </button>
               <button
                 type="button"
-                className={`tree-action ${object.locked ? "is-on" : ""}`}
+                data-agent-id={"object."+object.id+".lock"} className={`tree-action ${object.locked ? "is-on" : ""}`}
                 title={object.locked ? "Unlock object" : "Lock object"}
                 aria-label={object.locked ? "Unlock object" : "Lock object"}
                 onClick={(event) => {

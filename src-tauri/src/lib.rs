@@ -8,6 +8,7 @@ mod commands;
 mod forge3d;
 mod render;
 mod session;
+mod starters;
 
 use std::time::Duration;
 
@@ -18,24 +19,47 @@ use render::RenderState;
 
 pub use session::AppState;
 
+fn qualification_profile(
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(value) = value else { return Ok(None) };
+    let path = std::path::PathBuf::from(value);
+    if path.is_absolute() && path.is_dir() {
+        return Ok(Some(path));
+    }
+    Err("FORGE3D_STUDIO_PROFILE_DIR must be an existing absolute directory".into())
+}
+
 pub fn run() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
-    // `--engine-check` answers the one question a headless stranger has:
-    // can this machine run Forge3D Studio? Probe without starting the GUI.
-    if std::env::args().any(|arg| arg == "--engine-check") {
+    // `--engine-check` (and `--engine-check-json`) answers the one question a
+    // headless stranger or CI lane has: can this machine run Forge3D Studio?
+    if std::env::args().any(|arg| arg == "--engine-check" || arg == "--engine-check-json") {
         std::process::exit(forge3d::engine_check());
     }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let autosave_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|error| format!("no app-data directory available: {error}"))?
-                .join("recovery");
+            let profile = qualification_profile(std::env::var_os("FORGE3D_STUDIO_PROFILE_DIR"))?;
+            if cfg!(windows) {
+                if let Some(root) = profile
+                    .clone()
+                    .or_else(|| app.path().app_local_data_dir().ok())
+                {
+                    starters::initialize(root);
+                }
+            }
+            let data = match profile {
+                Some(root) => root,
+                None => app
+                    .path()
+                    .app_data_dir()
+                    .map_err(|error| format!("no app-data directory available: {error}"))?,
+            };
+            let autosave_dir = data.join("recovery");
             log::info!("recovery snapshots: {}", autosave_dir.display());
             app.manage(AppState::new(autosave_dir));
             app.manage(Forge3dState::new());
@@ -65,6 +89,7 @@ pub fn run() {
             commands::project_state,
             commands::new_project,
             commands::scene_presets,
+            starters::download_starter,
             commands::open_project,
             commands::save_project,
             commands::close_project,
@@ -101,10 +126,13 @@ pub fn run() {
             commands::add_vector_layer,
             commands::add_polygon_layer,
             commands::forge3d_probe,
+            commands::check_render_admission,
             commands::render_frame,
             commands::render_still,
             commands::render_status,
             commands::render_stop,
+            commands::render_policy,
+            commands::render_hibernate,
             commands::shell_info,
             commands::capability_table,
         ])

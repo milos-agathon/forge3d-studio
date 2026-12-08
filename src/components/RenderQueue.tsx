@@ -89,7 +89,45 @@ export function RenderQueue() {
                 <span style={{ width: `${Math.round(jobProgress(job) * 100)}%` }} />
               </div>
             )}
-            {job.error && <p className="render-job__error">{job.error}</p>}
+            {job.error && (
+              <p className="render-job__error" role="alert">
+                {job.error}
+              </p>
+            )}
+            {job.remediation && (
+              <p className="render-job__remediation" role="note">
+                {job.remediation}
+              </p>
+            )}
+            {!!job.missingCapabilities?.length && (
+              <p className="render-job__caps mono">
+                Missing: {job.missingCapabilities.join(", ")}
+              </p>
+            )}
+            {job.meshReport && job.meshReport.dispositions.some((d) => d.disposition !== "rendered") && (
+              <details className="render-job__meshes" open={job.status === "failed"}>
+                <summary>
+                  Omitted meshes (
+                  {job.meshReport.dispositions.filter((d) => d.disposition !== "rendered").length})
+                </summary>
+                <ul>
+                  {job.meshReport.dispositions
+                    .filter((d) => d.disposition !== "rendered")
+                    .map((d) => (
+                      <li key={d.objectId}>
+                        {d.name || d.objectId} ({d.disposition}
+                        {d.reason ? `: ${d.reason}` : ""})
+                      </li>
+                    ))}
+                </ul>
+              </details>
+            )}
+            {!!job.outputFiles?.length && (job.status === "failed" || job.status === "cancelled") && (
+              <details>
+                <summary>{job.outputFiles.length} published files</summary>
+                <ul>{job.outputFiles.map(file => <li key={file}>{file}</li>)}</ul>
+              </details>
+            )}
           </li>
         ))}
       </ul>

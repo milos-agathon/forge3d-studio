@@ -2,7 +2,7 @@ import type { Primitive } from "../bridge/types";
 import { assetKey, assetSource, sameProject, type AssetSource } from "./assetIdentity";
 import { rampColor, type RampStop } from "./colormap";
 import { compatibilityBounds, compatibilityFit, compatibilityShadows,
-  drawCompatibilityFrame, type CompatibilityGeometry, type CompatibilityImage, type CompatibilityMaterial,
+  drawCompatibilityFrame, rasterScratch, type CompatibilityGeometry, type CompatibilityImage, type CompatibilityMaterial,
   type CompatibilityBounds, type CompatibilityPickBuffer, type CompatibilitySky, type CompatibilitySurface } from "./compatibilityRaster";
 import type { DisplayedPose } from "./transformRig";
 import type { Pixel, StudioHit } from "./viewportPicking";
@@ -49,7 +49,7 @@ interface PresentedFrame {
 
 export interface CompatibilityEditor {
   canvas: HTMLCanvasElement;
-  present(view: Presentation): PresentedFrame;
+  present(view: Presentation, maxPixels?: number): PresentedFrame;
   pick(frame: ViewportFrame, pixel: Pixel, revision: number): StudioHit | null | undefined;
   displayedObject(frame: ViewportFrame, id: string, allowPrevious: boolean): (Size & {
     object: ViewportObject;
@@ -71,7 +71,7 @@ const defaultSun = { direction: [-6 / Math.sqrt(133), -9 / Math.sqrt(133), -4 / 
   color: [1, 1, 1] as Point, intensity: 3 };
 const clay = [0.254, 0.296, 0.323, 1] as const;
 // Large high-DPR windows still use the same camera and CSS rectangle.
-const maxPixels = 2_500_000;
+
 
 function terrainGeometry(terrain: ViewportTerrain, ramp?: { stops: RampStop[]; strength: number }): CompatibilityGeometry {
   const { preview, zScale } = terrain;
@@ -180,6 +180,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   let problem: string | undefined;
   let image: ImageData | undefined;
   let depth = new Float32Array();
+  const scratch = rasterScratch();
   let picks: CompatibilityPickBuffer | undefined;
   let scene: ReturnType<typeof buildScene> | undefined;
   let displayed: { frame: ViewportFrame; size: Size; scene: ReturnType<typeof buildScene>;
@@ -310,7 +311,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       lighting, shadows, pending, problem, outlines };
   }
 
-  function present(view: Presentation): PresentedFrame {
+  function present(view: Presentation, maxPixels = 2_500_000): PresentedFrame {
     const { frame, failedTerrains, environment, selection, objectPreview } = view;
     if (signal.aborted || !frame.dimensions || !frame.camera) return { ready: false };
     const previewKey = objectPreview && JSON.stringify(objectPreview);
@@ -341,7 +342,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       const outline = scene.outlines.get(id);
       if (outline) surfaces.push(outline);
     }
-    const projection = drawCompatibilityFrame(image, depth, frame.camera, surfaces, scene.lighting, scene.shadows, picks);
+    const projection = drawCompatibilityFrame(image, depth, frame.camera, surfaces, scene.lighting, scene.shadows, picks, scratch);
     context!.putImageData(image, 0, 0);
     canvas.hidden = false;
     const bufferSize = { width, height };
@@ -388,7 +389,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     },
     fit() {
       const frame = model.current;
-      if (canvas.hidden || !scene?.bounds || !sameProject(scene.frame, frame) ||
+      if (canvas.hidden || !scene?.bounds || scene.pending || !sameProject(scene.frame, frame) ||
           scene.frame.objects !== frame.objects || scene.frame.terrains !== frame.terrains ||
           !frame.camera || !frame.dimensions) return;
       return compatibilityFit(scene.bounds, frame.camera, frame.dimensions);

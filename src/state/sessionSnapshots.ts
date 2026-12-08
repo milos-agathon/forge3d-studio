@@ -3,6 +3,20 @@ import type { SessionState } from "../bridge/types";
 type ClosedSession = Pick<SessionState, "sessionId">;
 type SnapshotReply = SessionState | { state: SessionState };
 
+export function autosaveStatusReader<T>(readStatus: () => Promise<T>, publish: (status: T) => void) {
+  let latest = 0;
+  let disposed = false;
+  return {
+    async read() {
+      if (disposed) return;
+      const request = ++latest;
+      const status = await readStatus();
+      if (!disposed && request === latest) publish(status);
+    },
+    dispose() { disposed = true; },
+  };
+}
+
 export type SelectionInput = string[] | {
   displayed: Pick<SessionState, "sessionId" | "revision" | "project">;
   pick: Promise<string[] | undefined>;
@@ -46,6 +60,10 @@ export class SessionSnapshots {
 
   owns(sessionId: number | undefined): sessionId is number {
     return sessionId !== undefined && sessionId === this.sessionId;
+  }
+
+  get generation(): number {
+    return this.sessionId;
   }
 
   initialize(snapshot: SessionState | null): void {

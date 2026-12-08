@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Forge3D + Studio · Release roadmap</title>
+<style>
+:root{--ink:#222725;--muted:#59635f;--bg:#f8f8f4;--line:#d7dcd5;--orange:#ab4317;--tint:#ffebda;--rail:#1c2524;--mono:"Cascadia Mono",Consolas,"Courier New",monospace;--sans:"Segoe UI",Arial,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 var(--sans)}button,input,select,textarea{font:inherit;color:inherit}button,select,summary{cursor:pointer}button{border:0;background:none;padding:0}button:hover,a:hover{color:var(--orange)}button:active{transform:translateY(1px)}a{color:var(--orange);text-underline-offset:3px}button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #d55a21;outline-offset:3px}svg{display:block}b,strong,h1,h2,h3,p{margin:0}h1,h2,h3{line-height:1.15;text-wrap:balance}h1{font-size:clamp(40px,4.25vw,74px);letter-spacing:-.056em;font-weight:650}h2{font-size:30px;letter-spacing:-.035em;font-weight:620}h3{font-size:21px;letter-spacing:-.022em}small,.meta,.eyebrow,.tag,.id,.pill{font:600 11px/1.45 var(--mono);letter-spacing:.07em;text-transform:uppercase}code,pre{font:13px/1.65 var(--mono);overflow-wrap:anywhere;white-space:pre-wrap}pre{padding:16px;background:#edf0ea;margin:12px 0;max-width:100%;white-space:pre-wrap}small,.meta,.eyebrow{color:var(--muted)}.icon{width:18px;height:18px;flex:none;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linecap:round;stroke-linejoin:round}.shell{display:grid;grid-template-columns:258px minmax(0,1fr);min-height:100vh}aside{background:var(--rail);color:#eaf0ea;padding:27px 17px 21px;display:flex;flex-direction:column;position:sticky;top:0;height:100dvh;overflow:auto;z-index:3}aside .eyebrow,aside small{color:#a5b6af}aside :focus-visible{outline-color:#ff9959!important}
+.brand{display:flex;align-items:center;gap:12px;padding:4px 11px 27px;font-size:20px;font-weight:660;letter-spacing:-.04em}.brand svg{width:35px;height:34px}.brand span span{font-weight:400;color:#c3ccc7}.brand span{white-space:nowrap}
+.navcap{padding:25px 11px 10px}.nav{width:100%;display:flex;align-items:center;gap:12px;min-height:45px;text-align:left;color:#d3ddd7;font-size:14px;font-weight:500;border-radius:6px;padding:8px 12px;line-height:1.35;margin:2px 0}.nav:hover{background:#2a3634;color:white}.nav .num{font:12px var(--mono);color:#adbbb5;min-width:17px;text-align:left}.nav .count{font:12px var(--mono);margin-left:auto;color:#b8c5bf}.nav[aria-current=true]{background:#37443f;color:white}.nav[aria-current=true] .num,.nav[aria-current=true] .icon,.nav[aria-current=true] .count{color:#ffab70}#links{border-top:1px solid #3e4946;padding-top:17px}.navfoot{margin-top:auto;padding:32px 12px 0;font-size:12px;color:#bcc9c2}.navfoot b{color:#fff}.meter{height:4px;margin:10px 0 9px;background:#46534f;border-radius:2px}.meter i{display:block;height:100%;background:#f69255}.navfoot button{margin-top:12px;color:#ebf2ed;display:inline-flex;gap:7px;align-items:center;font-size:13px}.navfoot button:hover{color:#ffb079}
+main{min-width:0}.wrap{width:min(1280px,100%);margin:0 auto;padding:0 clamp(24px,4.1vw,74px) 64px}.top{min-height:72px;display:flex;align-items:center;gap:18px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted)}.top strong{color:var(--ink)}.top .spacer{flex:1}.action{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid #cbd1c9;border-radius:6px;padding:9px 13px;font-size:13px;color:var(--ink);font-weight:550;min-height:40px;background:#fff}.action:hover,.dep:hover{background:#f9eee6;border-color:#c07651}.top .icon{width:16px}.top time{font:12px var(--mono)}.hero{position:relative;isolation:isolate;overflow:hidden;padding:41px 0 36px}.hero .eyebrow{display:flex;align-items:center;gap:10px;margin-bottom:13px;letter-spacing:.11em;color:var(--orange)}.hero .eyebrow:before{content:"";background:#d45c21;height:8px;width:8px;border-radius:50%}.hero p{max-width:min(59%,610px);margin-top:16px;color:#48524e;line-height:1.55;font-size:16px}.heroArt{position:absolute;z-index:-1;width:49%;height:100%;right:-2%;bottom:0;overflow:visible}.hero .tiles{display:flex;gap:22px;margin-top:21px;flex-wrap:wrap;font-size:13px;color:#48524e}.tiles b{color:var(--ink);font:600 15px var(--mono);margin-right:4px}.evidenceLink{color:var(--orange);font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:5px}.evidenceLink:hover{text-decoration:underline}
+.steps{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:29px}.step{text-align:left;min-width:0;position:relative;color:#444e4a;font-weight:580;font-size:13px;padding:12px 6px 8px 0;border-top:3px solid #bec7bf}.step .num{font:12px var(--mono);display:block;color:#59635f;margin-bottom:3px}.step:hover,.step.active{color:var(--orange);border-top-color:#d7632a}.step.active .num,.step:hover .num{color:var(--orange)}
+.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px}.lookup{flex:1;max-width:510px;min-width:200px;display:flex;align-items:center;border:1px solid #cbd1c9;gap:10px;padding:0 13px;background:white;border-radius:6px;color:#59645f;min-height:43px}.lookup input{border:0;outline:0;padding:10px 0;width:100%;min-width:0;font-size:14px;background:transparent;color:var(--ink)}.lookup:focus-within{outline:2px solid var(--orange);outline-offset:2px}.lookup kbd{font:12px var(--mono);background:#f4f5f1;border:1px solid var(--line);padding:1px 6px;border-radius:3px}select{background-color:white;border:1px solid #cbd1c9;border-radius:6px;padding:9px 10px;min-height:43px;font-size:14px}.grow{flex:1}.tools{display:flex;gap:12px;align-items:center;margin-left:auto}.textbtn{font-size:13px;font-weight:600;display:flex;gap:6px;align-items:center;min-height:40px}.textbtn .icon{width:15px}.tiny{font-size:13px;color:var(--muted)}#match{display:flex;align-items:center;gap:10px;margin-bottom:24px}#clear{color:var(--orange);font-weight:600}#clear:hover{text-decoration:underline}
+.section{margin:20px 0 42px;scroll-margin:16px}.groupHead{display:flex;align-items:flex-start;gap:17px;margin-bottom:18px}.phaseNo{font:600 14px var(--mono);background:#e8ebe5;border-radius:5px;color:#47524d;width:39px;height:39px;flex:none;display:grid;place-items:center}.groupHead h2{font-size:26px}.groupHead p{color:var(--muted);font-size:14px;margin-top:6px;line-height:1.5;max-width:78ch}.groupHead .meta{margin-left:auto;white-space:nowrap;padding-top:8px}
+.tasks{border-top:1px solid #bfc6be}.task{border-bottom:1px solid #d1d7cf;scroll-margin:18px;position:relative}.task[open]{background:#fff;box-shadow:inset 3px 0 #d9662a}.task summary{display:grid;align-items:center;grid-template-columns:48px minmax(0,1fr) auto 20px;gap:13px;list-style:none;padding:19px 18px}.task summary::-webkit-details-marker{display:none}.task:not([open]) summary:hover{background:#edf0ea}.task summary strong{font-size:16px;line-height:1.4;font-weight:600;letter-spacing:-.012em;overflow-wrap:anywhere}.task[open] summary strong{font-size:18px}.task[open] summary{padding-bottom:13px}.id{font-size:13px;letter-spacing:.015em;color:#626c66}.task[open] .id,.task[open] .chev{color:var(--orange)}.tag{letter-spacing:.025em;text-transform:none;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:6px;color:#44534e;background:#eaeee9;border-radius:4px;padding:4px 8px}.tag.forge{color:#934016;background:#ffeada}.tag.joint{color:#384d5c;background:#e6edf0}.chev{justify-self:end;width:17px}.task[open] .chev{transform:rotate(180deg)}.body{padding:0 26px 24px 79px;max-width:1090px;font-size:15px;overflow-wrap:anywhere}.location{font:12px/1.6 var(--mono);color:#56625c;margin-bottom:15px}.body p{max-width:85ch}.info{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:14px;padding-bottom:17px;border-bottom:1px solid #e3e7e1}.info .meta{margin-right:5px}.dep{padding:3px 8px;border-radius:4px;border:1px solid #c9d2c9;color:#37443d;font:600 12px var(--mono);background:#fafbf8}.body h4{margin:18px 0 10px;color:var(--orange)}ol{list-style:none;padding:0;margin:0;counter-reset:n}.body ol li{position:relative;padding:0 0 13px 30px;counter-increment:n;max-width:90ch}.body ol li:before{content:counter(n,decimal-leading-zero);position:absolute;left:0;top:2px;font:12px/1.5 var(--mono);color:var(--orange)}.proof{font-size:14px;color:#38443f;background:#f2f4ef;border-radius:5px;padding:13px 16px;margin-top:3px}.proof .meta{display:block;margin-bottom:3px}.review{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px}.review label{font-size:14px;display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:540}.review input{width:17px;height:17px;margin:0;accent-color:#435d4d}.reviewed .id:after{content:" ✓";color:#325c45}.reviewed:not([open]) summary{background:#eff3ec}.empty{border-top:1px solid var(--line);padding:40px 0}.empty p{margin:10px 0 16px}.evidence{font-size:15px;overflow-wrap:anywhere}.evidence h2{margin:32px 0 12px}.evidence h3{margin:28px 0 9px}.evidence p{margin:10px 0;max-width:87ch}.evidence ul{padding:0 0 0 20px}.evidence li{margin:10px 0}.evidence .alert,.alert{border-left:3px solid #cf5b22;background:#fff0e3;padding:14px 18px;font-size:14px;margin:16px 0 24px;line-height:1.6}.evidence summary{font-weight:600}.evidence details{padding:12px 0;border-top:1px solid var(--line)}.evidence code{color:#38443f}.evidence a{overflow-wrap:anywhere}.evidence .buttonline{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}.evidence table{width:100%;text-align:left;border-collapse:collapse;font-size:14px;table-layout:fixed}.evidence th,.evidence td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}.evidence th{background:#eaede8}.evidence th:first-child{width:25%}.evidence th:nth-child(2){width:36%}#notice{position:fixed;right:18px;bottom:18px;border-radius:5px;background:var(--rail);color:white;padding:12px 18px;z-index:9;font-size:14px;max-width:90vw}.foot{border-top:1px solid var(--line);padding:22px 0;font-size:13px;color:var(--muted)}.skip{position:fixed;left:10px;top:-100px;z-index:8;background:#fff;padding:10px}.skip:focus{top:10px}[hidden]{display:none!important}#menu,#closeMenu,#shade,.printOnly{display:none}
+@media(max-width:1150px){.shell{grid-template-columns:218px minmax(0,1fr)}aside{padding:20px 11px}.nav{font-size:13px;gap:8px}.brand{font-size:17px}.wrap{padding-inline:30px}.toolbar .grow{display:none}.step{font-size:12px}.hero p{font-size:15px;max-width:62%}.heroArt{right:-6%}.task summary{gap:10px}.body{padding-left:76px}}
+@media(max-width:940px){.shell{display:block}aside{display:none;position:fixed;left:0;top:0;width:min(315px,88vw);padding:22px 17px}body.menu-open aside{display:flex}body.menu-open #shade{display:block;position:fixed;inset:0;background:#10201e77;z-index:2}#menu,#closeMenu{display:inline-flex;align-items:center;justify-content:center;min-width:38px;min-height:38px}#closeMenu{margin-left:auto}.top{gap:12px;min-height:62px}.hero{padding:32px 0}.top time{display:none}.nav{font-size:15px}.heroArt{right:-1%}.hero p{max-width:56%}.hero h1{font-size:46px}}
+@media(max-width:700px){.wrap{padding-inline:18px}.top .action{font-size:0;gap:0;padding:9px}.top .action .icon{width:19px}.top{gap:7px}.hero{padding:27px 0 23px}.hero h1{font-size:clamp(34px,8.7vw,44px)}.hero p{max-width:none;margin-top:13px}.heroArt{position:relative;width:100%;height:115px;right:0;display:block;margin:4px 0 -11px}.hero .tiles{gap:8px 17px;margin-top:9px;font-size:12px}.tiles b{font-size:13px}.steps{grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:20px}.step{padding:7px 0 5px}.step .num{margin-right:6px;display:inline}.toolbar{gap:8px}.lookup{max-width:none;flex:0 0 100%}.lookup kbd{display:none}select{flex:1;min-width:0;max-width:100%;font-size:13px}.groupHead{gap:12px;margin-bottom:14px}.groupHead h2{font-size:22px}.groupHead .meta{display:none}.groupHead p{font-size:14px}.phaseNo{width:30px;height:30px}.task summary,.task[open] summary{grid-template-columns:auto minmax(0,1fr) 18px;gap:7px 11px;padding:15px}.task summary strong,.task[open] summary strong{grid-row:2;grid-column:1/4;font-size:16px}.task .id{grid-column:1;grid-row:1}.task .tag{grid-column:2;grid-row:1;justify-self:start;font-size:11px}.task .chev{grid-column:3;grid-row:1}.body{padding:0 16px 19px;font-size:15px}.body ol li{padding-left:25px}.tools .textbtn{font-size:12px}.tools .icon{display:none}.tools{margin-left:0}.evidence table,.evidence tbody,.evidence td,.evidence tr{display:block}.evidence thead{display:none}.evidence td{padding:4px 0;border:none}.evidence tr{padding:11px 0;border-bottom:1px solid var(--line)}.evidence td:first-child{font-weight:700}.evidence td:nth-child(2){color:var(--muted)}}
+@media print{@page{size:A4;margin:14mm}body{background:white;font-size:10pt;color:black}.shell,.printOnly{display:block}aside,.toolbar,.review,.steps,.top,.heroArt,.hero .tiles,.skip,#notice,#match,.foot,.chev,.buttonline,.noprint{display:none!important}.wrap,.body{padding:0;max-width:none}.hero{padding:0 0 12pt}.hero p{max-width:none}.hero h1{font-size:27pt}.section{margin:10pt 0}.task[open]{box-shadow:none}details.task{break-inside:avoid;page-break-inside:avoid;padding:8pt 0}.task summary,.task[open] summary{padding:0 0 5pt;grid-template-columns:35pt auto max-content}.task[open] summary strong{font-size:12pt}.task .body,.body p,.body ol li,.evidence p{font-size:9.5pt;max-width:none}.body ol li{padding-bottom:4pt}.body h4,.location,.info,.proof{margin:5pt 0;padding-block:3pt}.groupHead,h2,h3{break-after:avoid}.tag,.meta,.eyebrow{font-size:8pt}.evidence{font-size:10pt}.evidence tr,pre{break-inside:avoid}.evidence code,pre{font-size:8pt}.section.evidence{break-before:page}.task .id:after{content:""}}
+
+#content:focus{outline:none}
+@media(min-width:701px){.hero h1{max-width:56%;font-size:clamp(36px,4vw,66px)}.hero p{max-width:51%}.heroArt{width:46%;right:0}.hero .tiles{max-width:54%}}
+@media(min-width:941px) and (max-width:1100px){.hero h1{font-size:36px}.heroArt{width:44%}}
+@media(min-width:701px) and (max-width:940px){.hero h1{font-size:clamp(34px,5vw,43px)}}
+@media print{.hero h1,.hero p{max-width:100%}.hero h1{font-size:26pt}}
+
+html:not(.interactive) :is(#menu,#closeMenu,#print,#toolbar,#match,.navfoot,.foot,.heroArt){display:none!important}
+html:not(.interactive) .hero{padding-block:18px}
+html:not(.interactive) .hero h1{font-size:clamp(30px,4vw,44px);max-width:100%}
+html:not(.interactive) .hero .tiles,html:not(.interactive) .hero p{max-width:100%;margin-top:10px}
+html:not(.interactive) .nav,html:not(.interactive) .step,.dep{text-decoration:none}
+html:not(.interactive) .section{margin-top:12px}
+html:not(.interactive) .steps{margin-bottom:18px}
+article.task{background:white;border-top:1px solid var(--line);border-bottom:0;box-shadow:inset 3px 0 #d9662a;margin-bottom:16px;break-inside:avoid}
+.taskHeader{display:flex;align-items:baseline;gap:14px;padding:18px 20px 10px}
+.taskHeader .id{min-width:45px;color:var(--orange)}
+.taskHeader h3{font-size:19px;letter-spacing:-.02em;line-height:1.35}
+.taskHeader .tag{margin-left:auto}
+article.task:target{outline:2px solid var(--orange)}
+@media(max-width:700px){.taskHeader{flex-wrap:wrap;gap:6px;padding:14px 16px 8px}.taskHeader h3{order:3;flex:1 0 100%;font-size:17px}.taskHeader .tag{margin-left:4px}}
+@media screen{.hero{padding-block:22px}.hero .eyebrow{margin-bottom:7px}.hero p{margin-top:9px}.hero .tiles{margin-top:13px}.steps{margin-bottom:16px}#match{margin-bottom:15px}.toolbar{margin-bottom:9px}.top{min-height:58px}.hero h1{font-size:clamp(32px,3.6vw,54px)}.heroArt{max-height:220px}.section{margin-top:14px}.groupHead{margin-bottom:12px}}
+@media screen and (max-width:700px){.heroArt{display:none}.hero{padding-block:18px}.top{min-height:49px}.hero p{font-size:14px}.groupHead p{font-size:13px}.groupHead h2{font-size:20px}.steps{gap:4px}.step{font-size:11px}.hero .tiles{max-width:100%}}
+@media print{.taskHeader{padding:0 0 7pt}.taskHeader h3{font-size:12pt}.taskHeader .id{min-width:25pt}article.task{box-shadow:none;border-top:1px solid #bbb}}
+</style></head>
+<body><a class="skip" href="#content">Skip to the roadmap</a>
+<div class="shell"><div id="shade"></div>
+<aside id="side" aria-label="Roadmap navigation">
+<div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 112" role="img" aria-label="Anvil Peak">
+  <path fill="#ffb347" d="M10 49 44 17 53 24 67 4 109 49 89 49 67 24 50 49 32 49 42 34 26 49Z"/>
+  <path fill="#ffdd92" d="M67 4 89 25 96 20 120 49 105 49Z"/>
+  <path fill="#f08a24" d="M1 56H127V71H111Q91 71 91 85L108 98V106H33V98L51 85V76Q18 74 1 56Z"/>
+  <path fill="#ffcc70" d="M1 56H127V63H10Z"/>
+</svg><span>Forge3D <span>+ Studio</span></span><button id="closeMenu" aria-label="Close navigation" data-icon="close"></button></div>
+<nav id="links" aria-label="Sections"><a href="#A" class="nav"><span class="num">A</span>Baseline</a>
+<a href="#B" class="nav"><span class="num">B</span>Studio safeguards</a>
+<a href="#C" class="nav"><span class="num">C</span>Forge3D engine</a>
+<a href="#D" class="nav"><span class="num">D</span>Integration</a>
+<a href="#E" class="nav"><span class="num">E</span>Qualification</a>
+<a href="#F" class="nav"><span class="num">F</span>Release</a><a class="nav" href="#rev">Rev 3 checks</a><a class="nav" href="#evidence">Evidence &amp; tests</a></nav>
+<div class="navfoot"><div id="reviewTotal"></div><div class="meter"><i id="bar"></i></div><div id="storage">Review marks stay in this browser.</div><button id="saveReview" data-icon="down">Export review</button></div>
+</aside>
+<main id="content" tabindex="-1"><div class="wrap">
+<header class="top"><button id="menu" data-icon="menu" aria-label="Open navigation" aria-controls="side" aria-expanded="false"></button><strong>Engineering</strong><span>/</span><span id="bread">Delivery plan</span><span class="spacer"></span><time datetime="2026-12-07">07 Dec 2026</time><button class="action" id="print" data-icon="print" aria-label="Print complete roadmap">Print roadmap</button></header>
+<div class="hero" id="hero"><div class="eyebrow">Public release on hold</div><h1 id="heading">Release roadmap</h1><p id="intro">27 delivery tasks and 54 Studio checks. Each includes its definition of done and the evidence to retain.</p><svg class="heroArt" id="terrain" viewBox="0 0 540 275" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg><div class="tiles" id="tiles"><a href="#A01">Start with A01</a><a href="#rev">Rev 3 checks</a><a href="#evidence">Evidence and tests</a></div></div>
+<div class="steps" id="steps" aria-label="Delivery phases"><a class="step" href="#A"><span class="num">A</span>Baseline</a><a class="step" href="#B"><span class="num">B</span>Safeguards</a><a class="step" href="#C"><span class="num">C</span>Engine</a><a class="step" href="#D"><span class="num">D</span>Integration</a><a class="step" href="#E"><span class="num">E</span>Qualification</a><a class="step" href="#F"><span class="num">F</span>Release</a></div>
+<div class="toolbar" id="toolbar">
+<label class="lookup"><span data-icon="search"></span><input type="search" id="query" aria-label="Search tasks and acceptance criteria" placeholder="Search by task, file or test…" autocomplete="off"><kbd>/</kbd></label>
+<select id="owner" aria-label="Filter by owner"><option value="">All owners</option><option>Forge3D</option><option>Studio</option><option>Joint</option></select>
+<select id="status" aria-label="Filter historical status" hidden><option value="">All statuses</option><option>Done</option><option>Partial</option><option>Open</option><option>Conditional</option></select>
+<select id="reviewFilter" aria-label="Filter reviewed tasks"><option value="">All tasks</option><option value="no">Unreviewed</option><option value="yes">Reviewed</option></select>
+<div class="tools"><button id="expand" class="textbtn" data-icon="expand">Expand all</button></div>
+</div>
+<div id="match" class="tiny"><span id="count" aria-live="polite"></span><button hidden id="clear">Clear filters</button></div>
+<div id="list">
+<section class="section" id="A"><div class="groupHead"><span class="phaseNo">A</span><div><h2>Freeze the evidence</h2><p>Identify the exact binaries and reproduce all seven failures before changing a contract.</p></div><span class="meta">4 tasks</span></div>
+<article class="task" id="A01" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">A01</span><h3>Freeze both repositories and the candidate</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Git · Studio packaging provenance · wheel metadata</div><p>Create an immutable manifest for the exact Studio tree, tested control, incompatible public wheel and intended upstream base. Work from complete isolated snapshots. Preserve concurrent changes in the existing worktrees.</p>
+<div class="info"><span class="meta">Requires</span><span class="tiny">Start here · no prerequisite</span></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Record both HEADs, diff hashes, untracked build inputs, deleted paths, locks, LFS OIDs, runtime tarball, OS, GPU, driver, Python and native extension hashes.</li>
+<li>Recompute every entry from a second checkout or restored archive. Require zero unexpected changes. Compare the extracted shell with its manifest, including the NSIS marker.</li>
+<li>Deliberately change one source byte and replace a real LFS object with its pointer in a disposable copy. Both checks must fail before compilation. Revert only the disposable inputs.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">inputs.json · two tree digests · mismatch log</span></div></div>
+</article>
+<article class="task" id="A02" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">A02</span><h3>Prove which engine Studio actually loads</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">src-tauri/src/forge3d.rs · --engine-check · Python import paths</div><p>Use the same interpreter for each run. Vary only the selected engine package. Rebuild or recover the control from commit 98040910. A package version string cannot identify this build.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A01">A01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>For each lane record sys.executable, sys.prefix, sys.path, forge3d.__file__, extension path and SHA-256, distribution origin and adapter. Confirm actual imports lie under the selected root.</li>
+<li>Verify the control modules geometry.py, io.py, map_scene.py and terrain_params.py against the pin after newline normalization. Verify both public wheel hashes against the evidence table.</li>
+<li>Select a deliberately shadowed module, a missing explicit interpreter and a wrong native extension in disposable environments. Record each outcome. Reject any test lane that silently resolves a different engine.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">identities.json · module comparison · isolated import logs</span></div></div>
+</article>
+<article class="task" id="A03" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">A03</span><h3>Lock the seven failing cases and positive controls</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">tests/test_studio_mesh_composite.py · tests/test_studio_render_service.py · engine-audit/probe.py</div><p>Reproduce the original failure on the frozen Studio service before adding capability gates. Keep this unguarded baseline separate from future expected refusals. Use the exact seven node IDs in the evidence panel.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A02">A02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>On the reference RTX host require 7 passes on the control and 7 failures in the recorded categories on public 1.53.1. Require exactly seven collected per lane, zero skips and no collection errors. Investigate any deviation before assigning a cause.</li>
+<li>Render Swiss and Bryce at 320 × 240 on both lanes. Decode RGB, verify matching JSON request and dimensions, then retry the same paths. Require collision refusal and four unchanged file hashes per lane.</li>
+<li>Replay mesh omitted, IBL 1 and 0, depth only, denoise only and plate without vectors in isolated temporary roots. Keep native reports, pixel arrays, output inventories and post-run leftovers.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">paired JUnit XML · fixture hashes · control images · per-case diffs</span></div></div>
+</article>
+<article class="task" id="A04" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">A04</span><h3>Specify the renderer contract and failure policy</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Proposed shared conformance fixtures · renderer protocol · Studio job receipts</div><p>Agree a versioned contract before either team changes the boundary. Map every feature to an engine capability and to its required project inputs, output files, units and failure mode.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A03">A03</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Specify camera handedness and units, roll, vertical FOV, world scale, near/far, exposure, HDRI, IBL, projection, pixel origin, AOV dimensions, formats, invalid depth, color spaces, ownership and lifetime. Pin an example request, reply and error for every feature.</li>
+<li>Enumerate ordinary still, mesh, HDRI, non-default IBL, albedo, normal, depth, denoise, plate and keyed-frame cases. Expand implicit needs. A visible plate requires depth. Denoising needs the channels requested by Studio. OIDN availability alone is insufficient.</li>
+<li>Model unsupported, partial, cancelled, stale, malformed and failed replies. Require explicit errors for unavailable requested semantics, with zero final files before publication. Run both schema readers on identical valid and malformed fixtures with identical decisions.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">contract version · schema · capability matrix · golden requests and replies</span></div></div>
+</article>
+</section>
+<section class="section" id="B"><div class="groupHead"><span class="phaseNo">B</span><div><h2>Protect Studio exports</h2><p>Start after A04. Studio can prevent misleading output while the engine team works on phase C.</p></div><span class="meta">5 tasks</span></div>
+<article class="task" id="B01" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">B01</span><h3>Separate discovery from render readiness</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">src-tauri/src/forge3d.rs · bridge types · engine status UI</div><p>Extend engine discovery with per-feature evidence. Keep basic workflows reachable when safe. Treat unprobed capabilities as unknown. Bind results to interpreter, Python package, native module, driver and contract version.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A04">A04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Run a matrix of absent engine, global shadow, pinned control, public 1.49.0, public 1.53.1, missing OIDN and proposed wheel. Distinguish missing, incompatible, limited and verified. Show the selected path, build and reason in diagnostics.</li>
+<li>Check signature and value acceptance plus a tiny behavior probe where needed. A method name alone cannot approve IBL, frame access or a camera. A timeout, import failure or malformed response yields no positive claim.</li>
+<li>Change interpreter or extension bytes without changing the version. Invalidate old probe results and block stale render admission. A missing engine still permits project inspection and a useful recovery message.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">capabilities.json per lane · CLI exit codes · UI state captures</span></div></div>
+</article>
+<article class="task" id="B02" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">B02</span><h3>Reject unsupported work before rendering</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">src-tauri/src/commands.rs · render.rs::to_payload · src/state/renderQueue.ts</div><p>Derive requirements from the actual frozen request at native admission and again before dispatch. Share the decision across preview, menus, palette, stills and animation. Do not silently switch sky, camera or lighting.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#B01">B01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Exercise each capability alone, then mesh + plate + HDRI, plate with depth unchecked, denoise with all AOV toggles off and a hidden plate. Assert the exact required set and reason for every rejection.</li>
+<li>On public 1.53.1 deny only unverified requested features. Basic qualified terrain stills continue. A rejected final creates no queue success, temporary output, PNG, sidecar or changed project revision.</li>
+<li>Switch engines between enqueue and dispatch. Reject stale admission or rerun all checks against the new identity. A crafted IPC request cannot bypass the guard. Verify accessible remediation and an indexed receipt.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">admission matrix · native negative tests · queue traces · directory diffs</span></div></div>
+</article>
+<article class="task" id="B03" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">B03</span><h3>Stop successful exports with missing meshes</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">studio_render.py::_composite_meshes · render.rs::RenderFrame · commands.rs::scene_meshes · bridge and job UI</div><p>Carry requested object IDs, rendered IDs and structured skip reasons across Python, Rust and TypeScript. Distinguish an intentional exclusion from an unsupported asset, failed import or missed draw.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A04">A04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Test one valid GLB, two valid plus one broken, unsupported node, missing file, rejected camera, empty mask and no meshes. Every requested ID gets exactly one disposition. No duplicate or unknown ID is accepted.</li>
+<li>Inject a missing or malformed mesh report when a mesh is requested. Require a failed final before publication. A preview that omits required content carries a persistent visible warning naming affected objects. Zero-mesh scenes still work.</li>
+<li>Keep the existing node-scoped service test explicit about the skip. At the final boundary require an error for an unfulfilled requested subject. Assert the PNG, JSON, queue completion and command history cannot falsely report success.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">typed reply fixtures · native and UI assertions · output inventory</span></div></div>
+</article>
+<article class="task" id="B04" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">B04</span><h3>Contain temporary render products</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">src-tauri/src/studio_render.py::_mapscene_still and render · per-request temporary directory</div><p>Put transient beauty PNG, engine EXRs, temporary masks and baked overlays under a unique owned request directory. Keep shared assets, user files and intended exports outside it. Close readers before cleanup on Windows.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A04">A04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Run depth, denoise, plate and combined outputs for 20 cycles on each available engine. Compare directory inventories before and after success, feature failure, throw after EXR creation and cancellation. Require zero new abandoned files after normal teardown.</li>
+<li>Start two requests with identical basenames in different directories. Cancel one while the other writes. The successful one must stay byte-identical to its control. A sentinel file with a similar name must survive.</li>
+<li>Kill a disposable child mid-write. On restart only proven abandoned owned directories may be reclaimed. Check active leases and reject redirected paths. Preserve unrelated files and log any cleanup failure.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">before and after inventories · cancellation log · restart test</span></div></div>
+</article>
+<article class="task" id="B05" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">B05</span><h3>Make publication match the render receipt</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">commands.rs::OutputManifest, publish_with, render_still, render_animation_frame · renderQueue.ts</div><p>Compute the exact file set from the frozen request. Verify the produced data and mesh report before publishing. Bind the receipt to session, job, revision, sequence, frame number and engine identity.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#B02">B02</a> <a class="dep" href="#B03">B03</a> <a class="dep" href="#B04">B04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Enumerate beauty, JSON, _albedo.png, _normal.png, _depth.png and _plate.png as applicable. Validate signatures, dimensions, channel encodings and sidecar identity. Reject missing, extra, duplicate, symlinked and malformed files before publication.</li>
+<li>Inject collisions and I/O errors at each publication index, including a later sequence frame. Return exactly the already published paths, preserve their hashes, and never delete or replace a pre-existing path. No incomplete job enters Completed.</li>
+<li>Race cancel, replacement, parent junction swap and retry. Revalidate identity at commit. Same bounded request key admits one job. New manual runs get new IDs. No stale job writes a different revision.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">manifest test matrix · filesystem hashes · structured failure receipts</span></div></div>
+</article>
+</section>
+<section class="section" id="C"><div class="groupHead"><span class="phaseNo">C</span><div><h2>Restore the engine contracts</h2><p>Start after A04 in parallel with B. C02 through C06 can proceed independently after the upstream audit.</p></div><span class="meta">7 tasks</span></div>
+<article class="task" id="C01" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C01</span><h3>Isolate the upstream changes</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">Engine Git history · python/forge3d · native bindings · feature tests</div><p>Start from a recorded supported upstream commit. Compare each required contract with the Studio pin and the release tag. Port only missing behavior. Keep unrelated development history out of the patch.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#A04">A04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Produce a per-symbol table with pin, upstream, caller and required observable behavior. Identify the actual native source owning each binding by search in the selected checkout. Record paths and commit IDs.</li>
+<li>For every changed contract, add an engine-level failing test on the clean upstream base or provide evidence that the behavior already passes. Preserve existing signatures and default behavior where compatible.</li>
+<li>Run upstream baseline suites and record existing failures, features, compiler, Python ABI and GPU adapter. Each planned patch has a distinct test target and a reversible commit boundary.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">symbol map · baseline CI report · failing tests by contract</span></div></div>
+</article>
+<article class="task" id="C02" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C02</span><h3>Restore caller-controlled mesh projection</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">python/forge3d/geometry.py::instance_mesh_gpu_render · geometry_instance_mesh_gpu_render_py · native camera uniforms</div><p>Support a validated optional camera through to the native pass. Use the same eye, target, up, aspect, near/far and vertical FOV conventions as the agreed orbit payload. Preserve the omitted-camera behavior.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#C01">C01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Use the serialized 256 × 256 Fuji mesh fixture. Require one rendered mesh, more than 20 pixels with summed RGB difference above 8, and centroid error ≤7 px on each axis against the independent projection. Removing the mesh restores the baseline exactly.</li>
+<li>At 40° and 70° the off-axis mesh stays on the same side of x=128. Its 40° horizontal offset exceeds the 70° offset by more than 4 px. Test rectangular output and explicit null at the Studio boundary with the 45° fallback.</li>
+<li>Reject nonfinite or degenerate vectors, zero aspect, invalid FOV and near ≥ far before drawing. The old no-camera call still passes its control. Include native tests for matrix layout and project scale.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">camera validation tests · projected and observed CSV · RGB diffs</span></div></div>
+</article>
+<article class="task" id="C03" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C03</span><h3>Restore deterministic HDR fixture writing</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">python/forge3d/io.py::write_hdr · Radiance encoding tests</div><p>Expose the pinned public writer or a backward-compatible wrapper. Keep the writer test separate from environment backdrop support. Resolve the exact byte layout with the Studio fixture.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#C01">C01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Write the 2 × 2 float32 fixture with RGB [180,190,205]/256. Require #?RADIANCE, FORMAT=32-bit_rle_rgbe, a blank line and -Y 2 +X 2, each LF-terminated, followed by [180,190,205,128] repeated four times.</li>
+<li>Compare complete bytes with the existing canonical fixture. Decode black and a high-dynamic-range ramp with an independent reader. Bound error to the documented RGBE quantization step per channel.</li>
+<li>Reject invalid shapes and nonfinite samples before touching an existing destination. Verify the symbol imports from the built wheel in a clean interpreter.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">canonical HDR · byte digest · round-trip and import tests</span></div></div>
+</article>
+<article class="task" id="C04" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C04</span><h3>Render an HDRI as the background</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">python/forge3d/terrain_params.py::SkySettings · map_scene.py · native sky sampling</div><p>Accept model hdri through validation, recipe lowering and the actual renderer. Bind the project environment with the world orientation used for lighting. Keep background exposure separate from illumination intensity.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#C01">C01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Use the pinned asymmetric environment and a marked cardinal-direction fixture. At four 90° yaw steps verify landmark order and screen position within the frozen projection tolerance. Repeat with sky disabled and no environment.</li>
+<li>Studio background intensity 0.7 must yield sky_exposure 0.7 even when analytic exposure is 0.9 and turbidity is 8. Require aerial perspective off and the ordinary turbidity default 2.0. Varying analytic-only values leaves the HDRI result unchanged.</li>
+<li>Hold IBL constant and change background exposure. Check sky-only samples respond, with terrain staying inside the predeclared tolerance. Missing or invalid HDRI gives an actionable error. Regress all four analytic models with their prerequisites.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">settings round trip · cardinal captures · sky and terrain mask statistics</span></div></div>
+</article>
+<article class="task" id="C05" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C05</span><h3>Respect IBL intensity across cache reuse</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">map_scene.py::_terrain_resources_for_recipe · _TerrainRenderResources.env_maps · IBL.from_hdr</div><p>Pass the requested intensity to environment creation. Include normalized intensity and HDR content identity in reuse. Recheck any cache of final frames. Keep the default 1.0 and preserve explicit zero.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#C01">C01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>On the existing 512 × 512 Fuji request alternate 1 → 0 → 1, then 0 → 1 → 0 in the same context. Require more than 1,000 pixels with summed absolute RGB difference above 8 for each toggle. Repeated endpoints match their fresh-process references within the locked tolerance.</li>
+<li>Log actual constructor intensity, resource reuse and cache keys. Equal content and intensity may reuse. A different intensity or different bytes at the same path, size and timestamp must invalidate. Negative and nonfinite inputs fail consistently.</li>
+<li>Verify background intensity stays unchanged. Compare cold and reused renders and check bounded cache eviction. No test-only override may be present in production or qualification runs.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">pixel counts · warm and cold comparisons · resource traces</span></div></div>
+</article>
+<article class="task" id="C06" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C06</span><h3>Expose a frame and its exact projection</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">python/forge3d/map_scene.py::MapScene.render · native AOV result · terrain projection</div><p>Provide a documented per-render result containing the requested buffers and resolved terrain projection, or a versioned equivalent with a lifetime guarantee. Preserve existing file exports and existing return-value callers.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#C01">C01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Exercise each of depth, normal and albedo, every pair, the triple and none. Check dimensions, dtype, stride, orientation, coordinate convention, channel order, color space, finite valid samples and the declared background sentinel. A missing requested plane fails explicitly.</li>
+<li>Compare each buffer to the native pass that produced its beauty. Check foreground/background boundaries and projected landmarks on non-square frames, crop and roll. Verify projection is available for overlays even without AOV export.</li>
+<li>Render A then B at different sizes, inject failure C and retry D. A remains valid until its documented release, B never inherits A, and C cannot report a stale frame. Check parallel scenes, explicit disposal, bounded retention and file-only compatibility.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">result type docs · eight-combination matrix · lifetime and projection tests</span></div></div>
+</article>
+<article class="task" id="C07" data-owner="Forge3D" data-status="">
+<header class="taskHeader"><span class="id">C07</span><h3>Build and qualify the candidate wheel</h3><span class="tag">Forge3D</span></header>
+<div class="body"><div class="location">Engine build configuration · native extension · Windows x64 wheel · isolated conformance CI</div><p>Build a uniquely identifiable candidate including the Python wrappers and native implementation from the same tree. Keep the original pin as a rollback artifact. Do not publish during this step.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#C02">C02</a> <a class="dep" href="#C03">C03</a> <a class="dep" href="#C04">C04</a> <a class="dep" href="#C05">C05</a> <a class="dep" href="#C06">C06</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Record commit, features, lockfiles, compiler, wheel tag, Python ABI, wheel SHA-256 and native SHA-256. Install into a fresh environment without a source checkout on the import path. Verify the actual imported files and wheel RECORD entries.</li>
+<li>Run upstream regression tests and the contract fixtures against the installed artifact. Require all mandatory GPU and wheel tests to execute without skips or unexpected failures. Confirm legacy no-camera, analytic sky, file-only exports and default lighting still pass.</li>
+<li>Substitute a mismatched extension in a disposable environment and prove rejection. Reinstall the exact control and recover its recorded behavior. Archive both environments or reproducible build inputs.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">wheel and digest · installed ABI report · conformance results · rollback proof</span></div></div>
+</article>
+</section>
+<section class="section" id="D"><div class="groupHead"><span class="phaseNo">D</span><div><h2>Connect the tested wheel</h2><p>Merge the two workstreams only after B05 and C07 pass. Exercise both adapters before packaging.</p></div><span class="meta">4 tasks</span></div>
+<article class="task" id="D01" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">D01</span><h3>Bind the tested wheel to Studio</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">src-tauri/src/forge3d.rs · studio_render.py · CI and dependency setup</div><p>Introduce one versioned adapter for the pinned control and new engine. Select by verified capability and behavior, with an explicit limited profile for public 1.53.1. Freeze identity for the lifetime of every job.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#B05">B05</a> <a class="dep" href="#C07">C07</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Confirm the wheel digest and imported native extension against C07 before enabling the candidate. Check explicit interpreter, system fallback, missing optional viewer, absent OIDN and shadowed package. Reject falsely compatible candidates.</li>
+<li>Run contract fixtures through both supported adapters. No private-symbol fallback may be invoked for an unrecognized build. A changed executable or environment invalidates probe and service state before the next admission.</li>
+<li>Upgrade and roll back in fresh profiles. Existing saves, asset references, history and requested quality settings must be identical. Never install or switch engines silently.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">adapter matrix · resolved paths · environment locks · before and after project hashes</span></div></div>
+</article>
+<article class="task" id="D02" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">D02</span><h3>Connect mesh, environment and lighting semantics</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">studio_render.py::sky_settings, _composite_meshes and _mapscene_still · orbit_for_meshes · Rust MeshHandoff</div><p>Pass the validated camera and material inputs through the adapter. Keep vertical FOV, transformed positions, exposure, radiance and background intensity distinct. Preserve the structured mesh result through the shell.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#D01">D01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Pass all three mesh cases plus the node-scoped skip case. Repeat with two objects, a transformed parent and a hidden subject. Assert rendered IDs, placement, explicit null FOV, omitted FOV and honest final failure when required content is missing.</li>
+<li>Verify analytic sky, environment with sky off, HDRI with built-in and custom illumination, IBL 1 → 0 → 1 and a changed HDR file at the same path. Compare pixels with the contract masks and retain the C05 threshold.</li>
+<li>Run preview, still, saved/reopened scene and one keyed frame. Verify the same intended pose and lighting values reach the engine each time. Ensure a newly loaded older engine cannot inherit positive capability flags.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">payload captures · GLB projections · lighting ablations · queue receipts</span></div></div>
+</article>
+<article class="task" id="D03" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">D03</span><h3>Consume aligned buffers without hidden fallbacks</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">studio_render.py::render · _mapscene_still · prepare_cartography · OIDN · output staging</div><p>Read the result that produced the current beauty. Validate projection, plane presence and metadata before compositing or publishing. Handle file-only engines through explicit refusal for unsupported advanced semantics.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#D01">D01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Repeat the eight AOV combinations, then denoise alone, plate alone, plate + denoise and roll. Check aligned PNG dimensions and expected names, depth orientation, valid foreground and background, correct rolled resampling and no undeclared files.</li>
+<li>Verify OIDN receives linearized beauty and the correct current-frame albedo and normals. Simulate no OIDN, corrupt normal, missing depth, mismatched dimensions, missing projection and cancelled render. Require exact error codes, no false success and no orphan output.</li>
+<li>Run a visible plate without vectors, hidden plate, vector without plate and Luxembourg legend. Verify every legend swatch against the evidence panel. Inspect staged JSON, produced file list and final publication separately.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">AOV bitmap matrix · plane metadata · OIDN traces · legend crops and failure receipts</span></div></div>
+</article>
+<article class="task" id="D04" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">D04</span><h3>Prove service reuse, cancellation and recovery</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">src-tauri/src/render.rs · commands.rs::render_policy · src/state/renderQueue.ts · studio_render.py</div><p>Exercise the integrated adapter under simultaneous requests, generation changes and partial publication. Check both sides of the Rust admission lock and the Python child process boundary.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#D02">D02</a> <a class="dep" href="#D03">D03</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Queue a preview, still and sequence. Race idle expiry at 30 seconds, manual Hibernate, tier switch, mode change, cancellation and project replacement before admission, after acceptance and during publication. Record each boundary with deterministic barriers.</li>
+<li>Require one child per active service owner, no interrupted unrelated work, no stale frame or receipt, safe busy replies and no new writes after cancellation acknowledgement. Already published outputs must appear in the receipt and survive.</li>
+<li>Inject a child crash at each boundary. Restart under a fresh generation. Verify the old reservation clears, the retry policy holds and the recovered project matches the saved or autosaved snapshot. Recheck scratch cleanup on Windows.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">event trace by session and generation · process inventory · cancellation and recovery tests</span></div></div>
+</article>
+</section>
+<section class="section" id="E"><div class="groupHead"><span class="phaseNo">E</span><div><h2>Qualify the actual products</h2><p>E03 and E04 can run together after extraction. Test the selected engine, app and host as one combination.</p></div><span class="meta">5 tasks</span></div>
+<article class="task" id="E01" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">E01</span><h3>Pass the complete compatibility matrix</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Python suites · Rust core and shell · npm test · production frontend · workflow configuration</div><p>Use the commands in the evidence panel and a real supported adapter. Run the exact candidate and control in clean, separately identified environments. Retain original negative controls outside the positive test count.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#D04">D04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>For each supported target require seven of seven named cases, the complete registered suites and opt-in GPU tests, including the native new-settings pixel check. Capture collected IDs, versions, skipped, failed and exit code. No deleted assertions or skipped mandatory cases.</li>
+<li>On historical public wheels verify explicit capability refusals and supported basic exports. Keep the original unguarded seven-failure reproduction on the frozen historical code. Do not require new code to reproduce unsafe behavior.</li>
+<li>Run upstream engine tests and Studio format, lint, transaction stress, UI, viewport and shell suites. Compare with the recorded inventory and explain every changed test ID. Any unexplained loss of coverage blocks promotion.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">per-lane results · machine and wheel manifests · test inventory diff</span></div></div>
+</article>
+<article class="task" id="E02" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">E02</span><h3>Inspect both actual Windows payloads</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">scripts/package-windows.mjs · Tauri Windows and Offline configs · NSIS archives</div><p>Build both named packages from one isolated tested frontend and shell. Use verified dependencies and record all hashes before delivery. Verify actual archive entries independently of the generated script.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#E01">E01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Standard must use downloadBootstrapper with no terrain payload and no embedded WebView installer. Offline must carry the verified Microsoft x64 runtime and exactly eight pinned starter files totaling 316,003,299 bytes for this dataset revision.</li>
+<li>Compare both extracted shells byte for byte including the NSIS marker. Verify every frontend file, icon group, uninstaller, runtime signature and data hash. Inject an LFS pointer, altered cached WebView installer and a stale frontend. Each must stop packaging or verification.</li>
+<li>In each extracted app confirm actual engine identity, Empty without internet, expected missing-engine guidance and all five starter paths. Test fresh Standard downloads, shared DEM reuse, corrupt transfer rejection and offline restart. Downloads must never replace an open project.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">archive member inventory · extracted shell hashes · signed runtime verification · desktop logs</span></div></div>
+</article>
+<article class="task" id="E03" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">E03</span><h3>Verify end-to-end image and viewport parity</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Packaged Standard and Offline · WebGPU and Compatibility · native renderer · scripts/vp30-33 and vp35/36</div><p>Replay the same saved scenes, pose, assets, light and resolution across backends, profiles and editions. Keep @forge3d/web at d0569a15-vp26-studio for this comparison. A web change needs an independently minimized viewport failure.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#E02">E02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Run A/B/C, Swiss, Bryce, Fuji GLB, asymmetric HDRI and Luxembourg legend. For each applicable case compare High and Eco on WebGPU and Compatibility for preview, still and two distinct keyed frames. Check IDs, pose, registration, occlusion and all expected files.</li>
+<li>Compare native deterministic outputs bytewise when inputs match. For temporal and cross-renderer images use predeclared masks, landmarks and tolerances. Keep lower-resolution previews separate. Require zero wrong object commits and no higher error than the accepted baseline.</li>
+<li>Rerun VP-30 and VP-32 compositor capture, VP-33 imagery readiness, full VP-35/36 and affected earlier procedures. Resolve each timeout or reproduce a specific infrastructure failure before retry. A timeout is missing evidence. Recheck A/B protection, C saves and staging traces.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">comparison matrix · images and masks · VP results · timed-out lane disposition</span></div></div>
+</article>
+<article class="task" id="E04" data-owner="Studio" data-status="">
+<header class="taskHeader"><span class="id">E04</span><h3>Exercise installed applications on clean Windows</h3><span class="tag">Studio</span></header>
+<div class="body"><div class="location">Disposable Windows x64 snapshots · Standard and Offline · upgrade and recovery lanes</div><p>Separate clean installations from extraction tests. Prepare clean machines with and without WebView2. Include the control, proposed engine, unsupported wheel and absent interpreter states. Use fresh cache and recovery fixtures.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#E02">E02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>With WebView2 absent verify online Standard installs it and blocked Standard fails clearly without corrupting a prior install. With WebView2 present verify offline Empty. Offline must install and open all local starters without a network request for data or runtime.</li>
+<li>Exercise first install, in-place upgrade from the previous supported version, each edition switch, repair, uninstall, reinstall and rollback. At every transition reopen fixtures and verify project, recovery, protected original and referenced data hashes.</li>
+<li>Test missing system curl, blocked GitHub, timeout, bad digest, true disk-full, cancellation and concurrent users. Require exact retry size, no published corrupt data, no credential leakage and no app claiming full readiness with an unsupported engine.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">VM snapshot IDs · installer logs · network trace · filesystem and recovery comparisons</span></div></div>
+</article>
+<article class="task" id="E05" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">E05</span><h3>Measure performance, accessibility and support scope</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Real hardware · selected reference scenes · installed assistive technology · VP qualification</div><p>Freeze the support list, host-specific limits and measured scopes before collecting samples. Keep distinct hardware claims separate from a working RTX test. Missing historical baselines bar improvement claims.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#E03">E03</a> <a class="dep" href="#E04">E04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>On the RTX reference and each claimed device record driver, available RAM, power, scale and thermal state. Test actual 4 GB and 8 GB shared-memory hosts and Intel-only telemetry before expanding support. Warm up, then collect five 30-second runs per scene, mode and motion plus ten cold and ten warm starts.</li>
+<li>Calculate nearest-rank p95 for warm in-memory acknowledgements ≤50 ms and designated active Eco frame intervals ≤33.3 ms. Report counts, median, worst, drops, idle wakes, process private bytes and GPU allocations. Compare measured peaks to predeclared ceilings. Withhold each failed or unmeasured claim.</li>
+<li>Test DPR 1, 1.25, 1.5 and 2, monitor changes, keyboard, screen reader, zoom, recovery and large text at 1024 × 640, 1440 × 900 and 1920 × 1080. Require zero lost actions, inaccessible errors or incorrect picks. Check contrast at 4.5:1 text and 3:1 essential indicators.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">raw traces · statistics script · host inventory · reader transcript · support exceptions</span></div></div>
+</article>
+</section>
+<section class="section" id="F"><div class="groupHead"><span class="phaseNo">F</span><div><h2>Make the release decision</h2><p>Reconcile the Rev 3 ledger, prove rollback and identify the exact artifacts that may ship.</p></div><span class="meta">2 tasks</span></div>
+<article class="task" id="F01" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">F01</span><h3>Reconcile the Studio release ledger</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Rev 3 checks in this file · Studio task evidence · release qualification report</div><p>Reconcile all inherited requirements against the current candidate. Run independent Studio work in parallel after A01. This checkpoint collects evidence, it does not delay starting that work.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#E05">E05</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>For a full Rev 3 release, record a disposition for every inherited ID and satisfy all applicable pre-signing checks on the exact candidate. Reserve final signatures, rollback rehearsal and release authority in W.4 and 6.8 for F02. Revalidate earlier Done rows. Flag any old result whose binaries, engine, runtime or host changed.</li>
+<li>For each Conditional row prove the default remains off and its fallback works. Enabling it requires its own prerequisite and tests. Explicitly document unsupported claims. No optional feature or reduced support scope may silently erase a required test.</li>
+<li>Distinguish engine convergence from a complete Studio release. Record all blocked rows, unresolved access-denied errors, missing hardware, unsigned builds and external approvals. Only the named F02 checks may remain at this handoff. Missing required evidence blocks promotion.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">signed-off scope matrix · all inherited IDs · evidence and exception register</span></div></div>
+</article>
+<article class="task" id="F02" data-owner="Joint" data-status="">
+<header class="taskHeader"><span class="id">F02</span><h3>Rehearse rollback and approve exact artifacts</h3><span class="tag">Joint</span></header>
+<div class="body"><div class="location">Distribution owner · release manifest · previous qualified binary and wheel · signing workstation</div><p>Keep the working control available privately. Verify licensing, hosting, distribution scope and rollback before releasing either product. Treat upstream wheel and Studio installer promotion as distinct decisions.</p>
+<div class="info"><span class="meta">Requires</span><a class="dep" href="#F01">F01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Restore the previous qualified Studio and engine on a disposable upgraded profile. Open, edit, render, save a copy, recover after crash and compare fixture hashes. Any irreversible schema or recovery loss blocks release.</li>
+<li>Confirm rights for starter data, binaries and dependencies, approved version and signer. Build final wheel once, verify identical tested contents, sign required Windows payloads and validate chain and timestamp. Re-extract, recompute hashes and rerun critical installation and render checks on the exact deliverables.</li>
+<li>Close W.4 and 6.8 and confirm zero unmet applicable checks. Require a named decision for each product with tested hashes, limitations, rollback trigger and owner. Changed bytes invalidate affected tests. No public upload or automatic engine change follows from this document.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">release manifest · signature verification · rollback transcript · separate go or hold decisions</span></div></div>
+</article>
+</section>
+<h2 id="rev">Rev 3 checks</h2><p>These 54 historical assessments need to be rechecked on the next candidate.</p><section class="section" id="R0"><div class="groupHead"><span class="phaseNo">§0</span><div><h2>Project integrity</h2><p>Freeze the starting point and prove rollback and replacement semantics.</p></div><span class="meta">4 tasks</span></div>
+<article class="task" id="0.1" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">0.1</span><h3>Continuation baseline</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   0.1</div><h4 class="eyebrow">Recorded position</h4><p>exact continuation baseline archived with 412 path inputs, 192 matching handoff entries, seven intentional absences and seven verified Git LFS objects. Manifest · Host inventory. Original pre-Rev 3 inputs and matched performance traces are unavailable.</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#A01">A01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Freeze the exact pre-change sources, diff, locks, runtimes, display, power, adapters, executable and scenes. Replay on each candidate host with identical inputs and retain raw before/after traces. Identify irrecoverable baseline gaps.</li>
+<li>Archive hashes before the first edit. Rebuild a second directory and diff every input, including intentional deletions. Record the missing original baseline and limit comparisons to the frozen continuation.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/0.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="0.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">0.2</span><h3>Batch rollback</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   0.2</div><h4 class="eyebrow">Recorded position</h4><p>wrong-kind DEM and invalid settings regressions pass after staged validation and canonical redo replay. Continuation and candidate builds have 15 debug clone samples and 10 grouped commits on the 10,000-object fixture. Complete history coverage remains. Evidence · Sample summary</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.1">0.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Inject failure at every position including invalid settings, clean, dirty and redo states through public batch, editor and session. Compare every field in §0, verify inverse and canonical redo by replay, UUIDs, terrain, selection and history limits. Measure clone time and memory on the largest fixture.</li>
+<li>Inject invalid children at indices 0, 1 and 2 in flat and nested groups with clean, dirty and redo history. Compare serialized project, UUIDs, selection, path, dirty flag, session, snapshot and terrain counters, undo and redo before and after.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/0.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="0.3" data-owner="Studio" data-status="Done">
+<header class="taskHeader"><span class="id">0.3</span><h3>Session sequencing</h3><span class="tag">Done</span></header>
+<div class="body"><div class="location">Rev 3   /   0.3</div><h4 class="eyebrow">Recorded position</h4><p>native race test admits exactly one matching group. The empty group and stale competitor preserve state. Duplicate and relink round-trip with one revision and one undo entry. The existing CI shell suite runs the test. Replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.2">0.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Race stale, empty, concurrent and successful groups. Reject stale and empty groups without change. Require one revision and one undo record on success, including duplicate and relink. Automate in CI.</li>
+<li>Release two matching expected-sequence calls together. Exactly one commits, one reports stale, history gains one entry. A rejected empty group changes zero fields.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/0.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="0.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">0.4</span><h3>Replacement and recovery</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   0.4</div><h4 class="eyebrow">Recorded position</h4><p>all four native replacements require a decision when dirty. Candidate validation precedes Save. Native tests cover failed open/save, stale decisions and reopening the just-saved file. Full UI route matrix and recovery races remain. Evidence</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.3">0.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Test every replacement route with missing dependencies, invalid seed, failing save, concurrent edit and pruned or null autosave. Preserve project, path and recovery on rejection. Replace once after a valid decision bound to the current session, action and sequence.</li>
+<li>For new, open, restore and starter, run cancel, save failure, invalid seed and edit-during-decision. Compare live state and recovery directory hashes. Require exactly one swap only after revalidation.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/0.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="R1"><div class="groupHead"><span class="phaseNo">§1</span><div><h2>Commands and file safety</h2><p>Verify each operation independently against both successful and failed transactions.</p></div><span class="meta">14 tasks</span></div>
+<article class="task" id="1.1" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.1</span><h3>Command grammar and grants</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.1</div><h4 class="eyebrow">Recorded position</h4><p>typed parser now checks scoped command IDs across the full input and rejects Windows device aliases. Tests cover UTF-8 and step limits, quoting and UNC denial. Full registry metadata remains. Evidence</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.1">0.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Declare grammar, aliases, capability, ranges, units, effects and results for every registered entry. Derive help and completion. Exercise all §1 quoting, byte and step boundaries, invalid values, ambiguity, and permissions before any effect. Parse path text safely and reject UNC for this local release.</li>
+<li>Test 8,192 versus 8,193 UTF-8 bytes, 32 versus 33 steps, doubled quotes, Unicode, quoted semicolons, drive roots, UNC, device names, NaN and ambiguous names. A forbidden final step yields zero executed steps.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.2</span><h3>Lifecycle commands</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.2</div><h4 class="eyebrow">Recorded position</h4><p>new, open, save, close, five terrain IDs and Empty</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.4">0.4</a> <a class="dep" href="#1.1">1.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify all routes including missing assets, dirty Save/Discard/Cancel, failed save and cancellation. Drain history, rebind after each barrier and deny stale decisions. Keep native pickers, protected copies and explicit path requirements. Never download implicitly.</li>
+<li>Create all five presets and Empty by menu and command. On each dirty replacement exercise all three decisions, including a stale confirmation. Inspect file writes, return status and active session ID.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.3" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.3</span><h3>Grouped edits</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.3</div><h4 class="eyebrow">Recorded position</h4><p>preset, sun, zscale, mode, exposure, size, shadows, fog, water, clouds</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.3">0.3</a> <a class="dep" href="#1.1">1.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Exercise every alias, target, boundary, unsupported capability and cross-setting dependency against the evolving project. One undo for adjacent edits. Verify undo/redo equivalence, reject mixed atomic input before execution and keep normal barrier order.</li>
+<li>Exercise declared minima, maxima and nearest invalid values per verb. Run preset, zscale, sun and mode together. Require one revision and one undo. Insert camera motion between edits and require two ordered model groups.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.4</span><h3>Navigation and barriers</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.4</div><h4 class="eyebrow">Recorded position</h4><p>cam, tab, perf, undo, redo, render and hibernate</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.2">1.2</a> <a class="dep" href="#1.3">1.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Match effective state after each barrier across menu, shortcut and palette. Fail unsupported operations with a reason. Verify default output paths, busy, cancellation and timeout. Never merge across navigation.</li>
+<li>Read the native snapshot after each step. Test absent geometry, ownership conflicts, busy service and failed output. Require one terminal disposition per step and zero effects after first failure.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.5" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.5</span><h3>Receipts and errors</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.5</div><h4 class="eyebrow">Recorded position</h4><p>detailed native rejection maps batch children back to the original step. Rejected receipts refresh native state. Confirmation and packaged replay coverage remain. Mapping test</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.4">1.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Emit the full versioned §1 receipt on every path including confirmation, skips and partial output. Assert exact child index when known, otherwise name the group. Display one-based step numbers. Reconcile caught exceptions and null responses with actual authoritative state.</li>
+<li>Force failure at each position before and after a lifecycle barrier. Check zero-based failed index, one-based UI label, request ID, session, revision, sequence, committed groups, job ID where applicable and skipped tail.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.5/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.6" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.6</span><h3>Render admission</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.6</div><h4 class="eyebrow">Recorded position</h4><p>a failed enqueue preserves all existing retry keys. Same-key, live pressure, eviction and fresh-process behavior pass pure queue tests. Terminal and race matrix remain. Replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.5">1.5</a> <a class="dep" href="#B05">B05</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Freeze revision, pose and settings or reject stale work. Verify each job transition, files and cancellation. Same session/request/step/sequence/path admits once. Test simultaneous retries, live job protection, 256-entry eviction, new requests and restart boundaries.</li>
+<li>Submit matching requests concurrently, then change sequence, path and step separately. Fill 256 entries, attempt overflow while all are live, finish one and retry. Assert no live eviction or duplicate admitted job.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.6/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.7" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.7</span><h3>File identity</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.7</div><h4 class="eyebrow">Recorded position</h4><p>native path checks and protected file identity deny device paths and hard-link aliases, including an original renamed after open. Exclusive Save As checks source identity before generic collisions. All five core terrain protection tests passed. Packaged Save As replay and the parent-swap and volume matrix remain. Renamed alias before · Collision before · Core protection suite</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.4">0.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Prove native final-identity and commit-time checks against case variants, aliases, links, junctions, parent swaps, traversal, device and network paths, Save As and relink. Check original hashes. Keep unattended paths denied without scoped grants.</li>
+<li>Replace a parent between authorization and publication. Repeat with hard links, junctions, symlinks, case aliases and an original renamed after open. No protected byte may change. Verify hashes outside the operation.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.7/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.8" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.8</span><h3>Atomic output publication</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.8</div><h4 class="eyebrow">Recorded position</h4><p>all stills use staging with a required sidecar. Structured partial publications preserve and display each written path, including earlier sequence frames. Full disk, volume and cancellation matrix remains. Queue replay · Native slice</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.7">1.7</a> <a class="dep" href="#B05">B05</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Check project, PNG, JSON, AOVs and all sequence destinations together. Race competing writers, disk-full, no permission, absent sidecars, cancellation and unsupported volumes. Publish safely, report every durable partial file, preserve existing hashes and clean owned temporary files only. Deny overwrites without separate exact approval.</li>
+<li>Use each output as the colliding member and force a write failure at each position. Compare path sets, hashes, partial receipt and remaining owned files against the expected committed prefix.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.8/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.9" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.9</span><h3>Asset imports</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.9</div><h4 class="eyebrow">Recorded position</h4><p>DEM, glTF, HDRI and material paths now dispatch through the existing import actions with type-specific checks and snapshot guards. Packaged format and undo cases remain. Registry replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.3">1.3</a> <a class="dep" href="#1.7">1.7</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Register each format through the typed operation used by its existing UI. Test authorized valid import, missing and malformed assets, unsupported format, undo and failure without side effects.</li>
+<li>For DEM, glTF, HDRI and material import one supported, missing, malformed and unauthorized item by both routes. Compare model and asset identity, history delta and file hashes. Undo successful imports once.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.9/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.10" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.10</span><h3>Relinking and dataset references</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.10</div><h4 class="eyebrow">Recorded position</h4><p>relink resolves exact IDs or unique names. Dataset references use locally available engine catalog entries. Packaged stale, malformed and persisted-reference matrix remains. Registry replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.9">1.9</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Resolve stable targets, validate type, path and integrity, preserve protected sources and test missing, ambiguous and stale references through save, reopen and undo.</li>
+<li>Use exact IDs, ambiguous duplicate names, stale IDs and unavailable catalog entries. Relink and round-trip a save. Verify every asset reference and the original source digest.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.10/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.11" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.11</span><h3>Layer construction</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.11</div><h4 class="eyebrow">Recorded position</h4><p>six layer constructors dispatch to shared layer actions. Registry tests cover format restrictions and invalid inputs. Render parity and round trips per layer remain. Registry replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.9">1.9</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>For each type verify constructor, required data, layering, render parity, round trip and one undo. Reject incompatible requests before mutation.</li>
+<li>Exercise imagery, vector, polygon, ramp, graticule and plate independently. Compare visible layer order, parameters, projected geometry and saved model with the UI control. Undo once per addition.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.11/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.12" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.12</span><h3>Layer and object operations</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.12</div><h4 class="eyebrow">Recorded position</h4><p>layer visibility and removal, explicit selection, delete and duplicate support stable targets. Command and UI object edits share hierarchy and protection checks. Full operation matrix remains. Registry replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.3">1.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify stable IDs, locked/protected terrain, ambiguous names, ordering, selection, inverse, redo and UUID continuity for each operation.</li>
+<li>Apply visibility, removal, selection, deletion and duplication to a valid, locked and protected target. Check resulting order and selected ID, fresh duplicate UUID and stable UUID after redo.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.12/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.13" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.13</span><h3>Sun and map look</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.13</div><h4 class="eyebrow">Recorded position</h4><p>solar accepts real dates with explicit offsets and exact coordinates. Map look uses the existing distinct operation. Packaged equivalence and undo cases remain. Registry replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.3">1.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Validate coordinates, dates, time zones and look IDs. Compare with UI results and undo. Keep map looks distinct from lighting recipes.</li>
+<li>Run leap day, invalid calendar day, UTC-offset equivalence, missing offset and coordinate bounds. Compare sun angles to the direct UI action. Applying a map look must leave unrelated light settings intact.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.13/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="1.14" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">1.14</span><h3>Saved cameras and cancellation</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   1.14</div><h4 class="eyebrow">Recorded position</h4><p>palette capture and the End key share one scoped camera edit against the displayed frame. The packaged Swiss and Bryce replays verified one revision and history entry per capture and retained the camera ID. Per-ID cancellation covers queued jobs and running sequences. Running-still cancellation and the full ownership matrix remain. Missing-verb reproduction · Swiss · Bryce Compatibility</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.4">1.4</a> <a class="dep" href="#1.6">1.6</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Require current owner and valid bounds, distinguish saved and transient views, test busy/timeout, cancel queued and running jobs by ID, report partial files and leave unrelated work untouched.</li>
+<li>Replay Swiss and Bryce through the palette and End. Require stable camera ID and one reversible revision. Cancel queued and running jobs separately. Verify the unrelated job and every published file.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/1.14/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="R2"><div class="groupHead"><span class="phaseNo">§2</span><div><h2>Navigation and accessible controls</h2><p>Keep external automation disabled unless its separate approval and security checks pass.</p></div><span class="meta">6 tasks</span></div>
+<article class="task" id="2.1" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">2.1</span><h3>Palette keyboard routing</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   2.1</div><h4 class="eyebrow">Recorded position</h4><p>the browser replay reproduces and fixes Ctrl+K while an editable field owns focus. Slash input, simulated composition, focus restoration and Cancel pass. Installed and real IME checks remain. Before · After</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.5">1.5</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Check Ctrl+K, slash, editing, IME, arrows, Enter, Escape, focus return, live results and confirmations before and after opening a project. Prove no accidental shortcut or double submission during modal ownership.</li>
+<li>Test Ctrl+K, slash, Enter, Escape and arrows on launch, with a project, in a modal, in text input and during IME composition. Assert exact command count, focus owner and live announcement after each action.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/2.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="2.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">2.2</span><h3>Inspector and workspace</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   2.2</div><h4 class="eyebrow">Recorded position</h4><p>the extracted Offline shell passed all seven Alt shortcuts, roving arrows and Home/End, tab focus and panel association, reopening collapsed Properties and keyboard workspace switching. The project snapshot matched and all 27 mounted semantic IDs were unique. The complete selection persistence and Map fallback cases remain. Packaged keyboard replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#2.1">2.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Exercise every tab, Alt shortcut, roving arrows and Home/End. Assert correct tabpanel, focus, collapsed reopening, workspace and layer/object selection persistence, Map fallback and no forced tab lock.</li>
+<li>Exercise Alt+1…7, arrows, Home and End, collapsed reopening and both workspace directions. Require one selected tab, associated panel, correct object or layer and no forced Map lock.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/2.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="2.3" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">2.3</span><h3>Semantic controls and hints</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   2.3</div><h4 class="eyebrow">Recorded position</h4><p>semantic identifiers and hints exist on some controls</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#2.2">2.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Audit every mounted panel, modal, repeated object and layer for unique stable IDs, names and visible focus. Test hints on/off, reload, keyboard help, warnings, units, recovery and validation. Keep primary actions accessible at each §5 size and zoom.</li>
+<li>Collect accessible role, name and semantic ID in each mounted panel and dialog before and after list reorder. Duplicates and identity drift must both be zero. With hints off, warnings, validation and units remain visible.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/2.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="2.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">2.4</span><h3>Camera and projection</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   2.4</div><h4 class="eyebrow">Recorded position</h4><p>shared orbit, snap, fit and zoom and a Swiss smoke test</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.4">1.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Pass §2 numeric round trips and every snap on both backends, transformed and hidden bounds, empty/pending scenes and aspect changes. Test ownership conflicts and timeout. Never write a saved camera from free navigation.</li>
+<li>Round-trip bearings 0, 90, 180, 270, 315 and wrap. Test all compass snaps, Iso, Top, Fit and zoom on both backends with hidden and transformed bounds. Verify no implicit saved-camera edit.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/2.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="2.5" data-owner="Studio" data-status="Done">
+<header class="taskHeader"><span class="id">2.5</span><h3>Bounded test adapter</h3><span class="tag">Done</span></header>
+<div class="body"><div class="location">Rev 3   /   2.5</div><h4 class="eyebrow">Recorded position</h4><p>the isolated adapter implements versioned state, command execution, help and bounded object, layer and job pages. Tests cover UTF-8 limits, separate cursors, invalidation, whole-pipeline scope checks and dirty replacement. The adapter runs from the test scripts. Replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.5">1.5</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>In the isolated harness implement versioned getState/exec/help and paginated lists, validate every batch entry and scope, and separate execution from jobs. Assert ≤2 KiB UTF-8 including truncation and continuation, stable cursors and stale invalidation. No production global.</li>
+<li>Serialize worst-case multibyte names. Require at most 2,048 UTF-8 bytes, explicit continuation, no duplicates across pages, invalidated cursors after mutation and zero execution of unvalidated arrays.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/2.5/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="2.6" data-owner="Studio" data-status="Conditional">
+<header class="taskHeader"><span class="id">2.6</span><h3>External execution</h3><span class="tag">Conditional</span></header>
+<div class="body"><div class="location">Rev 3   /   2.6</div><h4 class="eyebrow">Recorded position</h4><p>production external execution off</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#2.5">2.5</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Keep it off without an approved secure transport. Before enablement verify native session grants, revocation, indicator, local redacted bounded audit, caller restrictions, negative tests and packaged replays per agent. Reject evaluation and standing debug ports.</li>
+<li>Default build exposes neither a standing debug socket nor a production automation global. If enabled later, test revoked, expired and wrong-scope grants against the native boundary before any write.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/2.6/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="R3"><div class="groupHead"><span class="phaseNo">§3</span><div><h2>Eco and service lifetime</h2><p>Keep Auto on High until measured hardware evidence supports a policy change.</p></div><span class="meta">10 tasks</span></div>
+<article class="task" id="3.1" data-owner="Studio" data-status="Done">
+<header class="taskHeader"><span class="id">3.1</span><h3>Profile persistence</h3><span class="tag">Done</span></header>
+<div class="body"><div class="location">Rev 3   /   3.1</div><h4 class="eyebrow">Recorded position</h4><p>manual Eco and High, Auto resolves to High</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.1">0.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Persist the requested tier separately, verify High fallback and manual changes without a probe, with no project mutation. See [profile tests](../../../../src/state/performanceProfile.test.mjs) and [native replay](variants-native.log).</li>
+<li>Set Eco, High and Auto and restart after each. Verify requested tier, effective budget, unchanged project hash and High fallback for unknown input. Changing tier may not change saved export settings.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.2</span><h3>Effective profile values</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.2</div><h4 class="eyebrow">Recorded position</h4><p>budgets and tier controls</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.1">3.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Show requested and effective tier, reason and preview caps. Verify every §3 table value on both paths, preserve explicit preferences and final quality, and honor reduced motion.</li>
+<li>Validate Eco DPR 1, local grid 64, remote rungs 64/96/160, drape 1,024, motion/idle pixels 180,000/640,000 and 30 s idle policy. High uses DPR cap 2, local 96 and remote 96/160/256.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.3" data-owner="Studio" data-status="Conditional">
+<header class="taskHeader"><span class="id">3.3</span><h3>Automatic tier selection</h3><span class="tag">Conditional</span></header>
+<div class="body"><div class="location">Rev 3   /   3.3</div><h4 class="eyebrow">Recorded position</h4><p>hardware-based Auto withheld</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.2">3.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Before enabling, distinguish engine and viewport adapters, unknown signals and fallback flags. Qualify sustained pressure, recovery, hysteresis and cooldown on real hardware. Keep High when evidence is insufficient.</li>
+<li>Leave Auto at High until real-hardware approval. Test absent metrics, conflicting adapters, low memory and short pressure spikes. Record thresholds and cooldown before allowing changes.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.4</span><h3>Displayed-frame mapping</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.4</div><h4 class="eyebrow">Recorded position</h4><p>zero-size or invalid surfaces now suspend both physical dimensions and invalid display DPR falls back to one. Targeted viewport tests pass. Cross-monitor freshness remains open. Replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.2">3.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Exercise proportional rounding, minimum device limits, zero-size suspension, constant-size tier invalidation, hidden/focus events and DPR watchdog. Check every projection, readback, label, hover, pick and gizmo against the exact displayed frame and owner.</li>
+<li>At DPR 1, 1.25, 1.5 and 2 compare stored CSS rect, raster dimensions, generation and axis scaling with the displayed frame. Suspend at zero size and reject clicks from retired owners.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.5" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.5</span><h3>Allocation admission</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.5</div><h4 class="eyebrow">Recorded position</h4><p>384 MiB estimate with 64 MiB fixed reserve, four mipmapped drapes and two generations at 124 bytes/pixel</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.4">3.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Measure actual attachments, readback, CPU scratch, staging, retained and overlapping allocations. Enforce measured limits before allocation. Inject failure and verify bounded reduction, recoverable fallback, disposal and memory after restart.</li>
+<li>Account for 64 MiB fixed reserve, four mipmapped drapes and 124 bytes/pixel across two generations under the proposed 384 MiB estimate. Inject refusal below, at and above the calculated limit. Measure actual peaks separately.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.5/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.6" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.6</span><h3>Terrain and drape lifetime</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.6</div><h4 class="eyebrow">Recorded position</h4><p>lower grid ladder and drape limits</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.4">3.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify local and remote grids, UI types, resolution-aware cache keys, stale request retirement, 1024 px Eco caps and safe owner replacement under loss. Preserve camera, selection and history.</li>
+<li>Switch resolution and backend while imagery requests are pending. Confirm stale results never become visible, dimensions follow the active tier and disposing the prior owner drops its caches without losing selection.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.6/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.7" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.7</span><h3>Motion and settle</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.7</div><h4 class="eyebrow">Recorded position</h4><p>compatibility motion sizing and settling</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.4">3.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Exercise wheel, keys, drag, inertia, blur, cancellation and lost capture. Require one settle after 120 ms, no stale frame, no motion resize in High or WebGPU and correct stationary hover. Profile readout-only React updates.</li>
+<li>Independently trigger drag, wheel, inertia, fly keys, blur, cancellation and lost capture. Advance the test clock to 119 and 120 ms. Require one current-generation settled frame and no gesture-driven WebGPU resize.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.7/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.8" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.8</span><h3>Renderer retirement</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.8</div><h4 class="eyebrow">Recorded position</h4><p>UI timer, native epoch, reservations and leases</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.1">3.1</a> <a class="dep" href="#D04">D04</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Prove native eligibility and atomic admission under contention. Race 30-second expiry and manual Hibernate with queued/active preview, still, sequence, viewport, cancellation, mode, tier and restart. Require busy where unsafe, zero interrupted jobs and at most one child.</li>
+<li>Hold a reservation through timeout. Race manual Hibernate, preview, still and sequence against retirement on both sides of native admission. Require no lost job, stale shutdown or duplicate child.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.8/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.9" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.9</span><h3>Cache transport</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.9</div><h4 class="eyebrow">Recorded position</h4><p>bridge and Python cache policy</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.8">3.8</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify count and byte eviction, oversize behavior, reuse identity or idle acknowledgement and no mid-job restart. Measure eviction, warm/cold latency, private and GPU memory.</li>
+<li>Capture the Python startup header and service reuse identity. Fill entry count, exceed byte budget with one large item, change tier mid-job and recheck limits after safe restart.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.9/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="3.10" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">3.10</span><h3>Autosave polling</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   3.10</div><h4 class="eyebrow">Recorded position</h4><p>removed duplicate startup status reads. Stale and retired status replies are covered by regression tests. Equivalent-interval idle wakeups and recovery replay remain. Replay</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#0.4">0.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify every lifecycle refresh in §3, clean idle suppression, stale rejection, recovery after error and unchanged native recovery schedule. Compare wakeups and CPU over the same idle interval.</li>
+<li>Count status calls at startup, while clean, dirty, saved and refocused. Delay replies across session replacement. Require stale suppression and a valid recoverable snapshot after a forced restart.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/3.10/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="R4"><div class="groupHead"><span class="phaseNo">§4</span><div><h2>Compatibility rendering</h2><p>Preserve synchronous presentation and exact displayed-frame picking.</p></div><span class="meta">4 tasks</span></div>
+<article class="task" id="4.1" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">4.1</span><h3>Synchronous picking</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   4.1</div><h4 class="eyebrow">Recorded position</h4><p>synchronous Canvas 2D presentation</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#3.4">3.4</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Prove draw, putImageData, publication and immediate pick agree in the same turn after motion, resize and settle. Check camera, revision, depth, elevation, surface and gizmo alignment with zero stale commits.</li>
+<li>After motion immediately fire pointer-up and begin a gizmo manipulation. Require a same-turn displayed camera, winner, elevation and revision match before committing any edit.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/4.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="4.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">4.2</span><h3>Raster buffer lifetime</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   4.2</div><h4 class="eyebrow">Recorded position</h4><p>reusable scratch and synthetic parity tests</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#4.1">4.1</a> <a class="dep" href="#3.5">3.5</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify Float64 winners, independent translucent records, active pick-buffer isolation, admission, disposal, trim and no stale references. Compare colors, depth, alpha ordering, visibility, elevation and selection at equal resolution. Measure §4 cost categories and retained bytes through repeated cycles.</li>
+<li>Alternate sizes through 100 move/settle cycles. Compare RGBA, transparent order, depth, object ID and elevation against the equal-resolution reference. Record retained and peak bytes and assert disposal.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/4.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="4.3" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">4.3</span><h3>Production renderer graph</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   4.3</div><h4 class="eyebrow">Recorded position</h4><p>the rebuilt installer frontend matches all 265 browser-tested files. The compatibility entry has its single static viewport-shared import and the shared chunk has no static children. The focused VP-35 audit and VP-36 native output replay passed. Complete packaged VP-35/36 outcomes remain. Artifact and import verification · VP-35 terrain · VP-36 focused rerun</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#4.2">4.2</a> <a class="dep" href="#E02">E02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Assert VP-35 graph on the exact shipped files, one static viewport-shared dependency with no static children, no retired renderer or compatibility import into WebGPU. Pass VP-36 draw counts, idle, capture, loss and retry on the same build.</li>
+<li>Parse emitted static imports. Require one viewport-shared dependency from compatibilityEditor and no further static children. Check one live compatibility Canvas 2D surface, no retired renderer and expected loss/retry draw counts.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/4.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="4.4" data-owner="Studio" data-status="Conditional">
+<header class="taskHeader"><span class="id">4.4</span><h3>Worker migration</h3><span class="tag">Conditional</span></header>
+<div class="body"><div class="location">Rev 3   /   4.4</div><h4 class="eyebrow">Recorded position</h4><p>worker deferred</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#4.3">4.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Keep synchronous presentation unless measurements justify a prototype. Require approved presentation contract, bounded ownership, stale-frame rejection, fallback and packaged parity before replacing it.</li>
+<li>Keep presentation synchronous unless an approved measured prototype preserves displayed-frame picking and caps outstanding buffers. Force late and out-of-order completion and test fallback.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/4.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="R5"><div class="groupHead"><span class="phaseNo">§5</span><div><h2>Brand and launch experience</h2><p>Check the packaged UI and icon assets at native size.</p></div><span class="meta">4 tasks</span></div>
+<article class="task" id="5.1" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">5.1</span><h3>Brand assets</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   5.1</div><h4 class="eyebrow">Recorded position</h4><p>regenerated PNGs and all six ICO sizes match byte for byte. PE resources match the Anvil Peak mark in the shell, both setup executables and both extracted uninstallers. Installed taskbar and other native placements still need inspection. Source icons · Setup and shell · Offline uninstall · Standard uninstall</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E02">E02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Regenerate in isolation, compare bytes, dimensions, alpha, all ICO entries and bundle paths. Inspect native 16–32 px, launch, TopBar, About, favicon and taskbar. Keep a one-ridge redesign separate unless selected.</li>
+<li>Regenerate at isolated paths. Compare six ICO entries, PNG alpha, dimensions and bytes. Inspect shell, setup, uninstallers, About, TopBar and 16/32 px taskbar on real Windows.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/5.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="5.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">5.2</span><h3>Contrast and focus</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   5.2</div><h4 class="eyebrow">Recorded position</h4><p>sampled composited browser text, tree and tab contrast passed for measured states. Full hover, disabled, warning, viewport and installed checks remain. Computed states</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#2.3">2.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Check composited normal, hover, active, selected, warning, disabled and keyboard states. Meet §5 contrast for all required elements, intact focus rings, unchanged viewport colors and readable tree controls.</li>
+<li>Sample composited keyboard focus, selected, hover, warning and ordinary states on every surface. Ordinary text ≥4.5:1, essential graphics and visible focus ≥3:1. Check clipped outlines at zoom.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/5.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="5.3" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">5.3</span><h3>Responsive layout</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   5.3</div><h4 class="eyebrow">Recorded position</h4><p>compact status has a keyboard disclosure. A staged WebView2 replay then exposed a 1,056 px implicit grid column at the 1,024 px minimum. The shell grid now has a bounded column at every width. Windows display, large text and all mounted states still need coverage. Earlier browser replay · WebView2 reproduction</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#2.2">2.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Repeat packaged at all §5 sizes, zoom and large text, open and collapsed, with warnings, recovery, queue and timeline. Provide compact overflow access, preserve fixture sizes and every probe hook. No clipped actions or accidental scrolling.</li>
+<li>Compare default open 794 × 794 at 1440 × 900 and 378 × 534 at 1024 × 640 under matching conditions. Test hidden, queue, timeline, recovery and large text independently. Require all overflow actions accessible.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/5.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="5.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">5.4</span><h3>Launch and starters</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   5.4</div><h4 class="eyebrow">Recorded position</h4><p>launch screen, six choices, guarded dialog and runtime status</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#1.2">1.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Verify recovery priority, metadata, unavailable reasons, keyboard 1–6 on ready choices only, modal/IME exclusion, offline Empty, cancellation, retry and double-submit prevention in both editions. Never replace work on download completion.</li>
+<li>On fresh and recovered profiles verify priority, download sizes, metadata and reasons. Press 1–6 while editing, in a modal and while busy. Each valid action opens once. Download alone never opens a project.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/5.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="R6"><div class="groupHead"><span class="phaseNo">§6</span><div><h2>Qualification and sign-off</h2><p>Report each supported combination independently. Final authority belongs to F02.</p></div><span class="meta">8 tasks</span></div>
+<article class="task" id="6.1" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.1</span><h3>CI and package inputs</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.1</div><h4 class="eyebrow">Recorded position</h4><p>strict lint, 176 core tests, the opt-in core stress test and all 84 pinned Python tests passed. The host rerun passed all 55 native shell tests including the GPU cases after a sandbox renderer timeout. A separate Forge3D 1.53.1 rerun passed 77 of 84 Python tests and 54 of 55 native tests. CI now runs the stress test and Windows command, transaction and terrain-protection suites. Hosted CI and full qualification remain. Local evidence · Host suite · 1.53.1 compatibility</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E01">E01</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Register all tests in CI. Run §6 commands with pinned engine, real LFS objects and isolated build inputs. Require clean exits, report every warning and skip and replay opt-in GPU and stress checks. Bind logs to final hashes.</li>
+<li>Match test IDs to the registered inventory. Include opt-in native GPU and 10,000-object stress runs. Archive lockfiles, real asset digests, warnings, skips and command exit codes.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.2" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.2</span><h3>Workflow replay</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.2</div><h4 class="eyebrow">Recorded position</h4><p>the rebuilt frontend passed 100 simulated palette submissions. The extracted shell passed 100 result-checked workflows in each staged edition, split evenly between Swiss and Bryce. The complete failure and supported-route matrix remains. Browser · Offline · Standard</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E02">E02</a> <a class="dep" href="#2.1">2.1</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Complete 100 result-checked workflows per supported route including every §6 failure category and each of Swiss and Bryce. Repeated ten-case rounds alone do not prove full coverage. Verify no unexpected dialogs, writes or wrong commits.</li>
+<li>Run 100 result-checked workflows per supported route. Include Swiss, Bryce, invalid inputs, stale state, collisions, confirmations and retry. Fail on a mismatched result, unintended dialog or write.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.3" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.3</span><h3>Installed accessibility</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.3</div><h4 class="eyebrow">Recorded position</h4><p>keyboard and compact browser smoke</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E04">E04</a> <a class="dep" href="#2.3">2.3</a> <a class="dep" href="#5.2">5.2</a> <a class="dep" href="#5.3">5.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Complete keyboard-only tasks, screen reader names and announcements, focus, contrast, unique IDs, zoom, overflow, recovery and navigation in both installed editions. Record OS, reader and display settings with screenshots and observations.</li>
+<li>Complete keyboard-only launch, edit, save, export, error recovery and reopen on each edition. Record reader and version, focused element and spoken result. Verify no trap with recovery visible.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.4</span><h3>Desktop procedure matrix</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.4</div><h4 class="eyebrow">Recorded position</h4><p>the extracted shell passed VP-31 and three focused VP-35 startup probes on the reference RTX 3070. VP-36 passed 12 of 17 on the first run, then healthy C, Empty with no adapter, and native output passed on retry. Saved A and B kept their source hashes and exposed a protection-message regression. Intel-only telemetry passed a provider-level test. Complete matrix and physical Intel qualification remain. VP-31 · VP-35 terrain · VP-36 first run · VP-36 retry · Telemetry</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E03">E03</a> <a class="dep" href="#4.3">4.3</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Run VP-11, VP-18, VP-29, VP-30, VP-31, VP-32, VP-33, VP-34, VP-35 and VP-36 procedures on the matching candidate. Retain per-probe expected and actual results, source protection and traces. Validate optional Intel telemetry without requiring NVIDIA tools and repeat the NVIDIA control.</li>
+<li>Record a separate verdict for VP-11, 18, 29, 30, 31, 32, 33, 34, 35 and 36. Require matching package inputs, per-lane assertions and raw outputs. Isolated reruns cannot silently replace untouched failed lanes.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.5" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.5</span><h3>Device and monitor coverage</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.5</div><h4 class="eyebrow">Recorded position</h4><p>the rebuilt WebView2 layout passed width checks at 512, 1,024, 1,440 and 1,920 CSS px. Fractional scale logs include transitional frames. Physical monitor moves and shared-memory hosts remain open. Emulated layout measurements · Reference host</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E05">E05</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Run DPR 1/1.25/1.5/2, monitor transitions, resize, hover, drag, loss and retry in each supported mode. Verify object identity and mesh elevation tolerances. Test actual 4 GB and 8 GB shared-memory hosts separately before expanding support. Document unavailable combinations.</li>
+<li>Move a live scene across monitors at each required scale. Force loss during resize and replay after retry. Require zero incorrect object commits and the displayed mesh elevation tolerance on every supported host.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.5/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.6" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.6</span><h3>Visual fidelity</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.6</div><h4 class="eyebrow">Recorded position</h4><p>packaged 320 × 240 Swiss and Bryce stills had matching High and Eco PNG hashes. The mixed native fixture had matching preview, still and two keyframe hashes across Auto and Compatibility. The complete A/B/C and Swiss/Bryce comparison and low-sun baseline remain. Swiss and Bryce · Native fixture</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E03">E03</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Compare A/B/C, Swiss and Bryce at identical light, camera, settings and resolution on both paths and native preview/still/keyframes. Investigate low-sun banding against the baseline. Record occlusion, overlaps, selection, protected hashes and approved pixel tolerances.</li>
+<li>Use identical source, pose, light, shadows, grid and resolution across profiles. Separate historical banding from new error by comparing the low-sun fixture to the frozen control. Preserve source hashes.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.6/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.7" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">6.7</span><h3>Measured performance</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.7</div><h4 class="eyebrow">Recorded position</h4><p>an in-page observer measured warm exposure command submit to terminal receipt at p95 13.0 ms for Swiss and 13.9 ms for Bryce, with 30 measured samples per scene. The earlier polled replay recorded separate grouped edits. The paired VP-33 candidate stayed at Preparing imagery. Full latency attribution, frame, memory, idle, restart and matched baseline runs remain. In-page samples · Polled sample summary · VP-33</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E05">E05</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Freeze per-tier memory ceilings before qualification. Follow §6 protocol for every host and scene, report all samples and raw traces. Require warm command p95 ≤50 ms, active Eco frame p95 ≤33.3 ms and measured memory within limits for each claim. Withhold missed claims.</li>
+<li>Archive per-run raw samples and nearest-rank p95 with idle frames excluded from active timing. Separate parsing, IPC, commit, visible frame, queue admission and export completion. Report the power plan and per-process memory.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.7/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="6.8" data-owner="Studio" data-status="Open">
+<header class="taskHeader"><span class="id">6.8</span><h3>Release and rollback</h3><span class="tag">Open</span></header>
+<div class="body"><div class="location">Rev 3   /   6.8</div><h4 class="eyebrow">Recorded position</h4><p>rollback and release authorization</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#F02">F02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Rehearse previous-version recovery, reopen/save and recovery preservation. Demonstrate separate rollback for each promised independent change or explicitly qualify only whole-app rollback. Require approved support scope, all applicable gates, artifact identity and release sign-off before publication.</li>
+<li>Record gates closed and deferred, qualified scope and approver. Rehearse whole-app rollback including recovery. Do not claim independent UI rollback without a tested separate build.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.8/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section class="section" id="RW"><div class="groupHead"><span class="phaseNo">§W</span><div><h2>Windows distribution</h2><p>Use clean machines for installation evidence. An extracted app is only a payload test.</p></div><span class="meta">4 tasks</span></div>
+<article class="task" id="W.1" data-owner="Studio" data-status="Done">
+<header class="taskHeader"><span class="id">W.1</span><h3>Windows payload identity</h3><span class="tag">Done</span></header>
+<div class="body"><div class="location">Rev 3   /   W.1</div><h4 class="eyebrow">Recorded position</h4><p>both unsigned x64 installers contain the same executable byte for byte. Independent extraction checked zero starter files in Standard, all eight pinned files and the signed Microsoft WebView2 payload in Offline, the NSIS modes and the checksum sidecars. Artifact verification · Extracted files · Installer links and hashes</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E02">E02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Build both named x64 installers from one frontend and shell. Verify Standard uses downloadBootstrapper and no starter files, Offline uses offlineInstaller and all eight pinned files. Check source hashes, generated NSIS entries, copied bytes and SHA-256 sidecars. See [Windows evidence](windows-variants.md).</li>
+<li>Extract both installers, verify the marked shell hash is identical and compare all resource bytes against the signed-off manifest. Confirm the expected bootstrapper mode independently.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/W.1/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="W.2" data-owner="Studio" data-status="Done">
+<header class="taskHeader"><span class="id">W.2</span><h3>Starter integrity</h3><span class="tag">Done</span></header>
+<div class="body"><div class="location">Rev 3   /   W.2</div><h4 class="eyebrow">Recorded position</h4><p>the extracted Standard executable downloaded all five starters in a fresh profile on the physical host. It opened Bryce on a second click, reopened with all five cached and matched all eight pinned hashes. The Swiss DEM was reused. Current download replay · Native failures</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E02">E02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>In an outside-checkout app with no starter files, reject unknown IDs, show sizes in both pickers, download all five, reuse the Swiss DEM, avoid project changes and reopen with all five cached. Reject interrupted, truncated, oversized and mismatched content in native tests. See [start](variants-standard.log), [restart](variants-cached.log) and [tests](variants-shell.log).</li>
+<li>Start from no cache, reject unknown IDs and verify all eight size/hash pairs. After Swiss Alps, land cover should need 234,276,875 bytes. Relaunch and open all five without another transfer.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/W.2/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="W.3" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">W.3</span><h3>Installed data lifecycle</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   W.3</div><h4 class="eyebrow">Recorded position</h4><p>both extracted editions created, saved, closed and reopened all five starters in disposable profiles and restored a separate Swiss autosave after restart. Standard opened Empty before cache seeding, and a blocked download plus retry left no files. The live download check also passed on the preceding Standard executable. Full installation, fault and edition-switch coverage remains. Offline · Standard · Live download</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#E04">E04</a> <a class="dep" href="#W.2">W.2</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Test all five scenes end-to-end in each installed variant. On Standard test missing curl, blocked GitHub, interruption, disk-full, corruption, retry and concurrent instances. Verify saved project references after restart and edition changes. On Offline isolate from checkout and cache, block network and verify no starter or WebView download.</li>
+<li>Block the network on Offline and use no checkout or starter cache. Create, save and reopen all scenes. On Standard replace a cached file with corrupt bytes, retry and verify no user project changes.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/W.3/. Separate historical evidence from new runs.</span></div></div>
+</article>
+<article class="task" id="W.4" data-owner="Studio" data-status="Partial">
+<header class="taskHeader"><span class="id">W.4</span><h3>Installer release provenance</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   W.4</div><h4 class="eyebrow">Recorded position</h4><p>unsigned build, embedded executable and data provenance are verified. The host preflight passed with the pinned engine and produced a useful failure when no interpreter was available. Disposable Windows machines and release approvals are outstanding. Artifact verification · Signature status · Preflight</p>
+<div class="info"><span class="meta">Related work</span><a class="dep" href="#F02">F02</a></div>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Use clean Windows VMs with and without WebView2, separately provision the pinned engine and test missing-engine messaging. Check install, upgrade from the previous release, edition switch, repair, uninstall, reinstall and rollback. Preserve projects, recovery and referenced cache. Confirm data redistribution, hosting availability and signing, use an approved version, verify final signatures and regenerate checksums.</li>
+<li>Retain clean VM transcripts, exact signed artifact hashes, certificate validation, versions and redistribution approval. Confirm missing-engine remediation references the tested artifact.</li></ol>
+<div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/W.4/. Separate historical evidence from new runs.</span></div></div>
+</article>
+</section>
+<section id="evidence" class="section evidence">
+<h2>What blocks release</h2>
+<p>The Windows shell found Forge3D 1.53.1 and exported basic Swiss and Bryce stills. At the same time, three mesh checks returned zero imported meshes and zeroing image-based lighting left the test image unchanged. An apparently successful image can therefore omit content or misrepresent lighting.</p>
+<p class="alert"><strong>Use the exact control artifact.</strong> The passing wheel identifies itself as 1.49.0. Public PyPI 1.49.0 has a different digest and lacks the required interfaces in its inspected source. Installing by version alone cannot restore the tested environment.</p>
+<table><thead><tr><th>Windows x64 build</th><th>Observed result</th><th>Wheel SHA-256</th></tr></thead><tbody>
+<tr><td>Studio control<br>1.49.0 · custom</td><td>Seven focused passes. Original full Python run 84 passed. Match the four Python modules and the native binary.</td><td><code>546a9f2f03054024e0a2eaa990a13333d051dd9682358be9b085ba36ab6eefc5</code></td></tr>
+<tr><td>Public 1.49.0</td><td>Archive inspection only. No GPU result claimed. Camera, HDR writer, HDRI and retained frame interfaces missing.</td><td><code>ed004b31f601683edb39240e7f91976fb66aa1676a9ca5bc30a148575a42edfc</code></td></tr>
+<tr><td>Public 1.53.1</td><td>Seven focused failures. Historical Python result 77 passed, 7 failed. Native result 54 passed, 1 failed.</td><td><code>b250fb266f7e4015df1dd5c8402761bdc55bbbdbd0d6cf5e93744f3487c99f71</code></td></tr>
+</tbody></table>
+<h3>Source identity</h3>
+<p>The <a href="https://github.com/milos-agathon/forge3d/compare/9804091086364a1824ea8bb0e7f9f2a172fddf45...v1.53.1">GitHub comparison</a> shows divergent ancestry. The release tag has 212 unique commits and the Studio pin has 183. A numeric version cannot prove inclusion of the Studio changes. Select and record the actual upstream base before porting. Do not merge the two histories wholesale.</p>
+<pre>Engine control    9804091086364a1824ea8bb0e7f9f2a172fddf45
+Tag v1.53.1       e85d3c8feccf29496e12e8d51371563148b23042
+Merge base        f80dba3d613af33290689e49b9de18b167e49988
+Studio base       8f7531b5ac9d1e05d35ff103f716606e36c69471
+Studio branch     vp36/verification-matrix + local inputs
+Studio root       D:\forge3d-studio
+Web control       @forge3d/web · forge3d-web-d0569a15-vp26-studio.tgz
+F source SHA-256  a7b811266accc6897d3ad4830034e043182056535f9f19d9846f4d25a0d266fb
+F shell SHA-256   91d94a08de8cb74819f648a2eb7410b62ae4276fe3eea68b47a3e13905e68753</pre>
+<p>The observed reference was Candidate F on Windows x64 with an RTX 3070 and Python 3.13.14. A later Candidate G input manifest was present with a different fingerprint. Neither a new build nor a clean checkout inherits F’s results. Preserve local untracked inputs and intentional deletions. The original pre-Rev 3 performance baseline is unavailable.</p>
+<h3>Seven mandatory regression cases</h3>
+<p>Run the original seven against the frozen reproduction tree and repeat them against every proposed supported combination. On an intentionally unsupported wheel, separately test the new refusal paths. A refused final must never count as a successful positive test.</p>
+<pre>tests/test_studio_mesh_composite.py
+  test_serialized_handoff_mesh_reaches_the_still
+  test_off_aim_handoff_mesh_tracks_the_requested_fov
+  test_an_explicit_null_fov_renders_with_the_fallback
+
+tests/test_studio_render_service.py
+  test_shared_hdr_writer_reproduces_the_canonical_environment_bytes
+  test_hdri_owns_the_sky_and_keeps_the_backdrop_intensity
+  test_the_toon_viz_ibl_off_reaches_pixels
+  test_the_vector_attribute_legend_reaches_the_plate
+
+Additional native case
+  render::tests::the_new_settings_reach_the_pixels</pre>
+<h3>Measurements that distinguish the failures</h3>
+<ul><li><strong>Meshes.</strong> studio_render.py catches a failed camera-aware call and returns meshReport. The observed Rust RenderFrame omitted it. Validate intent from the original request before saving any bytes. Projected center must be computed independently of the implementation under test.</li>
+<li><strong>Lighting.</strong> Count pixels for which |ΔR| + |ΔG| + |ΔB| &gt; 8 on a 512 × 512 Fuji image. The pin changed 159,585 pixels. Public 1.53.1 changed zero. A diagnostic forced environment intensity changed 27,041. The forced run demonstrates a contribution and cannot serve as the fix. Keep the existing threshold of more than 1,000 and compare directional and visual controls too.</li>
+<li><strong>HDR.</strong> Distinguish the writer import, HDRI sky validation and environment illumination. The failed fixture import does not imply Studio cannot write its built-in sky.</li>
+<li><strong>MapScene.</strong> A native AovFrame existed and EXRs were written. The scene did not retain the frame for Studio. Depth alone, denoise alone and a plate without vectors failed. This isolates the shared dependency before the denoiser and legend code. The pin passed all three. Temporary EXRs remained on both builds.</li>
+<li><strong>Legend.</strong> Compare the 512 × 512 Luxembourg rail test with and without classification by usage. At least 500 pixels must cross the RGB threshold above. Require plate=true and plateSkippedFor=null. For row i from 0 through 5, use y=72+60i, crop rows [y−4,y+18) and columns [0,60). At least 30 pixels per row must have summed RGB distance below 40 to that row’s color.</li></ul>
+<pre>0  main        230 159   0        3  tourism       0 114 178
+1  industrial   86 180 233        4  test        213  94   0
+2  branch        0 158 115        5  siding      240 228  66</pre>
+<h3>Execution order and stop conditions</h3>
+<p>IDs A01–F02 form the delivery sequence. Follow each task’s prerequisite links. B and C are independent after A04. Start independent Rev 3 checks as early as their related inputs permit. The Rev 3 links express related work and handoffs. F01 collects the pre-signing evidence. F02 supplies the last rollback and authorization evidence for 6.8 and W.4.</p>
+<p>Current and historical status are separate. Each main task is a proposal for the next candidate. Each Rev 3 label records a prior result only. Done means the stated slice had evidence. Partial means implementation or testing remains. Open means completion evidence is absent. Conditional means keep the feature off unless its own gate passes. Review marks never approve a change.</p>
+<p>For every test, retain the exact request, input digests, test ID, command, exit code, expected and actual outcome, host, runner, timestamps, output paths, reviewer and issue reference for failures. Store these under a new run ID per product, candidate, host and task. Changing a dependency invalidates the affected downstream evidence. Missing evidence, an unexplained skip or a new regression blocks that scope. Proposed stress counts and added negative cases are acceptance targets, not recorded passes.</p>
+<h3>Reproduction commands</h3>
+<p>Use PowerShell in the frozen Studio root with the selected wheel and test dependencies already provisioned. Set FORGE3D_STUDIO_PYTHON to the exact interpreter selected in A02. Use a new output folder for every run. The historical public lane is expected to fail the focused command. Inspect the actual failed IDs before calling it reproduced.</p>
+<pre>$py = $env:FORGE3D_STUDIO_PYTHON
+if (!$py -or !(Test-Path -LiteralPath $py)) { throw "Select the test interpreter" }
+$env:FORGE3D_NO_BOOTSTRAP = '1'
+$env:PYTHONNOUSERSITE = '1'
+$env:FORGE3D_TESSELLA_REQUIRED_GPU = '1'
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target'
+$out = Join-Path 'output' ('engine-check-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $out | Out-Null
+&amp; $py -c "import forge3d,sys,importlib.metadata as m; print(sys.executable,forge3d.__file__,m.version('forge3d'))"
+$cases = @(
+  'tests/test_studio_mesh_composite.py::test_serialized_handoff_mesh_reaches_the_still'
+  'tests/test_studio_mesh_composite.py::test_off_aim_handoff_mesh_tracks_the_requested_fov'
+  'tests/test_studio_mesh_composite.py::test_an_explicit_null_fov_renders_with_the_fallback'
+  'tests/test_studio_render_service.py::test_shared_hdr_writer_reproduces_the_canonical_environment_bytes'
+  'tests/test_studio_render_service.py::test_hdri_owns_the_sky_and_keeps_the_backdrop_intensity'
+  'tests/test_studio_render_service.py::test_the_toon_viz_ibl_off_reaches_pixels'
+  'tests/test_studio_render_service.py::test_the_vector_attribute_legend_reaches_the_plate'
+)
+&amp; $py -m pytest -vv -p no:cacheprovider --basetemp="$out/focused" --junitxml="$out/focused.xml" @cases</pre>
+<p>Run these positive checks individually. Inspect the exit code and collection count after every command. Package only after required code and test gates pass. The engine repository has its own build and test workflow. Resolve commands from the exact selected upstream revision and record them in C01.</p>
+<pre>&amp; $py -m pytest tests/ -q -p no:cacheprovider --basetemp="$out/full" --junitxml="$out/full.xml"
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test -p studio-core --locked -- --include-ignored --test-threads=1
+cargo test -p forge3d-studio-shell --locked --lib -- --include-ignored --test-threads=1
+npm run check
+npm test
+node --test scripts/vp01/*.test.mjs scripts/vp03/*.test.mjs
+npm run build
+git diff --check
+npm run package:windows</pre>
+<h3>Source records</h3>
+<p>Everything needed to read the roadmap is embedded. The following audit links require the original workspace layout. Public source links require internet access.</p>
+<ul>
+<li><a href="../output/playwright/anvil-peak/rev3/implementation_plan.md">Rev 3 specification and historical ledger</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/release-qualification.md">Qualification report</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/task-evidence.md">Task evidence</a></li>
+<li><a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/engine-audit/assessment.md">Engine assessment</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/engine-audit/paired-1531.log">Public failures</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/engine-audit/paired-1490.log">Control passes</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/engine-audit/probe.py">Diagnostic script</a></li>
+<li><a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/engine-audit/probe-1531.log">Public trace</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/engine-audit/probe-1490.log">Control trace</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/candidate-F-artifact-verification.json">Candidate F</a> · <a href="../output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z/candidate-G-source-delta.json">Candidate G input delta</a></li>
+<li><a href="https://github.com/milos-agathon/forge3d/commit/9804091086364a1824ea8bb0e7f9f2a172fddf45">Pinned engine source</a> · <a href="https://pypi.org/project/forge3d/1.49.0/">PyPI 1.49.0</a> · <a href="https://pypi.org/project/forge3d/1.53.1/">PyPI 1.53.1</a></li></ul>
+</section>
+</div>
+<div class="foot">Review marks are personal reading aids. A release decision requires recorded evidence for every applicable test.</div>
+</div></main></div><div id="notice" role="status" hidden></div>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const iconPaths={menu:'M3 6h18M3 12h18M3 18h18',close:'M5 5l14 14M5 19L19 5',down:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',print:'M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6zM17 11h1',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',list:'M9 5h12M9 12h12M9 19h12M3 5h1m-1 7h1m-1 7h1',layers:'M12 3l10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',book:'M5 3h14v18H5zM8 3v18m3-13h5m-5 4h4',expand:'M8 8l4-4 4 4m-8 8 4 4 4-4',chev:'M5 9l7 7 7-7',copy:'M8 8h12v13H8zM4 16H3V3h12v2',arrow:'M4 12h16m-6-6 6 6-6 6'};
+function icon(n){return '<svg class="icon '+n+'" viewBox="0 0 24 24" aria-hidden="true"><path d="'+iconPaths[n]+'"/></svg>'}
+$$('[data-icon]').forEach(el=>el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)));
+const referenceMarkup=$('#evidence').outerHTML;
+const rows=$$('#list article.task').map(el=>{
+ const id=el.id,status=el.dataset.status;
+ return {id,status,owner:el.dataset.owner,group:status?'R'+id.split('.')[0]:id[0],
+ deps:Array.from(el.querySelectorAll('a.dep'),a=>a.textContent),
+ title:el.querySelector('h3').textContent,file:el.querySelector('.location').textContent,
+ goal:el.querySelector('.body p').textContent,tests:Array.from(el.querySelectorAll('ol li'),li=>li.textContent),
+ proof:el.querySelector('.proofText').textContent};
+});
+if(rows.length!==81)throw Error("Incomplete roadmap markup");
+const byId=Object.fromEntries(rows.map(t=>[t.id,t]));
+const phases={
+A:['Baseline','Freeze the evidence','Identify the exact binaries and reproduce all seven failures before changing a contract.'],
+B:['Safeguards','Protect Studio exports','Start after A04. Studio can prevent misleading output while the engine team works on phase C.'],
+C:['Engine','Restore the engine contracts','Start after A04 in parallel with B. C02 through C06 can proceed independently after the upstream audit.'],
+D:['Integration','Connect the tested wheel','Merge the two workstreams only after B05 and C07 pass. Exercise both adapters before packaging.'],
+E:['Qualification','Qualify the actual products','E03 and E04 can run together after extraction. Test the selected engine, app and host as one combination.'],
+F:['Release','Make the release decision','Reconcile the Rev 3 ledger, prove rollback and identify the exact artifacts that may ship.'],
+R0:['Integrity','Project integrity','Freeze the starting point and prove rollback and replacement semantics.'],
+R1:['Commands','Commands and file safety','Verify each operation independently against both successful and failed transactions.'],
+R2:['Interaction','Navigation and accessible controls','Keep external automation disabled unless its separate approval and security checks pass.'],
+R3:['Eco','Eco and service lifetime','Keep Auto on High until measured hardware evidence supports a policy change.'],
+R4:['Raster','Compatibility rendering','Preserve synchronous presentation and exact displayed-frame picking.'],
+R5:['Interface','Brand and launch experience','Check the packaged UI and icon assets at native size.'],
+R6:['Validation','Qualification and sign-off','Report each supported combination independently. Final authority belongs to F02.'],
+RW:['Windows','Windows distribution','Use clean machines for installation evidence. An extracted app is only a payload test.']};
+const core=Object.keys(phases).filter(k=>k.length===1),rev=Object.keys(phases).filter(k=>k.length===2);
+const pageCount=k=>rows.filter(t=>t.group===k).length;
+function terrain(){
+ let lines='', p=(x,y)=>{let X=(x-.52)*2,Y=(y-.5)*2,amp=(a,b,w,s)=>Math.exp(-((X-a)**2/w+(Y-b)**2/s)), h=122*amp(-.08,-.02,.106,.092)+76*amp(.32,.1,.07,.055)+61*amp(-.48,-.15,.064,.13)+41*amp(.03,.46,.19,.075)+48*amp(.5,-.39,.08,.1);h*=1+.075*Math.sin(17*X+7*Y)+.045*Math.cos(19*Y-9*X);return [(265+170*X-100*Y).toFixed(1),(175+32*X+58*Y-h).toFixed(1)]};
+ const path=(a,attr)=>'<path d="M'+a.map(q=>q.join(',')).join('L')+'" '+attr+'/>';
+ for(let j=0;j<=48;j++){let a=Array.from({length:111},(_,i)=>p(i/110,j/48));if(j){let b=Array.from({length:111},(_,i)=>p(1-i/110,(j-1)/48));lines+=path(a.concat(b),'fill="#f8f8f4" stroke="none"')}
+ lines+=path(a,'fill="none" stroke="'+(j%6?'#c36937':'#a24216')+'" stroke-width="'+(j%6?'.82':'1.45')+'"');if(j)for(let i=0;i<=110;i+=5)lines+=path([p(i/110,(j-1)/48),a[i]],'stroke="#d69870" stroke-width=".55" fill="none"')}
+ $('#terrain').innerHTML=lines;
+}
+terrain();
+const key='forge3d-roadmap-review-20261207-v1';
+let reviewed=new Set(),memoryOnly=false;
+try{reviewed=new Set(JSON.parse(localStorage.getItem(key)||'[]').filter(id=>byId[id]))}catch{memoryOnly=true}
+function progress(){
+ $('#reviewTotal').innerHTML='<b>'+reviewed.size+' / '+rows.length+'</b> reviewed';
+ $('#bar').style.width=100*reviewed.size/rows.length+'%';
+ if(memoryOnly)$('#storage').textContent='Session only. Export to retain marks.';
+}
+function save(){try{localStorage.setItem(key,JSON.stringify([...reviewed]))}catch{memoryOnly=true}progress()}
+function navButton(id,title,n,symbol){return '<button class="nav" data-page="'+id+'">'+(symbol?icon(symbol):'<span class="num">0'+(core.indexOf(id)+1)+'</span>')+'<span>'+title+'</span>'+(n?'<span class="count">'+n+'</span>':'')+'</button>'}
+$('#links').innerHTML=navButton('all','Delivery plan',27,'list')+'<div class="eyebrow navcap">Work sequence</div>'+core.map(k=>navButton(k,({A:'Baseline',B:'Studio safeguards',C:'Forge3D engine',D:'Integration',E:'Qualification',F:'Release'})[k],pageCount(k))).join('')+'<div class="eyebrow navcap">Reference</div>'+navButton('rev','Rev 3 checks',54,'layers')+navButton('evidence','Evidence & tests',0,'book');
+$('#steps').innerHTML=core.map((k,i)=>'<button data-page="'+k+'" class="step" title="'+esc(phases[k][1])+'"><span class="num">0'+(i+1)+'</span>'+phases[k][0]+'</button>').join('');
+let view='all', openIds=new Set(['A01']),printing=false,timer;
+function tell(message){const el=$('#notice');el.textContent=message;el.hidden=false;clearTimeout(timer);timer=setTimeout(()=>el.hidden=true,3200)}
+const taskLink=id=>'<button class="dep" data-jump="'+id+'" title="'+esc(byId[id].title)+'">'+id+'</button>';
+function task(t){
+ const label=t.status||t.owner,cl=label==='Forge3D'?'forge':label==='Joint'?'joint':'';
+ return '<details class="task '+(reviewed.has(t.id)?'reviewed':'')+'" id="task-'+t.id+'" '+(openIds.has(t.id)||printing?'open':'')+'><summary><span class="id">'+t.id+'</span><strong>'+esc(t.title)+'</strong><span class="tag '+cl+'">'+esc(label)+'</span>'+icon('chev')+'</summary><div class="body"><div class="location">'+esc(t.file)+'</div>'+(t.status?'<h4 class="eyebrow">Recorded position</h4>':'')+'<p>'+esc(t.goal)+'</p><div class="info"><span class="meta">'+(t.status?'Related work':'Requires')+'</span>'+(t.deps.length?t.deps.map(taskLink).join(''):'<span class="tiny">Start here · no prerequisite</span>')+(t.id==='F01'?'<button class="dep" data-page="rev">All Rev 3 checks</button>':'')+(t.id==='A03'||t.id==='D03'||t.id==='E01'?'<button class="dep" data-page="evidence">Test protocol</button>':'')+'</div><h4 class="eyebrow">Definition of done</h4><ol>'+t.tests.map(c=>'<li>'+esc(c)+'</li>').join('')+'</ol><div class="proof"><span class="meta">Evidence to retain</span>'+esc(t.proof)+'</div><div class="review"><label><input type="checkbox" data-check="'+t.id+'" '+(reviewed.has(t.id)?'checked':'')+'>Reviewed</label><button class="textbtn" data-copy="'+t.id+'">'+icon('copy')+'Copy task</button></div></div></details>'
+}
+function render(){
+ const isRev=view==='rev',isEv=view==='evidence',single=core.includes(view);
+ const title=isEv?'Evidence & tests':isRev?'Rev 3 checks':single?phases[view][1]:'Release roadmap';
+ $('#heading').textContent=title;$('#bread').textContent=single?phases[view][0]:isEv?'Evidence':isRev?'Rev 3 checks':'Delivery plan';
+ $('#intro').textContent=isEv?'The Studio pin and the public Windows wheels expose different rendering behavior. Use these controls to prove the next build.':isRev?'The inherited Studio requirements, with historical status and a specific verification procedure for each. Recheck them against the next candidate.':single?phases[view][2]:'Protect Studio exports, restore the missing Forge3D features and verify both products against the same scenes.';
+ $('#tiles').innerHTML=isRev?['Done','Partial','Open','Conditional'].map(s=>'<span><b>'+rows.filter(t=>t.status===s).length+'</b>'+s+'</span>').join(''):isEv?'<span><b>7 / 7</b>passed on the pin</span><span><b>0 / 7</b>passed on 1.53.1</span>':single?'<span><b>'+pageCount(view)+'</b>tasks</span><button class="evidenceLink" data-page="all">All six phases '+icon('arrow')+'</button>':'<span><b>27</b>delivery tasks</span><button class="evidenceLink" data-page="rev">54 Studio checks</button><button class="evidenceLink" data-page="evidence">Why release is on hold '+icon('arrow')+'</button>';
+ $('#steps').hidden=isEv||isRev;$('#toolbar').hidden=isEv;$('#match').hidden=isEv;
+ $('#owner').hidden=isRev;$('#status').hidden=!isRev;
+ $$('.nav').forEach(b=>b.setAttribute('aria-current',String(b.dataset.page===view)));
+ $$('.step').forEach(b=>b.classList.toggle('active',b.dataset.page===view||view==='all'&&b.dataset.page==='A'));
+ const q=$('#query').value.trim().toLowerCase(), owner=$('#owner').value,st=$('#status').value,rv=$('#reviewFilter').value;
+ const filtered=Boolean(q||owner||st||rv);
+ const groups=printing?core.concat(rev):single?[view]:isRev?rev:isEv?[]:core;
+ const visible=rows.filter(t=>groups.includes(t.group)&&(printing||((!owner||owner===t.owner)&&(!st||st===t.status)&&(!rv||reviewed.has(t.id)===(rv==='yes'))&&q.split(/\s+/).every(term=>[t.id,t.title,t.file,t.goal,...t.tests,t.proof,t.owner,t.status].join(' ').toLowerCase().includes(term)))));
+ $('#query').placeholder=isRev?'Search all 54 Studio checks…':single?'Search this phase…':'Search all 27 delivery tasks…';
+ $('#count').textContent=visible.length+' of '+rows.filter(t=>groups.includes(t.group)).length+(isRev?' checks':' tasks')+(isRev?' · Historical status':single?' · Phase '+view:' · Phases B and C can run in parallel');
+ $('#clear').hidden=!filtered;
+ $('#list').innerHTML=groups.map(k=>{
+ const items=visible.filter(t=>t.group===k);if(!items.length)return '';
+ return '<section class="section" aria-label="'+esc(phases[k][1])+'">'+(single&&!printing?'':'<div class="groupHead"><span class="phaseNo">'+(k.startsWith('R')?'§'+k.slice(1):k)+'</span><div><h2>'+esc(phases[k][1])+'</h2><p>'+esc(phases[k][2])+'</p></div><span class="meta">'+items.length+(items.length===1?' task':' tasks')+'</span></div>')+'<div class="tasks">'+items.map(task).join('')+'</div></section>'}).join('')+(isEv||printing?referenceMarkup:visible.length?'':'<div class="empty"><h3>No matching tasks</h3><p>Search this section using fewer words or clear your filters.</p><button class="action" data-reset>Clear filters</button></div>');
+ if(single&&!printing&&visible.length){let i=core.indexOf(view);$('#list').insertAdjacentHTML('beforeend','<div style="margin:-10px 0 32px"><button class="action" data-page="'+(core[i+1]||'rev')+'">'+(i===5?'Review Studio checks':'Next · '+phases[core[i+1]][1])+icon('arrow')+'</button></div>')}
+ if(printing)$$('#list details').forEach(d=>d.open=true);
+ updateExpand();progress()
+}
+function updateExpand(){let list=$$('details.task');$('#expand').disabled=!list.length;$('#expand').innerHTML=icon('expand')+(list.length&&list.every(d=>d.open)?'Collapse all':'Expand all')}
+function reset(){['query','owner','status','reviewFilter'].forEach(id=>$('#'+id).value='')}
+function menu(open){document.body.classList.toggle('menu-open',open);$('#menu').setAttribute('aria-expanded',String(open));if(open)$('#closeMenu').focus()}
+function route(){
+ const hash=location.hash.slice(1);if(hash==='content'&&document.documentElement.classList.contains('interactive'))return;
+ const target=rows.find(t=>t.id===hash);
+ view=target?(target.status?'rev':target.group):[...core,'rev','evidence'].includes(hash)?hash:'all';
+ menu(false);reset();openIds=new Set([target?target.id:view==='all'?'A01':view==='rev'?'0.1':view+'01']);render();
+ if(target){const node=document.getElementById('task-'+target.id);node.scrollIntoView({block:'start'});node.querySelector('summary').focus({preventScroll:true})}
+ else {window.scrollTo(0,0);$('#content').focus({preventScroll:true})}
+}
+function go(id){if(location.hash==='#'+id)route();else location.hash=id}
+window.addEventListener('hashchange',route);
+document.addEventListener('click',async e=>{
+ const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.page||b.dataset.jump){go(b.dataset.page||b.dataset.jump);return}
+ if(b.hasAttribute('data-reset')||b.id==='clear'){reset();render();$('#query').focus()}
+ if(b.dataset.copy){const t=byId[b.dataset.copy],text=[t.id+' · '+t.title,t.owner+' | '+t.file,'Dependencies / references · '+(t.deps.join(', ')||'None'),t.goal,'Definition of done',...t.tests.map((s,i)=>i+1+'. '+s),'Evidence · '+t.proof].join('\n');
+ try{await navigator.clipboard.writeText(text);tell('Copied '+t.id)}catch{const area=document.createElement('textarea');area.value=text;document.body.append(area);area.select();let ok=false;try{ok=document.execCommand('copy')}catch{}area.remove();b.focus();if(ok)tell('Copied '+t.id);else window.prompt('Copy the selected task',text)}}
+});
+$('#list').addEventListener('toggle',e=>{const el=e.target;if(!el.matches('details.task')||printing||!el.isConnected)return;let id=el.id.slice(5);if(el.open)openIds.add(id);else openIds.delete(id);updateExpand()},true);
+$('#list').addEventListener('change',e=>{if(!e.target.dataset.check)return;let id=e.target.dataset.check;if(e.target.checked)reviewed.add(id);else reviewed.delete(id);save();e.target.closest('.task').classList.toggle('reviewed',e.target.checked);if($('#reviewFilter').value)render()});
+$('#query').oninput=render;['owner','status','reviewFilter'].forEach(id=>$('#'+id).onchange=render);
+$('#expand').onclick=()=>{const els=$$('details.task'),state=els.some(d=>!d.open);els.forEach(d=>{d.open=state;let id=d.id.slice(5);if(state)openIds.add(id);else openIds.delete(id)});updateExpand()};
+$('#saveReview').onclick=()=>{const blob=new Blob([JSON.stringify({roadmap:'Forge3D + Studio · 2026-12-07',type:'Personal review marks only',exported:new Date().toISOString(),reviewed:rows.filter(t=>reviewed.has(t.id)).map(t=>({id:t.id,title:t.title})),unreviewed:rows.filter(t=>!reviewed.has(t.id)).map(t=>t.id)},null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='forge3d-roadmap-review.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);tell('Review exported')};
+$('#menu').onclick=()=>menu(true);$('#closeMenu').onclick=$('#shade').onclick=()=>{menu(false);$('#menu').focus()};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.body.classList.contains('menu-open')){$('#closeMenu').click();return}if(e.key==='/'&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)&&view!=='evidence'){e.preventDefault();menu(false);$('#query').focus()}if(e.key==='Tab'&&document.body.classList.contains('menu-open')){const a=$$('#side button');if(e.shiftKey&&e.target===a[0]){e.preventDefault();a.at(-1).focus()}else if(!e.shiftKey&&e.target===a.at(-1)){e.preventDefault();a[0].focus()}}});
+window.addEventListener('resize',()=>{if(innerWidth>940)menu(false)});
+$('#print').onclick=()=>window.print();let prior;
+window.addEventListener('beforeprint',()=>{if(printing)return;printing=true;prior=[view,scrollY];view='all';render()});
+window.addEventListener('afterprint',()=>{if(!printing)return;printing=false;view=prior[0];render();scrollTo(0,prior[1])});
+</script>
+<script>route();document.documentElement.classList.add("interactive")</script></body></html>

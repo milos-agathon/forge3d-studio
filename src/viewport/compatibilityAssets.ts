@@ -8,8 +8,8 @@ import { primitiveGeometry } from "./viewportGeometry";
 import type { CompatibilityPart } from "./compatibilityEditor";
 import type { CompatibilityGeometry, CompatibilityImage } from "./compatibilityRaster";
 
-export async function readViewportImage(path: string, drape: boolean, signal: AbortSignal) {
-  const { base64 } = await (drape ? bridge.rasterPreview(path, 2048) : bridge.readImageAsset(path));
+export async function readViewportImage(path: string, drape: boolean, signal: AbortSignal, drapeWidth = 2048) {
+  const { base64 } = await (drape ? bridge.rasterPreview(path, drapeWidth) : bridge.readImageAsset(path));
   signal.throwIfAborted();
   const image = new Image();
   const cancel = () => image.removeAttribute("src");
@@ -25,8 +25,8 @@ export async function readViewportImage(path: string, drape: boolean, signal: Ab
   }
 }
 
-export async function readCompatibilityImage(source: AssetSource, drape: boolean, signal: AbortSignal): Promise<CompatibilityImage> {
-  const image = await readViewportImage(source.path, drape, signal);
+export async function readCompatibilityImage(source: AssetSource, drape: boolean, signal: AbortSignal, drapeWidth = 2048): Promise<CompatibilityImage> {
+  const image = await readViewportImage(source.path, drape, signal, drapeWidth);
   const canvas = new OffscreenCanvas(image.naturalWidth, image.naturalHeight);
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Could not decode the viewport image into pixels");

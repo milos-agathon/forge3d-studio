@@ -354,7 +354,34 @@ pub fn load(path: &Path) -> Result<Project, StudioError> {
 /// `rename` is atomic), removed on any failure, and never left behind on
 /// success.
 pub fn save_atomic(path: &Path, project: &Project) -> Result<(), StudioError> {
-    if path.is_dir() {
+    save_with_check(path, project, false, || Ok(()))
+}
+
+pub(crate) fn save_with_check(
+    path: &Path,
+    project: &Project,
+    exclusive: bool,
+    check: impl FnOnce() -> Result<(), StudioError>,
+) -> Result<(), StudioError> {
+    if exclusive {
+        // The session has already checked protected source identity.
+        // Check the destination again when publishing the temporary file.
+        match path.symlink_metadata() {
+            Ok(_) => {
+                return Err(StudioError::invalid(format!(
+                    "Output already exists: {}",
+                    path.display()
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(StudioError::Write {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        }
+    } else if path.is_dir() {
         return Err(StudioError::invalid(format!(
             "{} is a directory, not a project file",
             path.display()
@@ -383,18 +410,37 @@ pub fn save_atomic(path: &Path, project: &Project) -> Result<(), StudioError> {
         crate::now_unix_ms()
     ));
 
+    let mut file = File::create_new(&tmp).map_err(|source| StudioError::Write {
+        path: tmp.clone(),
+        source,
+    })?;
     let written = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
         Ok(())
     })();
     if let Err(source) = written {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(StudioError::Write { path: tmp, source });
     }
 
-    if let Err(source) = fs::rename(&tmp, path) {
+    drop(file);
+    if let Err(error) = check() {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    // Link publication fails atomically if a destination appeared after preflight.
+    let publish = if exclusive {
+        let result = fs::hard_link(&tmp, path);
+        if result.is_ok() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    } else {
+        fs::rename(&tmp, path)
+    };
+    if let Err(source) = publish {
         let _ = fs::remove_file(&tmp);
         return Err(StudioError::Write {
             path: path.to_path_buf(),

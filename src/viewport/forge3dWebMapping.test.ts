@@ -109,13 +109,14 @@ const base: BackendState = { preference: "auto", mode: "solid", gpu: true,
   terrainCount: 1, transformSupported: true };
 const cases: [Partial<BackendState>, string, string][] = [
   [{}, "forge3d-web", "WebGPU available"], [{ preference: "forge3d-web" }, "forge3d-web", "WebGPU available"],
-  [{ mode: "rendered" }, "native", "Rendered mode"], [{ preference: "three" }, "three", "View menu override"],
-  [{ gpu: false, preference: "forge3d-web" }, "three", "WebGPU unavailable"],
+  [{ mode: "rendered" }, "native", "Rendered mode"], [{ preference: "compatibility" }, "compatibility", "View menu override"],
+  [{ gpu: false, preference: "forge3d-web" }, "compatibility", "WebGPU unavailable"],
   [{ mode: "material" }, "forge3d-web", "WebGPU available"],
-  [{ terrainCount: 0 }, "forge3d-web", "WebGPU available"], [{ terrainCount: 2 }, "three", "Multiple visible terrains"],
-  [{ transformSupported: false }, "three", "Terrain transform"],
+  [{ terrainCount: 0 }, "forge3d-web", "WebGPU available"], [{ terrainCount: 2 }, "unavailable", "WebGPU preview supports one visible terrain"],
+  [{ transformSupported: false }, "unavailable", "WebGPU preview requires an unrotated, uniformly scaled terrain"],
   ...["DEVICE_REQUEST_FAILED", "DEVICE_LOST", "SURFACE_LOST", "OUT_OF_MEMORY", "RUNTIME_DISPOSED", "Material path unavailable"]
-    .map(reason => [{ failure: reason }, "three", reason] as [Partial<BackendState>, string, string]),
+    .map(reason => [{ failure: reason }, "compatibility", reason] as [Partial<BackendState>, string, string]),
+  [{ presentationFailure: "Material path unavailable" }, "unavailable", "Material path unavailable"],
 ];
 for (const [delta, backend, reason] of cases) {
   assert.deepEqual(chooseViewportBackend({ ...base, ...delta }), { backend, reason });

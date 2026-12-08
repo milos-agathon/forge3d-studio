@@ -1,14 +1,21 @@
+import type {
+  EngineStatus,
+  JobReceipt,
+  MeshReport,
+  Project,
+  RenderAdmissionResult,
+  RenderErrorInfo,
+  RenderQuality,
+} from "../bridge/types";
+
 /**
  * Offline render queue — the pure half.
  *
  * The viewport scheduler is "newest wins" (a preview is disposable). Offline
  * work is the opposite: a still or a frame sequence is a job that must run to
  * completion, in order, with visible progress and a cancel that stops between
- * frames. This module owns the job state machine; `session.tsx` owns the IPC.
- *
- * Keeping the rules here means the queue can be tested without a shell: order,
- * the single-running invariant, progress, and what "cancel" means for a job
- * that is already inside a frame.
+ * frames. This module owns the job state machine and capability admission
+ * mirror; `session.tsx` owns the IPC.
  */
 
 export type RenderJobKind = "still" | "sequence";
@@ -17,8 +24,13 @@ export type RenderJobStatus = "queued" | "running" | "done" | "failed" | "cancel
 
 export interface RenderJob {
   id: string;
+  requestId?: string;
   /** Project session this job was queued against; never retarget it. */
   sessionId: number;
+  revision?: number;
+  sequence?: number;
+  /** Engine fingerprint frozen at enqueue time; mismatch at dispatch rejects as stale (B02). */
+  engineFingerprint?: string | null;
   kind: RenderJobKind;
   label: string;
   /** Frames to render; 1 for a still. */
@@ -29,14 +41,204 @@ export interface RenderJob {
   /** File for a still, directory for a sequence. */
   output: string;
   error: string | null;
+  errorCode?: string | null;
+  remediation?: string | null;
+  missingCapabilities?: string[];
+  outputFiles?: string[];
+  meshReport?: MeshReport | null;
+  receipt?: JobReceipt | null;
 }
 
 export interface RenderJobInput {
+  id?: string;
+  requestId?: string;
   sessionId: number;
+  revision?: number;
+  sequence?: number;
+  engineFingerprint?: string | null;
   kind: RenderJobKind;
   label: string;
   total: number;
   output: string;
+}
+
+/**
+ * Derive the exact sorted A04 capability set required by a frozen project
+ * request. Mirrors `studio_core::renderer_contract::expand_required_capabilities`.
+ */
+export function deriveRequiredCapabilities(
+  project: Project,
+  kind: "preview" | "still" | "keyed-frame",
+  quality: RenderQuality = kind === "preview" ? "preview" : "final",
+): string[] {
+  const effectiveQuality: RenderQuality = kind === "preview" ? quality : "final";
+  const caps = new Set<string>(["render.terrain_still"]);
+  if (kind === "keyed-frame") {
+    caps.add("render.keyed_frame");
+  }
+
+  const hasVisibleTerrain = project.scene.objects.some(
+    (obj) => obj.visible && obj.kind.type === "terrain",
+  );
+  const hasVisibleGltfMesh =
+    hasVisibleTerrain &&
+    project.scene.objects.some(
+      (obj) =>
+        obj.visible &&
+        obj.kind.type === "mesh" &&
+        obj.kind.source.type === "gltf",
+    );
+  if (hasVisibleGltfMesh) {
+    caps.add("mesh.camera_projection");
+    caps.add("frame.terrain_projection");
+  }
+
+  const render = project.render;
+  if (render.sky && render.environment) {
+    caps.add("sky.hdri_backdrop");
+  }
+  if (Number.isFinite(render.iblIntensity) && Math.abs(render.iblIntensity - 1.0) > 1e-6) {
+    caps.add("lighting.ibl_intensity");
+  }
+
+  if (effectiveQuality === "final") {
+    if (render.stillAov.albedo) {
+      caps.add("frame.in_memory_aov");
+      caps.add("aov.albedo");
+    }
+    if (render.stillAov.normal) {
+      caps.add("frame.in_memory_aov");
+      caps.add("aov.normal");
+    }
+    if (render.stillAov.depth) {
+      caps.add("frame.in_memory_aov");
+      caps.add("aov.depth");
+    }
+    if (render.stillDenoise) {
+      caps.add("denoise.oidn_runtime");
+      caps.add("frame.in_memory_aov");
+      caps.add("aov.albedo");
+      caps.add("aov.normal");
+      caps.add("aov.depth");
+    }
+  }
+
+  for (const layer of project.cartography ?? []) {
+    if (!layer.visible) continue;
+    if (layer.type === "plate" && (quality === "final" || kind !== "preview")) {
+      caps.add("frame.in_memory_aov");
+      caps.add("aov.depth");
+    } else if (
+      layer.type === "vector" ||
+      layer.type === "polygon" ||
+      layer.type === "graticule" ||
+      layer.type === "labels"
+    ) {
+      caps.add("frame.terrain_projection");
+    }
+  }
+
+  return [...caps].sort();
+}
+
+/**
+ * Pure client-side mirror of native B02 render admission. Used by UI menus,
+ * command palette, and queue pre-checks; native IPC enforces the exact same
+ * check before dispatch and cannot be bypassed.
+ */
+export function evaluateRenderAdmission(
+  project: Project,
+  engine: EngineStatus | null | undefined,
+  kind: "preview" | "still" | "keyed-frame",
+  quality: RenderQuality = kind === "preview" ? "preview" : "final",
+  expectedEngineFingerprint?: string | null,
+): RenderAdmissionResult {
+  const required = deriveRequiredCapabilities(project, kind, quality);
+  const currentFp = engine?.identity?.fingerprint ?? null;
+
+  if (expectedEngineFingerprint && expectedEngineFingerprint !== currentFp) {
+    const error: RenderErrorInfo = {
+      code: "stale_session_or_engine",
+      message: "Engine identity changed between enqueue and dispatch; stale render admission rejected.",
+      retryable: true,
+      remediation: "Recheck the Forge3D engine status and re-submit the render job.",
+    };
+    return {
+      admitted: false,
+      status: "stale",
+      requiredCapabilities: required,
+      missingCapabilities: [],
+      engineFingerprint: currentFp,
+      error,
+    };
+  }
+
+  if (!engine || !engine.available) {
+    const error: RenderErrorInfo = {
+      code: "capability_unsupported",
+      message: engine ? `Cannot render: ${engine.detail}` : "Forge3D engine has not been verified yet.",
+      retryable: true,
+      missingCapabilities: required,
+      remediation:
+        engine?.remediation ??
+        "Install forge3d, rasterio and Pillow and set FORGE3D_STUDIO_PYTHON.",
+    };
+    return {
+      admitted: false,
+      status: "unsupported",
+      requiredCapabilities: required,
+      missingCapabilities: required,
+      engineFingerprint: currentFp,
+      error,
+    };
+  }
+
+  const caps = engine.capabilities ?? {};
+  const missing = required.filter((cap) => caps[cap]?.status !== "verified");
+  if (missing.length > 0) {
+    let code = "capability_unsupported";
+    if (quality === "final" && project.render.stillDenoise && missing.includes("denoise.oidn_runtime")) {
+      code = "denoise_unavailable";
+    } else if (
+      quality === "final" &&
+      (project.cartography ?? []).some((l) => l.visible && l.type === "plate") &&
+      (missing.includes("aov.depth") || missing.includes("frame.in_memory_aov"))
+    ) {
+      code = "plate_depth_unavailable";
+    } else if (
+      quality === "final" &&
+      (project.render.stillAov.albedo || project.render.stillAov.normal || project.render.stillAov.depth) &&
+      missing.some((m) => m.startsWith("aov.") || m === "frame.in_memory_aov")
+    ) {
+      code = "aov_unavailable";
+    }
+    const remediation = `Required capabilities not verified on the selected engine: ${missing.join(", ")}. ${
+      engine.remediation ?? "Select a qualified Forge3D engine build or disable unsupported features."
+    }`;
+    const error: RenderErrorInfo = {
+      code,
+      message: `Render rejected: selected Forge3D engine (${engine.packageVersion ?? "unknown"}) does not verify required capabilities [${missing.join(", ")}].`,
+      retryable: false,
+      missingCapabilities: missing,
+      remediation,
+    };
+    return {
+      admitted: false,
+      status: "unsupported",
+      requiredCapabilities: required,
+      missingCapabilities: missing,
+      engineFingerprint: currentFp,
+      error,
+    };
+  }
+
+  return {
+    admitted: true,
+    status: "ok",
+    requiredCapabilities: required,
+    missingCapabilities: [],
+    engineFingerprint: currentFp,
+  };
 }
 
 /** A queued job, with a stable id and a whole number of frames. */
@@ -44,8 +246,12 @@ export function newRenderJob(input: RenderJobInput): RenderJob {
   const total =
     Number.isFinite(input.total) && input.total > 0 ? Math.floor(input.total) : 1;
   return {
-    id: crypto.randomUUID(),
+    id: input.id ?? crypto.randomUUID(),
+    requestId: input.requestId ?? crypto.randomUUID(),
     sessionId: input.sessionId,
+    revision: input.revision,
+    sequence: input.sequence,
+    engineFingerprint: input.engineFingerprint ?? null,
     kind: input.kind,
     label: input.label,
     total,
@@ -81,15 +287,6 @@ export function jobProgress(job: RenderJob): number {
   return Math.min(1, Math.max(0, job.done / job.total));
 }
 
-/**
- * Whether Cancel can stop this job now.
- *
- * A queued job can always be dropped. A running sequence stops between frames,
- * so it can be cancelled. A running still is a single frame already inside the
- * renderer — cancelling would mean killing the renderer session, which would
- * also take down any viewport frame in flight, so the button is disabled and
- * the completion marks it done.
- */
 export function canCancelJob(job: RenderJob): boolean {
   if (job.status === "queued") return true;
   return job.status === "running" && job.kind === "sequence";
@@ -98,6 +295,12 @@ export function canCancelJob(job: RenderJob): boolean {
 export interface RenderJobFailure {
   status: "cancelled" | "failed";
   error: string | null;
+  errorCode?: string | null;
+  remediation?: string | null;
+  missingCapabilities?: string[];
+  outputFiles?: string[];
+  meshReport?: MeshReport | null;
+  receipt?: JobReceipt | null;
 }
 
 /** Classify an IPC failure without depending on React's publication order. */
@@ -107,15 +310,57 @@ export function renderJobFailure(
   explicitlyCancelled: boolean,
   cause: unknown,
 ): RenderJobFailure {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  const stale = job.sessionId !== currentSessionId || message.includes("studio.session_mismatch");
-  if (explicitlyCancelled || stale) {
+  const detail = typeof cause === "object" && cause !== null ? (cause as Record<string, unknown>) : undefined;
+  const message =
+    detail && typeof detail.message === "string" ? detail.message : String(cause);
+  const partial =
+    detail && Array.isArray(detail.outputFiles)
+      ? detail.outputFiles.filter((file): file is string => typeof file === "string" && file.length > 0)
+      : [];
+  const outputFiles = [...new Set([...(job.outputFiles ?? []), ...partial])];
+  const published = outputFiles.length ? { outputFiles } : {};
+  const errorCode =
+    detail && typeof detail.code === "string" ? detail.code : null;
+  const remediation =
+    detail && typeof detail.remediation === "string" ? detail.remediation : null;
+  const missingCapabilities =
+    detail && Array.isArray(detail.missingCapabilities)
+      ? detail.missingCapabilities.filter((c): c is string => typeof c === "string" && c.length > 0)
+      : undefined;
+  const receipt =
+    detail && typeof detail.receipt === "object" && detail.receipt !== null
+      ? (detail.receipt as JobReceipt)
+      : null;
+  const meshReport =
+    receipt?.meshReport ??
+    (detail && typeof detail.meshReport === "object" && detail.meshReport !== null
+      ? (detail.meshReport as MeshReport)
+      : null);
+  const staleEngine = errorCode === "stale_session_or_engine";
+  const staleProject =
+    !staleEngine &&
+    (job.sessionId !== currentSessionId || message.includes("studio.session_mismatch"));
+  if (explicitlyCancelled || staleProject) {
     return {
       status: "cancelled",
-      error: stale ? "Project changed before render" : null,
+      error: staleProject ? "Project changed before render" : null,
+      errorCode: errorCode ?? (staleProject ? "stale_session_or_engine" : "cancelled"),
+      remediation,
+      receipt,
+      meshReport,
+      ...published,
     };
   }
-  return { status: "failed", error: message };
+  return {
+    status: "failed",
+    error: message,
+    errorCode,
+    remediation,
+    ...(missingCapabilities?.length ? { missingCapabilities } : {}),
+    receipt,
+    meshReport,
+    ...published,
+  };
 }
 
 /** Counts for the queue header. */
@@ -141,4 +386,66 @@ export function queueSummary(jobs: RenderJob[]): {
 /** Drop finished/failed/cancelled entries, keeping anything still pending. */
 export function clearFinishedJobs(jobs: RenderJob[]): RenderJob[] {
   return jobs.filter((job) => job.status === "queued" || job.status === "running");
+}
+
+/**
+ * Reconcile a Command Forge receipt with live render queue jobs so command
+ * history / receipts can NEVER falsely report success ("applied"/"queued") when
+ * a render fails at the final mesh boundary (`mesh_missing_or_failed`) or
+ * publication boundary (B03 DoD #3).
+ */
+export function reconcileCommandReceiptWithJobs<
+  T extends {
+    status: string;
+    code: string | null;
+    message: string;
+    jobId?: string;
+    steps: { id: string; status: string; jobId?: string }[];
+  },
+>(receipt: T | undefined, jobs: RenderJob[]): T | undefined {
+  if (!receipt) return undefined;
+  const linkedId =
+    receipt.jobId ?? receipt.steps.find((s) => Boolean(s.jobId))?.jobId;
+  if (!linkedId) return receipt;
+  const job = jobs.find((j) => j.id === linkedId);
+  if (!job || (job.status !== "failed" && job.status !== "cancelled")) {
+    return receipt;
+  }
+  const terminalStatus = job.status === "cancelled" ? "cancelled" : "failed";
+  const terminalCode =
+    job.errorCode ?? (terminalStatus === "cancelled" ? "cancelled" : "failed");
+  const detail = [job.error, job.remediation].filter(Boolean).join(" ");
+  return {
+    ...receipt,
+    status: terminalStatus,
+    code: terminalCode,
+    message: detail || `Render job ${terminalStatus}`,
+    steps: receipt.steps.map((step) =>
+      step.jobId === linkedId || step.id === "render"
+        ? { ...step, status: terminalStatus }
+        : step,
+    ),
+  };
+}
+
+// A transport retry reuses the same key. A deliberate new Run gets a fresh key.
+// Admission is synchronous, including insertion into the authoritative job list.
+export class StillAdmissions {
+  private entries = new Map<string, { fingerprint: string; id: string }>();
+
+  admit(session: number, key: string, fingerprint: string, enqueue: () => string, active: (id: string) => boolean) {
+    const scoped = session + ":" + key;
+    const prior = this.entries.get(scoped);
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) throw new Error("Render request ID reused with different arguments");
+      return prior.id;
+    }
+    const expired = this.entries.size >= 256
+      ? [...this.entries].find(([, entry]) => !active(entry.id)) : undefined;
+    if (this.entries.size >= 256 && !expired) throw new Error("Render queue is full");
+    const id = enqueue();
+    if (expired) this.entries.delete(expired[0]);
+    this.entries.set(scoped, {fingerprint, id});
+    return id;
+  }
 }

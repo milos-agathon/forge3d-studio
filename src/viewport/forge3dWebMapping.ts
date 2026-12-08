@@ -5,7 +5,7 @@ import type { SceneObject, TerrainPreview, ViewportMode } from "../bridge/types"
 import { rampColor, type RampStop } from "./colormap.ts";
 import { TERRAIN_VIEW_SIZE } from "./viewMath.ts";
 
-export type RendererPreference = "auto" | "forge3d-web" | "three" | "compatibility";
+export type RendererPreference = "auto" | "forge3d-web" | "compatibility";
 export type Triple = [number, number, number];
 export interface UniformTransform {
   translation: Triple;
@@ -26,17 +26,19 @@ export interface BackendState {
   terrainCount: number;
   transformSupported: boolean;
   failure?: string;
+  presentationFailure?: string;
 }
 
 export function chooseViewportBackend(s: BackendState) {
-  const three = (reason: string) => ({ backend: "three" as const, reason });
   if (s.mode === "rendered") return { backend: "native" as const, reason: "Rendered mode" };
   if (s.preference === "compatibility") return { backend: "compatibility" as const, reason: "View menu override" };
-  if (s.preference === "three") return three("View menu override");
-  if (!s.gpu) return three("WebGPU unavailable");
-  if (s.terrainCount > 1) return three("Multiple visible terrains");
-  if (s.terrainCount && !s.transformSupported) return three("Terrain transform");
-  if (s.failure) return three(s.failure);
+  if (!s.gpu) return { backend: "compatibility" as const, reason: "WebGPU unavailable" };
+  if (s.terrainCount > 1) return { backend: "unavailable" as const, reason: "WebGPU preview supports one visible terrain" };
+  if (s.terrainCount && !s.transformSupported) {
+    return { backend: "unavailable" as const, reason: "WebGPU preview requires an unrotated, uniformly scaled terrain" };
+  }
+  if (s.failure) return { backend: "compatibility" as const, reason: s.failure };
+  if (s.presentationFailure) return { backend: "unavailable" as const, reason: s.presentationFailure };
   return { backend: "forge3d-web" as const, reason: "WebGPU available" };
 }
 

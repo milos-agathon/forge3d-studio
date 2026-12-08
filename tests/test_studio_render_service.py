@@ -530,11 +530,12 @@ def test_the_overlay_rgba_is_decoded_once_per_file(tmp_path):
     stub = object.__new__(service.StudioRenderer)
     stub._overlay_rgba_cache = {}
     stub._overlay_rgba_limit = 2
+    stub._overlay_byte_limit = 192
     calls = []
 
     def read(overlay):
         calls.append(overlay["path"])
-        return np.zeros((4, 6, 4), dtype=np.uint8)
+        return np.zeros((4, 6, 4), dtype=np.uint8), [1, 3]
 
     stub.read_overlay_rgba = read
     overlay = {"path": str(source), "opacity": 0.82}
@@ -545,6 +546,13 @@ def test_the_overlay_rgba_is_decoded_once_per_file(tmp_path):
     # A different despeckle is a different decode.
     service.StudioRenderer.drape_spec(stub, {**overlay, "despeckle": True})
     assert len(calls) == 2
+    assert len(stub._overlay_rgba_cache) == 2
+    stub._overlay_byte_limit = 95
+    source.write_bytes(b"updated")
+    result = stub.drape_spec(overlay)
+    assert result["rgba"].shape == (4, 6, 4)
+    assert not stub._overlay_rgba_cache
+    assert stub.overlay_classes(overlay) == [1, 3]
 
 
 def test_compose_plate_cuts_out_on_depth_and_lays_the_subject_on_white():

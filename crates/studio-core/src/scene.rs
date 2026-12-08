@@ -115,12 +115,11 @@ impl Scene {
     pub fn validate(&self) -> Result<(), String> {
         validate_name(&self.name, "scene name")?;
 
-        let mut seen: Vec<ObjectId> = Vec::with_capacity(self.objects.len());
+        let mut indexed = HashMap::with_capacity(self.objects.len());
         for object in &self.objects {
-            if seen.contains(&object.id) {
+            if indexed.insert(object.id, object).is_some() {
                 return Err(format!("duplicate object id {}", object.id));
             }
-            seen.push(object.id);
         }
 
         for object in &self.objects {
@@ -129,7 +128,7 @@ impl Scene {
                 if parent == object.id {
                     return Err(format!("object {:?} is its own parent", object.name));
                 }
-                if self.object(parent).is_none() {
+                if !indexed.contains_key(&parent) {
                     return Err(format!(
                         "object {:?} references missing parent {parent}",
                         object.name
@@ -152,13 +151,13 @@ impl Scene {
                             object.name
                         ));
                     }
-                    cursor = self.object(current).and_then(|next| next.parent);
+                    cursor = indexed.get(&current).and_then(|next| next.parent);
                 }
             }
         }
 
         if let Some(active) = self.active_camera {
-            match self.object(active) {
+            match indexed.get(&active) {
                 Some(object) if object.is_camera() => {}
                 Some(_) => return Err(format!("active camera {active} is not a camera object")),
                 None => {

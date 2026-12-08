@@ -1,3 +1,4 @@
+import { downloadLabel } from "../state/starterDownload";
 import { useSession } from "../state/session-context";
 import { CloseIcon } from "./icons";
 import { DatasetGallery } from "./DatasetGallery";
@@ -14,7 +15,7 @@ function metres(value: number | null | undefined): string {
  * 353 km country), so it earns a dialog.
  */
 export function NewProjectDialog() {
-  const { newProjectOpen, presets, actions, busy } = useSession();
+  const { newProjectOpen, presets, starterTransfer, downloadStarter, actions, busy } = useSession();
   if (!newProjectOpen) return null;
 
   return (
@@ -40,9 +41,8 @@ export function NewProjectDialog() {
           </button>
         </header>
 
-        <p className="hint">
-          Pick a starter scene. The DEM is read in place; nothing is copied or
-          modified.
+        <p className="hint" role="status">
+          {starterTransfer?.message ?? "Select a local scene to open it. Download missing files once for offline use."}
         </p>
 
         <div className="preset-grid">
@@ -51,13 +51,9 @@ export function NewProjectDialog() {
               key={preset.id}
               type="button"
               className="preset"
-              disabled={!preset.available || busy}
-              onClick={() => void actions.createProject(preset.id)}
-              title={
-                preset.available
-                  ? preset.description
-                  : "This DEM is not present in the checkout"
-              }
+              disabled={busy || (!preset.available && (!preset.downloadBytes || starterTransfer?.pending))}
+              onClick={() => void (preset.available ? actions.createProject(preset.id) : downloadStarter(preset.id))}
+              title={preset.description}
             >
               <span className="preset__name">{preset.name}</span>
               <span className="preset__desc">{preset.description}</span>
@@ -68,7 +64,7 @@ export function NewProjectDialog() {
                   : ""}
               </span>
               {!preset.available && (
-                <span className="preset__missing">DEM not found</span>
+                <span className="preset__meta">{downloadLabel(preset, starterTransfer) || preset.reason || "Data unavailable"}</span>
               )}
             </button>
           ))}
@@ -97,8 +93,8 @@ export function NewProjectDialog() {
         <footer className="modal__footer">
           <span className="hint">
             {presets.length === 0
-              ? "Looking for the bundled DEMs…"
-              : `${presets.filter((preset) => preset.available).length} bundled DEMs available`}
+              ? "Checking local files…"
+              : `${presets.filter((preset) => preset.available).length} local scenes available`}
           </span>
           <button type="button" className="button" onClick={actions.dismissNewProject}>
             Cancel

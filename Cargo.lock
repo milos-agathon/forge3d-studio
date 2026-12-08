@@ -910,6 +910,7 @@ dependencies = [
  "glob",
  "libc",
  "log",
+ "png",
  "serde",
  "serde_json",
  "sha2",
@@ -3063,6 +3064,7 @@ name = "studio-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

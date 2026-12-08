@@ -1,3 +1,5 @@
+import { UnsavedDialog, type Decision } from "../components/UnsavedDialog";
+import { initialTier, resolveBudget, type PerformanceTier } from "./performanceProfile";
 import {
   useCallback,
   useEffect,
@@ -7,18 +9,23 @@ import {
   type ReactNode,
 } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 
 import { viewStore } from "../viewport/viewStore";
 import { bridge } from "../bridge/env";
 import { SessionContext, type SessionApi } from "./session-context";
-import { SessionSnapshots, type SelectionInput } from "./sessionSnapshots";
+import { autosaveStatusReader, SessionSnapshots, type SelectionInput } from "./sessionSnapshots";
 import { base64ToArrayBuffer, inspectGltf, putAssetBytes } from "../viewport/assets";
 import { assetRevision, assetSource } from "../viewport/assetIdentity";
 import { findRecipe, type RecipeId } from "./recipes";
+import { CommandFailure, resolveNamedTarget, validateAssetPath, type ImportKind, type LayerCommand } from "./agentCommands";
+import type { DatasetKind } from "./datasets";
 import {
+  StillAdmissions,
   canCancelJob,
   clearFinishedJobs as dropFinishedJobs,
   enqueueJob,
+  evaluateRenderAdmission,
   newRenderJob,
   nextQueuedJob,
   patchJob,
@@ -43,6 +50,26 @@ import type {
   Tool,
   ToolSpace,
 } from "../bridge/types";
+
+type CommandFile = { path: string; sequence: number };
+
+function requireFileCommit(applied: unknown, command: CommandFile | undefined) {
+  if (command && !applied) throw new CommandFailure("stale", "Project changed before the file could be applied.");
+}
+
+async function validateRasterFile(path: string) {
+  const payload = await bridge.readImageAsset(path);
+  const image = await createImageBitmap(new Blob([base64ToArrayBuffer(payload.base64)]));
+  image.close();
+  return payload;
+}
+
+async function validateEnvironmentFile(path: string) {
+  const payload = await bridge.readHdr(path);
+  const decoded = new HDRLoader().parse(base64ToArrayBuffer(payload.base64));
+  if (!decoded?.width || !decoded.height) throw new CommandFailure("invalid", "The file has no Radiance HDR image.");
+  return payload;
+}
 import { DEFAULT_PRIMITIVES } from "../bridge/types";
 
 const PROJECT_FILTER = {
@@ -98,8 +125,49 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   // The layer the cartography panel is editing. UI state, like the tool: the
   // map's stack is the model, this is which row the author is looking at.
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
-  const [terrainResolution, setTerrainResolution] = useState(96);
+  const [tier, updateTier] = useState(initialTier);
+  const budget = resolveBudget(tier);
+  const setTier = useCallback((next: PerformanceTier) => {
+    updateTier(next);
+    try { localStorage.setItem("studio.performance.tier", next); } catch { /* Session-only preference. */ }
+  }, []);
+  const [requestedResolution, setTerrainResolution] = useState(96);
+  const terrainResolution = budget.eco ? Math.min(64, requestedResolution) : requestedResolution;
+  const [prompt, setPrompt] = useState<{name: string; action: string; respond(decision: Decision): void} | null>(null);
+  const replacing = useRef(false);
   const [presets, setPresets] = useState<ScenePreset[]>([]);
+  const [starterTransfer, setStarterTransfer] = useState<SessionApi["starterTransfer"]>(null);
+  const downloading = useRef(false);
+  const catalogVersion = useRef(0);
+
+  const refreshStarters = useCallback(async () => {
+    const version = ++catalogVersion.current;
+    const rows = await bridge.scenePresets(true);
+    if (version !== catalogVersion.current) return;
+    setPresets(rows);
+    void bridge.scenePresets().then(details => {
+      if (version === catalogVersion.current) setPresets(details);
+    }).catch(() => { /* File availability is sufficient to open a scene. */ });
+    return rows;
+  }, []);
+
+  async function downloadStarter(id: string) {
+    const preset = presets.find(item => item.id === id);
+    if (!preset?.downloadBytes || downloading.current) return;
+    downloading.current = true;
+    setStarterTransfer({id, pending: true, message: "Downloading " + preset.name + "…"});
+    try {
+      await bridge.downloadStarter(id);
+      const rows = await refreshStarters();
+      if (!rows?.some(item => item.id === id && item.available)) throw new Error("Starter data unavailable");
+      setStarterTransfer({id, pending: false, message: preset.name + " is ready. Select it to open."});
+    } catch (error) {
+      await refreshStarters().catch(() => undefined);
+      setStarterTransfer({id, pending: false, message: String(error) + " Select the download again to retry."});
+    } finally {
+      downloading.current = false;
+    }
+  }
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [render, setRender] = useState<{ frame: RenderFrame | null; busy: boolean; error: string | null }>({
     frame: null,
@@ -108,13 +176,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   });
   const [assetIntegrity, setAssetIntegrity] = useState<AssetIntegrity[]>([]);
   /** Offline render jobs (stills + frame sequences), FIFO. */
+  const admissions = useRef(new StillAdmissions());
   const [renderJobs, setRenderJobs] = useState<RenderJob[]>([]);
   /** Authoritative mirror of `renderJobs`: the worker reads it without a render. */
   const jobsRef = useRef<RenderJob[]>([]);
   const sessionIdRef = useRef<number | undefined>(sessionId);
   sessionIdRef.current = sessionId;
   /** Render settings captured when the job was queued. */
-  const jobSpecs = useRef(new Map<string, { width: number; height: number }>());
+  const jobSpecs = useRef(
+    new Map<
+      string,
+      {
+        width: number;
+        height: number;
+        exclusive?: boolean;
+        sequence?: number;
+        engineFingerprint?: string | null;
+        view?: Promise<RenderView | undefined>;
+      }
+    >(),
+  );
   const cancelledJobs = useRef(new Set<string>());
   const queueBusy = useRef(false);
   const noticeTimer = useRef<number | null>(null);
@@ -127,7 +208,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const fail = useCallback((cause: unknown) => {
-    setError(cause instanceof Error ? cause.message : String(cause));
+    const message = typeof cause === "object" && cause && "message" in cause && typeof cause.message === "string"
+      ? cause.message : String(cause);
+    setError(message);
   }, []);
 
   const refreshRecovery = useCallback(async () => {
@@ -176,16 +259,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     (async () => {
       try {
-        const [shellInfo, snapshot, autosaveStatus, entries] = await Promise.all([
+        const [shellInfo, snapshot, entries] = await Promise.all([
           bridge.info(),
           bridge.state(),
-          bridge.autosaveStatus(),
           bridge.listRecovery(),
         ]);
         if (cancelled) return;
         setInfo(shellInfo);
         snapshots.initialize(snapshot);
-        setAutosave(autosaveStatus);
         setRecovery(entries);
       } catch (cause) {
         if (!cancelled) fail(cause);
@@ -197,51 +278,90 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
   }, [fail, snapshots]);
 
+  const refreshEngine = useCallback(
+    async (force = false) => {
+      try {
+        setEngine(await bridge.forge3dProbe(force));
+      } catch {
+        // A missing engine is reported through the status bar, not a failure.
+      }
+    },
+    [],
+  );
+
   // One engine probe per session: the status bar reports whether the renderer
   // can run, without a whole workspace for it.
   useEffect(() => {
     void refreshEngine();
-    bridge
-      .scenePresets()
-      .then(setPresets)
-      .catch(() => undefined);
-    // Mount-time probe only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    void refreshStarters().catch(() => flash("Could not inspect starter data. Open New project to retry."));
+    return () => { catalogVersion.current++; };
+  }, [refreshEngine, refreshStarters, flash]);
 
-  // Keep "autosaved 14:03" honest without a websocket: one cheap poll.
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      bridge
-        .autosaveStatus()
-        .then(setAutosave)
-        .catch(() => undefined);
-    }, 10_000);
-    return () => window.clearInterval(timer);
-  }, []);
+    const reader = autosaveStatusReader(() => bridge.autosaveStatus(), setAutosave);
+    const refresh = () => void reader.read().catch(() => {});
+    refresh();
+    const timer = state?.dirty ? window.setInterval(refresh, 10_000) : undefined;
+    window.addEventListener("focus", refresh);
+    return () => {
+      reader.dispose();
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(timer);
+    };
+  }, [sessionId, state?.dirty, state?.path]);
 
-  const guardUnsaved = useCallback(
-    async (action: string): Promise<boolean> => {
-      if (sessionId === undefined) return true;
-      const current = await snapshots.projectAfterHistory(sessionId);
-      if (!current) return false;
-      if (!current.dirty) return true;
-      return window.confirm(
-        `"${current.project.name}" has unsaved changes. Continue and ${action}?`,
-      );
-    },
-    [sessionId, snapshots],
-  );
+  // Serialize replacement prompts, then recheck identity under the Rust session lock.
+  const transition = useCallback(async (action: "new" | "open" | "close" | "restore", value?: string | null) => {
+    if (replacing.current) throw new Error("A project transition is already pending");
+    replacing.current = true;
+    try {
+      const expectedSession = snapshots.generation;
+      const current = await snapshots.projectAfterHistory(expectedSession);
+      if (!snapshots.owns(expectedSession)) throw new Error("Project changed. Retry the command.");
+      let decision: { kind: "discard" } | { kind: "save"; path: string | null } | undefined;
+      if (current?.dirty) {
+        const answer = await new Promise<Decision>(resolve => setPrompt({
+          name: current.project.name, action: ({new:"create a project", open:"open a project", close:"close the project", restore:"restore a snapshot"})[action],
+          respond(answer) { setPrompt(null); resolve(answer); },
+        }));
+        if (answer === "cancel") throw new DOMException("Cancelled", "AbortError");
+        if (answer === "save") {
+          const needsPath = !current.path || current.terrainCompatibility?.saveRequiresCopy;
+          const path = needsPath
+            ? await saveDialog({ defaultPath: current.project.name + " copy.studio3d", filters: [PROJECT_FILTER] }) : null;
+          if (needsPath && !path) throw new DOMException("Cancelled", "AbortError");
+          decision = { kind: "save", path };
+        } else {
+          decision = { kind: "discard" };
+        }
+      }
+      const guard = { expectedSession, expectedSequence: current?.projectSequence, decision };
+      setBusy(true);
+      const reply = action === "new" ? await bridge.newProject(null, value ?? null, guard)
+        : action === "open" ? await bridge.openProject(value!, guard)
+        : action === "restore" ? await bridge.restoreRecovery(value!, guard)
+        : { sessionId: await bridge.closeProject(guard) };
+      if (!replaceProject(reply)) throw new Error("A newer project is already open");
+      await refreshRecovery();
+      return "project" in reply ? reply : null;
+    } finally {
+      replacing.current = false;
+      setBusy(false);
+    }
+  }, [snapshots, replaceProject, refreshRecovery]);
+  const transitionError = useCallback((error: unknown) => {
+    if (!(error instanceof DOMException && error.name === "AbortError")) fail(error);
+  }, [fail]);
 
   const applyCommand = useCallback(
-    async (command: Command, terrainGeneration?: number, expectedSequence?: number | Promise<number | null>) => {
+    async (command: Command, terrainGeneration?: number, expectedSequence?: number | Promise<number | null>, detailed = false) => {
       if (expectedSequence === undefined) viewStore.cancelTransformPreview?.();
       try {
         const result = await snapshots.orderHistory(sessionId, () => requestProjectSnapshot(
           async id => {
             const sequence = expectedSequence instanceof Promise ? await expectedSequence : expectedSequence;
             if (sequence === null) return null;
-            return bridge.applyCommand(command, id, terrainGeneration, sequence);
+            return bridge.applyCommand(command, id, terrainGeneration, sequence, detailed);
           },
           () => {
             const relinked = relinkedAssets(command);
@@ -256,6 +376,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         ));
         return result ? { ...result.applied, projectSequence: result.state.projectSequence, snapshot: result.state } : null;
       } catch (cause) {
+        if (detailed) throw cause;
         fail(cause);
         return null;
       }
@@ -293,15 +414,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       latitude: number,
       longitude: number,
       datetimeUtc: string,
+      expectedSequence?: number,
     ): Promise<SolarResult | null> => {
       try {
-        const result = await requestProjectSnapshot(sessionId => bridge.setSunFromSolar(
+        const result = await snapshots.orderHistory(sessionId, current => requestProjectSnapshot(idSession => bridge.setSunFromSolar(
           id,
           latitude,
           longitude,
           datetimeUtc,
-          sessionId,
-        ));
+          idSession,
+          expectedSequence ?? current.projectSequence,
+        )));
         if (!result) return null;
         flash(
           result.daytime
@@ -310,11 +433,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         );
         return result;
       } catch (cause) {
+        if (expectedSequence !== undefined) throw cause;
         fail(cause);
         return null;
       }
     },
-    [fail, flash, requestProjectSnapshot],
+    [fail, flash, requestProjectSnapshot, sessionId, snapshots],
   );
 
   const addPrimitive = useCallback(
@@ -329,51 +453,50 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [applyCommand, select],
   );
 
-  const duplicateSelection = useCallback(async () => {
-    const selection = state?.project.selection ?? [];
-    if (selection.length === 0) return;
+  const editObjects = useCallback(async (
+    action: "delete" | "duplicate", ids: string[], name?: string, sequence?: number,
+  ) => {
+    if (!state || !ids.length) return null;
+    const byId = new Map(state.project.scene.objects.map(object => [object.id, object]));
+    for (const id of ids) {
+      const object = byId.get(id);
+      if (!object) throw new CommandFailure("unavailable", "The object no longer exists.");
+      if (object.locked || object.kind.type === "terrain" &&
+        (action === "duplicate" || state.terrainCompatibility?.saveRequiresCopy)) {
+        throw new CommandFailure("unavailable", "Choose an unlocked, editable object.");
+      }
+    }
+    const depth = (id: string) => {
+      let level = 0;
+      for (let parent = byId.get(id)?.parent; parent; parent = byId.get(parent)?.parent) level++;
+      return level;
+    };
+    const ordered = action === "delete" ? [...ids].sort((a, b) => depth(b) - depth(a)) : ids;
     const applied = await applyCommand({
       type: "batch",
-      commands: selection.map((id) => ({ type: "duplicateObject" as const, id })),
-    });
-    if (applied && applied.affected.length > 0) {
-      await select(applied.affected);
-      flash(
-        applied.affected.length === 1
-          ? "Duplicated object"
-          : `Duplicated ${applied.affected.length} objects`,
-      );
+      commands: ordered.map(id => action === "delete"
+        ? { type: "deleteObject", id }
+        : { type: "duplicateObject", id, name }),
+    }, undefined, sequence, sequence !== undefined);
+    if (applied?.affected.length) {
+      if (action === "duplicate") await select(applied.affected);
+      const verb = action === "duplicate" ? "Duplicated" : "Deleted";
+      flash(applied.affected.length === 1 ? `${verb} object` : `${verb} ${applied.affected.length} objects`);
     }
+    return applied;
   }, [applyCommand, flash, select, state]);
+
+  const duplicateSelection = useCallback(async () => {
+    await editObjects("duplicate", state?.project.selection ?? []).catch(fail);
+  }, [editObjects, fail, state]);
 
   const deleteSelection = useCallback(async () => {
-    const scene = state?.project.scene;
-    const selection = state?.project.selection ?? [];
-    if (!scene || selection.length === 0) return;
+    await editObjects("delete", state?.project.selection ?? []).catch(fail);
+  }, [editObjects, fail, state]);
 
-    // Children before parents, so deleting a subtree in one batch is legal.
-    const ordered = [...selection].sort(
-      (a, b) =>
-        scene.objects.findIndex((object) => object.id === b) -
-        scene.objects.findIndex((object) => object.id === a),
-    );
-    const applied = await applyCommand({
-      type: "batch",
-      commands: ordered.map((id) => ({ type: "deleteObject" as const, id })),
-    });
-    if (applied) {
-      await select([]);
-      flash(
-        applied.affected.length === 1
-          ? "Deleted object"
-          : `Deleted ${applied.affected.length} objects`,
-      );
-    }
-  }, [applyCommand, flash, select, state]);
-
-  const importMesh = useCallback(async () => {
+  const importMesh = useCallback(async (command?: CommandFile) => {
     try {
-      const picked = await openDialog({ multiple: false, filters: [MESH_FILTER] });
+      const picked = command?.path ?? await openDialog({ multiple: false, filters: [MESH_FILTER] });
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
 
@@ -390,7 +513,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         kind: payload.kind,
         byteSize: payload.byteSize,
         node: null,
-      });
+      }, undefined, command?.sequence, !!command);
+      requireFileCommit(applied, command);
       const id = applied?.affected[0];
       if (!id || !snapshots.owns(sessionId)) return;
       const { project } = applied.snapshot;
@@ -403,22 +527,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       await select([id]);
       flash(`Imported ${payload.name} (${meshes} mesh${meshes === 1 ? "" : "es"})`);
     } catch (cause) {
+      if (command) throw cause;
       if (snapshots.owns(sessionId)) fail(cause);
     } finally {
       setBusy(false);
     }
   }, [applyCommand, fail, flash, projectGeneration, select, sessionId, snapshots]);
-
-  const refreshEngine = useCallback(
-    async (force = false) => {
-      try {
-        setEngine(await bridge.forge3dProbe(force));
-      } catch {
-        // A missing engine is reported through the status bar, not a failure.
-      }
-    },
-    [],
-  );
 
   // The renderer costs seconds per frame, so requests are serialised and only
   // the newest queued view matters: dragging the camera must not build a queue.
@@ -431,6 +545,34 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     view: Promise<RenderView | undefined> | undefined;
   } | null>(null);
   const renderInFlight = useRef(false);
+
+  const reserved = state?.project.viewport.mode === "rendered" || render.busy ||
+    renderJobs.some(job => job.status === "queued" || job.status === "running");
+  const policy = useRef<Promise<number> | null>(null);
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    const previous = policy.current;
+    const update = (previous ?? Promise.resolve()).catch(() => {}).then(() => bridge.renderPolicy(budget.eco, reserved));
+    policy.current = update;
+    const attempt = async () => {
+      const epoch = await update;
+      if (!active || pendingRender.current || renderInFlight.current || queueBusy.current) return;
+      if (!await bridge.renderHibernate(epoch, false) && active) {
+        timer = window.setTimeout(() => void attempt().catch(fail), 1000);
+      }
+    };
+    void update.then(() => {
+      if (active && budget.timeout && !reserved) timer = window.setTimeout(() => void attempt().catch(fail), budget.timeout);
+    }).catch(fail);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [budget, reserved, sessionId, fail]);
+  const hibernate = async () => {
+    const epoch = await policy.current;
+    if (!epoch || reserved || renderInFlight.current || pendingRender.current || queueBusy.current ||
+        !await bridge.renderHibernate(epoch, true)) throw new Error("Renderer in use. Leave Rendered mode and wait for pending work.");
+    flash("Renderer idle and stopped");
+  };
 
   const pumpRender = useCallback(async () => {
     if (renderInFlight.current) return;
@@ -498,25 +640,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return object && object.kind.type === "mesh" ? object : null;
   }, [state]);
 
-  const importMaterialTexture = useCallback(async () => {
+  const importMaterialTexture = useCallback(async (command?: CommandFile) => {
     const mesh = selectedMesh();
+    if (command && (!mesh || mesh.kind.type !== "mesh")) {
+      throw new CommandFailure("unavailable", "Select one mesh for the material texture.");
+    }
     if (!mesh || mesh.kind.type !== "mesh") return;
     try {
-      const picked = await openDialog({
+      const picked = command?.path ?? await openDialog({
         multiple: false,
         filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg"] }],
       });
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
-      // Asset registration rejects empty files (`byte_size == 0` reads as
-      // "empty"), so stat the real size up front — the webview cannot.
-      const byteSize = await bridge.fileSize(path);
+      const payload = await validateRasterFile(path);
       const asset = {
         id: crypto.randomUUID(),
         name: path.split(/[\\/]/).pop() ?? "texture.png",
         path,
         kind: "orthophoto" as const,
-        byteSize,
+        byteSize: payload.byteSize,
       };
       const applied = await applyCommand({
         type: "batch",
@@ -528,12 +671,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             material: { ...mesh.kind.material, texture: asset.id },
           },
         ],
-      });
+      }, undefined, command?.sequence ?? state?.projectSequence, !!command);
+      requireFileCommit(applied, command);
       if (applied) flash("Texture attached");
     } catch (cause) {
+      if (command) throw cause;
       fail(cause);
     }
-  }, [applyCommand, fail, flash, selectedMesh]);
+  }, [applyCommand, fail, flash, selectedMesh, state?.projectSequence]);
 
   const clearMaterialTexture = useCallback(async () => {
     const mesh = selectedMesh();
@@ -551,23 +696,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * as an asset first (same batch), so the render settings never reference an
    * id the project does not carry.
    */
-  const importEnvironment = useCallback(async () => {
+  const importEnvironment = useCallback(async (command?: CommandFile) => {
     const project = state?.project;
     if (!project) return;
     try {
-      const picked = await openDialog({
+      const picked = command?.path ?? await openDialog({
         multiple: false,
         filters: [{ name: "Radiance HDR environment", extensions: ["hdr"] }],
       });
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
-      const byteSize = await bridge.fileSize(path);
+      const payload = await validateEnvironmentFile(path);
       const asset = {
         id: crypto.randomUUID(),
         name: path.split(/[\\/]/).pop() ?? "environment.hdr",
         path,
         kind: "hdr" as const,
-        byteSize,
+        byteSize: payload.byteSize,
       };
       const applied = await applyCommand({
         type: "batch",
@@ -578,9 +723,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             render: { ...project.render, environment: asset.id },
           },
         ],
-      });
+      }, undefined, command?.sequence ?? state.projectSequence, !!command);
+      requireFileCommit(applied, command);
       if (applied) flash(`Environment set to ${asset.name}`);
     } catch (cause) {
+      if (command) throw cause;
       fail(cause);
     }
   }, [applyCommand, fail, flash, state]);
@@ -606,31 +753,57 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   ), [sessionId, snapshots]);
 
   const relinkAsset = useCallback(
-    async (assetId: string) => {
+    async (assetId: string, command?: CommandFile) => {
       if (!snapshots.owns(sessionId)) return;
       try {
-        const picked = await openDialog({ multiple: false });
+        const picked = command?.path ?? await openDialog({ multiple: false });
         const path = typeof picked === "string" ? picked : null;
         if (!path) return;
-        const prepared = await prepareSourceChange(() => bridge.fileSize(path), assetId);
+        const asset = state?.project.assets.find(item => item.id === assetId);
+        if (command && !asset) throw new CommandFailure("unavailable", "The asset is missing from this project.");
+        const prepared = await prepareSourceChange(async () => {
+          if (command && asset) {
+            validateAssetPath(path, asset.kind);
+            if (asset.kind === "dem") await bridge.terrainPreview(path, 48);
+            else if (asset.kind === "hdr") await validateEnvironmentFile(path);
+            else if (asset.kind === "gltf" || asset.kind === "glb") {
+              const payload = await bridge.readMeshFile(path);
+              await inspectGltf(base64ToArrayBuffer(payload.base64), payload.name);
+            } else if (asset.kind === "orthophoto") {
+              if (/\.tiff?$/i.test(path)) await bridge.rasterPreview(path, 64);
+              else await validateRasterFile(path);
+            } else {
+              const terrain = state?.project.scene.objects.find(object => object.kind.type === "terrain");
+              const demId = terrain?.kind.type === "terrain" ? terrain.kind.asset : undefined;
+              const dem = state?.project.assets.find(entry => entry.id === demId);
+              if (!dem || !(await bridge.vectorGeometry(dem.path, path)).ok) {
+                throw new CommandFailure("invalid", "Could not read the vector source against the project DEM.");
+              }
+            }
+          }
+          return bridge.fileSize(path);
+        }, assetId);
+        requireFileCommit(prepared?.isCurrent(), command);
         if (!prepared?.isCurrent()) return;
         const applied = await applyCommand({
           type: "setAssetPath",
           id: assetId,
           path,
           byteSize: prepared.value,
-        }, prepared.generation);
+        }, prepared.generation, command?.sequence, !!command);
+        requireFileCommit(applied, command);
         if (applied && snapshots.owns(sessionId)) flash("Asset relinked");
       } catch (cause) {
+        if (command) throw cause;
         if (snapshots.owns(sessionId)) fail(cause);
       }
     },
-    [applyCommand, fail, flash, prepareSourceChange, sessionId, snapshots],
+    [applyCommand, fail, flash, prepareSourceChange, sessionId, snapshots, state],
   );
 
-  const importTerrainDem = useCallback(async () => {
+  const importTerrainDem = useCallback(async (command?: CommandFile) => {
     try {
-      const picked = await openDialog({
+      const picked = command?.path ?? await openDialog({
         multiple: false,
         filters: [{ name: "GeoTIFF DEM", extensions: ["tif", "tiff"] }],
       });
@@ -639,11 +812,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setBusy(true);
       const prepared = await prepareSourceChange(() => path);
       const generation = prepared?.generation;
-      if (generation === undefined || !prepared?.isCurrent()) return;
-      if (await requestProjectSnapshot(id => bridge.importTerrainDem(path, id, generation))) {
+      const ready = generation !== undefined && prepared?.isCurrent();
+      requireFileCommit(ready, command);
+      if (!ready) return;
+      const applied = await requestProjectSnapshot(id => bridge.importTerrainDem(path, id, generation, command?.sequence));
+      requireFileCommit(applied, command);
+      if (applied) {
         flash(`Terrain DEM set to ${path.split(/[\\/]/).pop()}`);
       }
     } catch (cause) {
+      if (command) throw cause;
       fail(cause);
     } finally {
       setBusy(false);
@@ -706,6 +884,37 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [fail, flash, requestProjectSnapshot],
   );
 
+  const addLocalLayer = useCallback(async (
+    kind: "imagery" | "vector" | "polygon", path: string, sequence?: number,
+    colour?: [number, number, number, number],
+  ) => {
+    if (sequence !== undefined) {
+      const project = state?.project;
+      const terrain = project?.scene.objects.find(object => object.kind.type === "terrain");
+      const assetId = terrain?.kind.type === "terrain" ? terrain.kind.asset : undefined;
+      const dem = project?.assets.find(asset => asset.id === assetId);
+      if (!dem) throw new CommandFailure("unavailable", "Load a terrain DEM before adding a map source.");
+      if (kind === "imagery") {
+        validateAssetPath(path, "orthophoto");
+        if (/\.tiff?$/i.test(path)) await bridge.rasterPreview(path, 64);
+        else await validateRasterFile(path);
+      } else {
+        validateAssetPath(path, "vector");
+        const geometry = kind === "polygon"
+          ? await bridge.polygonGeometry(dem.path, path)
+          : await bridge.vectorGeometry(dem.path, path);
+        if (!geometry.ok) throw new CommandFailure("invalid", "The map source could not be read against the DEM.");
+      }
+    }
+    const result = await requestProjectSnapshot(id => {
+      if (kind === "imagery") return bridge.addImageryLayer(path, id, 0.82, sequence);
+      if (kind === "vector") return bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1], 2, sequence);
+      return bridge.addPolygonLayer(path, id, colour ?? [0.2, 0.55, 0.75, 0.7], sequence);
+    });
+    if (sequence !== undefined && !result) throw new CommandFailure("stale", "Project changed before the layer was added.");
+    return result;
+  }, [requestProjectSnapshot, state]);
+
   const addVectorLayer = useCallback(async () => {
     try {
       const picked = await openDialog({
@@ -717,7 +926,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
       setBusy(true);
-      if (await requestProjectSnapshot(id => bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1.0], 2))) {
+      if (await addLocalLayer("vector", path)) {
         flash("Vector layer added");
       }
     } catch (cause) {
@@ -725,7 +934,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } finally {
       setBusy(false);
     }
-  }, [fail, flash, requestProjectSnapshot]);
+  }, [addLocalLayer, fail, flash]);
 
   const addPolygonLayer = useCallback(
     async (
@@ -743,7 +952,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
         if (!target) return;
         setBusy(true);
-        if (await requestProjectSnapshot(id => bridge.addPolygonLayer(target, id, colour))) {
+        if (await addLocalLayer("polygon", target, undefined, colour)) {
           flash("Polygon layer added");
         }
       } catch (cause) {
@@ -752,7 +961,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setBusy(false);
       }
     },
-    [fail, flash, requestProjectSnapshot],
+    [addLocalLayer, fail, flash],
   );
 
   const addImageryLayer = useCallback(async () => {
@@ -764,7 +973,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
       setBusy(true);
-      if (await requestProjectSnapshot(id => bridge.addImageryLayer(path, id, 0.82))) {
+      if (await addLocalLayer("imagery", path)) {
         flash("Imagery layer added");
       }
     } catch (cause) {
@@ -772,22 +981,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } finally {
       setBusy(false);
     }
-  }, [fail, flash, requestProjectSnapshot]);
+  }, [addLocalLayer, fail, flash]);
 
   // A layer's id is minted here: the command refuses a duplicate id, so a
   // second elevation ramp (or plate, or label layer) needs its own.
   const addCartographyLayer = useCallback(
-    async (layer: CartographyLayer, index?: number) => {
+    async (layer: CartographyLayer, index?: number, sequence?: number) => {
       const added = { ...layer, id: layer.id || crypto.randomUUID() };
-      await applyCommand({ type: "addCartographyLayer", layer: added, index });
-      setSelectedLayerId(added.id);
+      const applied = await applyCommand({ type: "addCartographyLayer", layer: added, index }, undefined, sequence, sequence !== undefined);
+      if (applied) setSelectedLayerId(added.id);
+      return applied;
     },
     [applyCommand],
   );
 
   const addRampLayer = useCallback(
-    async (colormap: string) => {
-      await addCartographyLayer({
+    async (colormap: string, sequence?: number) => {
+      return addCartographyLayer({
         id: crypto.randomUUID(),
         name: "Elevation ramp",
         visible: true,
@@ -795,14 +1005,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         colormap,
         strength: 1,
         legend: false,
-      });
+      }, undefined, sequence);
     },
     [addCartographyLayer],
   );
 
   const addPlateLayer = useCallback(
-    async (title: string) => {
-      await addCartographyLayer({
+    async (title: string, sequence?: number) => {
+      return addCartographyLayer({
         id: crypto.randomUUID(),
         name: "Map plate",
         visible: true,
@@ -811,13 +1021,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         northArrow: true,
         scaleBar: true,
         legend: true,
-      });
+      }, undefined, sequence);
     },
     [addCartographyLayer],
   );
 
-  const addGraticuleLayer = useCallback(async () => {
-    await addCartographyLayer({
+  const addGraticuleLayer = useCallback(async (sequence?: number) => {
+    return addCartographyLayer({
       id: crypto.randomUUID(),
       name: "Graticule",
       visible: true,
@@ -826,7 +1036,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       colour: [0.1, 0.1, 0.12, 0.75],
       widthPx: 1,
       labels: true,
-    });
+    }, undefined, sequence);
   }, [addCartographyLayer]);
 
   const addLabelLayer = useCallback(
@@ -846,16 +1056,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
 
   const updateCartographyLayer = useCallback(
-    async (layer: CartographyLayer) => {
-      await applyCommand({ type: "updateCartographyLayer", id: layer.id, layer });
+    async (layer: CartographyLayer, sequence?: number) => {
+      return applyCommand({ type: "updateCartographyLayer", id: layer.id, layer }, undefined, sequence, sequence !== undefined);
     },
     [applyCommand],
   );
 
   const removeCartographyLayer = useCallback(
-    async (id: string) => {
-      await applyCommand({ type: "removeCartographyLayer", id });
-      setSelectedLayerId((current) => (current === id ? null : current));
+    async (id: string, sequence?: number) => {
+      const applied = await applyCommand({ type: "removeCartographyLayer", id }, undefined, sequence, sequence !== undefined);
+      if (applied) setSelectedLayerId((current) => (current === id ? null : current));
+      return applied;
     },
     [applyCommand],
   );
@@ -895,21 +1106,27 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [applyCommand, fail, flash, state],
   );
 
-  const applyMapLook = useCallback(async () => {
+  const applyMapLook = useCallback(async (request?: { target: string; sequence: number }) => {
     const project = state?.project;
-    const terrain = project?.scene.objects.find((object) => object.kind.type === "terrain");
+    const terrain = project?.scene.objects.find((object) => object.kind.type === "terrain" &&
+      (!request || object.id === request.target));
     if (!project || !terrain || terrain.kind.type !== "terrain") {
+      if (request) throw new CommandFailure("unavailable", "This project has no eligible terrain to frame.");
       flash("This project has no terrain to frame");
       return;
     }
     try {
       setBusy(true);
-      await applyCommand({ type: "applyMapLook", id: terrain.id });
+      const applied = await applyCommand({ type: "applyMapLook", id: terrain.id },
+        undefined, request?.sequence, !!request);
+      if (!applied) return;
       // The map framing lives on the scene camera, so the viewport has to look
       // through it rather than keep its own orbit.
       setCameraView(true);
       flash("Map look applied: relief fitted, north-west sun, hillshade on");
+      return applied;
     } catch (cause) {
+      if (request) throw cause;
       fail(cause);
     } finally {
       setBusy(false);
@@ -950,14 +1167,25 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           continue;
         }
         updateJob(job.id, { status: "running" });
+        const published: string[] = [];
         try {
           if (job.kind === "still") {
-            const view = await viewStore.resolve?.();
+            const spec = jobSpecs.current.get(job.id);
+            const view = await (spec?.exclusive ? spec.view : viewStore.resolve?.());
             if (cancelledJobs.current.has(job.id)) {
               updateJob(job.id, { status: "cancelled" });
               continue;
             }
-            const frame = await bridge.renderStill(job.output || null, view, job.sessionId);
+            const frame = await bridge.renderStill(
+              job.output || null,
+              view,
+              job.sessionId,
+              spec?.exclusive,
+              spec?.sequence,
+              spec?.engineFingerprint ?? job.engineFingerprint ?? null,
+              job.id,
+              job.requestId ?? job.id,
+            );
             // A still cannot be interrupted mid-frame; a cancel requested
             // while it ran still writes the file, so report the truth.
             const cancelled = cancelledJobs.current.has(job.id);
@@ -965,6 +1193,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               status: cancelled ? "cancelled" : "done",
               done: 1,
               output: frame.path ?? job.output,
+              outputFiles: frame.outputFiles,
+              meshReport: frame.meshReport ?? null,
+              receipt: frame.receipt ?? null,
             });
             flash(frame.path ? `Saved ${frame.path}` : "Rendered");
           } else {
@@ -972,25 +1203,51 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             const width = spec?.width ?? 1920;
             const height = spec?.height ?? 1080;
             let index = 0;
+            let lastReceipt = job.receipt ?? null;
+            let lastMeshReport = job.meshReport ?? null;
             for (; index < job.total; index += 1) {
               if (cancelledJobs.current.has(job.id)) break;
               if (job.sessionId !== sessionIdRef.current) break;
               const output = `${job.output}/frame_${String(index).padStart(4, "0")}.png`;
-              await bridge.renderAnimationFrame({
+              const written = await bridge.renderAnimationFrame({
                 sessionId: job.sessionId,
                 frame: index,
+                expectedSequence: spec?.sequence,
                 width,
                 height,
                 quality: "final",
                 output,
+                expectedEngineFingerprint: spec?.engineFingerprint ?? job.engineFingerprint ?? null,
+                jobId: job.id,
+                requestId: `${job.requestId ?? job.id}:frame-${index}`,
+                sequenceId: job.id,
+                totalFrames: job.total,
               });
-              updateJob(job.id, { done: index + 1 });
+              published.push(...(written.outputFiles ?? [written.path]));
+              if (written.receipt) lastReceipt = written.receipt;
+              if (written.meshReport) lastMeshReport = written.meshReport;
+              updateJob(job.id, {
+                done: index + 1,
+                outputFiles: [...published],
+                receipt: lastReceipt,
+                meshReport: lastMeshReport,
+              });
             }
             if (index < job.total) {
-              updateJob(job.id, { status: "cancelled" });
+              updateJob(job.id, {
+                status: "cancelled",
+                outputFiles: published,
+                receipt: lastReceipt,
+                meshReport: lastMeshReport,
+              });
               flash(`Export stopped at frame ${index} of ${job.total}`);
             } else {
-              updateJob(job.id, { status: "done" });
+              updateJob(job.id, {
+                status: "done",
+                outputFiles: published,
+                receipt: lastReceipt,
+                meshReport: lastMeshReport,
+              });
               flash(`Exported ${job.total} frames to ${job.output}`);
             }
           }
@@ -998,7 +1255,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           // A frame that fails because the job was cancelled (or its project
           // closed under it) is a cancellation, not an error to shout about.
           const failure = renderJobFailure(
-            job,
+            { ...job, outputFiles: published },
             sessionIdRef.current,
             cancelledJobs.current.has(job.id),
             cause,
@@ -1016,7 +1273,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [fail, flash, updateJob]);
 
   const enqueueRenderJob = useCallback(
-    (job: RenderJob, spec: { width: number; height: number }) => {
+    (
+      job: RenderJob,
+      spec: {
+        width: number;
+        height: number;
+        exclusive?: boolean;
+        sequence?: number;
+        engineFingerprint?: string | null;
+        view?: Promise<RenderView | undefined>;
+      },
+    ) => {
       jobSpecs.current.set(job.id, spec);
       commitJobs(enqueueJob(jobsRef.current, job));
       void pumpJobs();
@@ -1024,49 +1291,128 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [commitJobs, pumpJobs],
   );
 
+  /** Shared pre-enqueue native admission check (B02). */
+  const verifyAdmissionBeforeEnqueue = useCallback(
+    async (
+      snapshot: SessionState,
+      kind: "still" | "keyed-frame",
+      jobId: string,
+      requestId: string,
+    ): Promise<string | null> => {
+      const fingerprint = engine?.identity?.fingerprint ?? null;
+      if (bridge.kind === "tauri") {
+        const admission = await bridge.checkRenderAdmission(
+          snapshot.sessionId,
+          kind,
+          "final",
+          snapshot.projectSequence,
+          fingerprint,
+          jobId,
+          requestId,
+        );
+        if (!admission.admitted) {
+          const msg = admission.error?.message ?? "Render rejected by engine capability guard.";
+          const rem = admission.error?.remediation ? ` ${admission.error.remediation}` : "";
+          throw new CommandFailure(
+            admission.status === "stale" ? "stale" : "unavailable",
+            `${msg}${rem}`,
+          );
+        }
+        return admission.engineFingerprint ?? fingerprint;
+      }
+      const local = evaluateRenderAdmission(snapshot.project, engine, kind, "final", fingerprint);
+      if (!local.admitted) {
+        const msg = local.error?.message ?? "Render rejected by engine capability guard.";
+        const rem = local.error?.remediation ? ` ${local.error.remediation}` : "";
+        throw new CommandFailure(
+          local.status === "stale" ? "stale" : "unavailable",
+          `${msg}${rem}`,
+        );
+      }
+      return local.engineFingerprint ?? fingerprint;
+    },
+    [engine],
+  );
+
   /** Queue one still; its path is already chosen (null in the preview). */
   const enqueueStill = useCallback(
-    (path: string | null) => {
+    (
+      path: string | null,
+      exclusive = false,
+      engineFingerprint?: string | null,
+      jobId?: string,
+      requestId?: string,
+    ) => {
       if (!state) return;
-      const render = state.project.render;
-      enqueueRenderJob(
-        newRenderJob({
-          sessionId: state.sessionId,
-          kind: "still",
-          label: path ? `Still → ${path.split(/[\\/]/).pop()}` : "Still (preview)",
-          total: 1,
-          output: path ?? "",
-        }),
-        { width: render?.width ?? 1920, height: render?.height ?? 1080 },
-      );
+      const { width, height } = state.project.render;
+      const fp = engineFingerprint ?? engine?.identity?.fingerprint ?? null;
+      const job = newRenderJob({
+        id: jobId,
+        requestId,
+        sessionId: state.sessionId,
+        revision: state.revision,
+        sequence: state.projectSequence,
+        engineFingerprint: fp,
+        kind: "still",
+        label: path ? "Still → " + path.split(/[\\/]/).pop() : "Still",
+        total: 1,
+        output: path ?? "",
+      });
+      const view = exclusive ? viewStore.resolve?.() : undefined;
+      void view?.catch(() => {});
+      enqueueRenderJob(job, {
+        width,
+        height,
+        exclusive,
+        sequence: exclusive ? state.projectSequence : undefined,
+        engineFingerprint: fp,
+        view,
+      });
+      return job.id;
     },
-    [enqueueRenderJob, state],
+    [engine, enqueueRenderJob, state],
   );
 
   /**
-   * Queue the whole timeline as a PNG sequence. The shell evaluates a clone
-   * per frame — the same studio-core `evaluate` the playhead uses — so the
-   * session's playhead and dirty state never move during export.
+   * Queue the whole timeline as a PNG sequence. Runs B02 admission before
+   * enqueueing and freezes the engine fingerprint for dispatch verification.
    */
   const exportFrames = useCallback(
     async (directory: string) => {
       const snapshot = state;
       if (!snapshot) return;
-      const { timeline, render: renderSettings } = snapshot.project;
-      const total = timeline.length + 1;
-      const name = directory.split(/[\\/]/).filter(Boolean).pop() ?? "sequence";
-      enqueueRenderJob(
-        newRenderJob({
-          sessionId: snapshot.sessionId,
-          kind: "sequence",
-          label: `Sequence · ${total} frames → ${name}`,
-          total,
-          output: directory,
-        }),
-        { width: renderSettings.width, height: renderSettings.height },
-      );
+      const jobId = crypto.randomUUID();
+      const requestId = crypto.randomUUID();
+      try {
+        const fp = await verifyAdmissionBeforeEnqueue(snapshot, "keyed-frame", jobId, requestId);
+        const { timeline, render: renderSettings } = snapshot.project;
+        const total = timeline.length + 1;
+        const name = directory.split(/[\\/]/).filter(Boolean).pop() ?? "sequence";
+        enqueueRenderJob(
+          newRenderJob({
+            id: jobId,
+            requestId,
+            sessionId: snapshot.sessionId,
+            revision: snapshot.revision,
+            sequence: snapshot.projectSequence,
+            engineFingerprint: fp,
+            kind: "sequence",
+            label: `Sequence · ${total} frames → ${name}`,
+            total,
+            output: directory,
+          }),
+          {
+            width: renderSettings.width,
+            height: renderSettings.height,
+            sequence: snapshot.projectSequence,
+            engineFingerprint: fp,
+          },
+        );
+      } catch (cause) {
+        fail(cause);
+      }
     },
-    [enqueueRenderJob, state],
+    [enqueueRenderJob, fail, state, verifyAdmissionBeforeEnqueue],
   );
 
   /** Stop the running sequence and drop anything queued behind it. */
@@ -1088,17 +1434,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const cancelRenderJob = useCallback(
     (id: string) => {
       const job = jobsRef.current.find((entry) => entry.id === id);
-      if (!job) return;
+      if (!job) return false;
       if (job.status === "queued") {
-        // Same race as cancelExport: the worker may already be inside it.
-        cancelledJobs.current.add(id);
+        jobSpecs.current.delete(id);
         updateJob(id, { status: "cancelled" });
-        return;
+        return true;
       }
       if (job.status === "running" && canCancelJob(job)) {
         cancelledJobs.current.add(id);
         flash("Stopping after the current frame…");
+        return true;
       }
+      return false;
     },
     [flash, updateJob],
   );
@@ -1160,12 +1507,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
 
       async requestNewProject() {
-        if (!await guardUnsaved("start a new project")) return;
+        if (replacing.current) return;
         if (presets.length === 0) {
-          bridge
-            .scenePresets()
-            .then(setPresets)
-            .catch(() => undefined);
+          void refreshStarters().catch(() => flash("Could not inspect starter data."));
         }
         setNewProjectOpen(true);
       },
@@ -1175,47 +1519,126 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
 
       async createProject(presetId) {
-        setBusy(true);
         setNewProjectOpen(false);
-        try {
-          const snapshot = await bridge.newProject(null, presetId);
-          if (!replaceProject(snapshot)) return;
-          await refreshRecovery();
-          flash("New project");
-        } catch (cause) {
-          fail(cause);
-        } finally {
-          setBusy(false);
-        }
+        await transition("new", presetId).catch(transitionError);
       },
 
       async openProject() {
-        if (!await guardUnsaved("open another project")) return;
         try {
-          const picked = await openDialog({
-            multiple: false,
-            filters: [PROJECT_FILTER],
-          });
-          const path = typeof picked === "string" ? picked : null;
-          if (!path) return;
-          setBusy(true);
-          if (!replaceProject(await bridge.openProject(path))) return;
-          await refreshRecovery();
-          flash("Project opened");
-        } catch (cause) {
-          fail(cause);
-        } finally {
-          setBusy(false);
+          const path = await openDialog({ multiple: false, filters: [PROJECT_FILTER] });
+          if (typeof path === "string") await transition("open", path);
+        } catch (error) { transitionError(error); }
+      },
+
+      async commandProject(action, value) {
+        if (action !== "save") return transition(action, value);
+        const saved = await snapshots.orderHistory(sessionId, current => {
+          if (!value && (!current.path || current.terrainCompatibility?.saveRequiresCopy)) {
+            throw new CommandFailure("path_required", "Choose a new .studio3d path.");
+          }
+          return requestProjectSnapshot(id => bridge.saveProject(value ?? null, id, !!value, current.projectSequence));
+        });
+        if (!saved) throw new Error("No current project to save");
+        await refreshRecovery();
+        return saved;
+      },
+
+      async commandHistory(action) {
+        viewStore.cancelTransformPreview?.();
+        const result = await snapshots.orderHistory(sessionId, () => requestProjectSnapshot(bridge[action]));
+        if (!result) throw new Error("History is unavailable");
+        return result.state;
+      },
+
+      readCommandState: () => bridge.state(),
+      commandEdit: (command, expectedSequence) => applyCommand(command, undefined, expectedSequence, true),
+      async commandImport(kind: ImportKind, path, sequence) {
+        await { dem: importTerrainDem, gltf: importMesh, hdri: importEnvironment, material: importMaterialTexture }[kind]({ path, sequence });
+        return bridge.state();
+      },
+      async commandRelink(target, path, sequence) {
+        const asset = resolveNamedTarget(state?.project.assets ?? [], target, "Asset");
+        await relinkAsset(asset.id, { path, sequence });
+        return bridge.state();
+      },
+      async commandDataset(kind: DatasetKind, name, sequence) {
+        const entries = (await bridge.datasetList()).filter(entry => entry.kind === kind && entry.name === name);
+        if (entries.length > 1) throw new CommandFailure("ambiguous", "More than one dataset has this name.");
+        const source = entries[0]?.path;
+        if (!source) throw new CommandFailure("unavailable", "This dataset is unavailable locally. Open the dataset picker to download it.");
+        if (kind === "dem") {
+          await importTerrainDem({ path: validateAssetPath(source, "dem"), sequence });
+        } else {
+          const assetKind = kind === "overlay" ? "orthophoto" : "vector";
+          await addLocalLayer(kind === "overlay" ? "imagery" : "vector", validateAssetPath(source, assetKind), sequence);
         }
+        return bridge.state();
+      },
+      async commandLayer(command: LayerCommand, sequence) {
+        const project = state?.project;
+        if (!project) throw new CommandFailure("unavailable", "Open a project first.");
+        let applied;
+        if (command.operation === "add") {
+          switch (command.kind) {
+            case "imagery":
+            case "vector":
+            case "polygon": applied = await addLocalLayer(command.kind, command.path, sequence); break;
+            case "ramp": applied = await addRampLayer(command.colormap, sequence); break;
+            case "graticule": applied = await addGraticuleLayer(sequence); break;
+            case "plate": applied = await addPlateLayer(command.title, sequence); break;
+          }
+        } else {
+          const layer = resolveNamedTarget(project.cartography ?? [], command.target, "Layer");
+          applied = command.operation === "remove"
+            ? await removeCartographyLayer(layer.id, sequence)
+            : await updateCartographyLayer({ ...layer, visible: command.visible }, sequence);
+        }
+        if (!applied) throw new CommandFailure("stale", "Project changed before the layer edit committed.");
+        return bridge.state();
+      },
+      async commandObject(action, target, name, sequence) {
+        const object = resolveNamedTarget(state?.project.scene.objects ?? [], target, "Object");
+        const applied = await editObjects(action, [object.id], name, sequence);
+        if (!applied) throw new CommandFailure("stale", "Project changed before the object edit committed.");
+        return bridge.state();
+      },
+      async commandMapLook(target, sequence) {
+        const applied = await applyMapLook({ target, sequence });
+        if (!applied) throw new CommandFailure("stale", "Project changed before the map look committed.");
+        return applied.snapshot;
+      },
+
+      async commandStill(requestKey, path) {
+        if (!state) throw new Error("No project is open");
+        const jobId = crypto.randomUUID();
+        const fp = await verifyAdmissionBeforeEnqueue(state, "still", jobId, requestKey);
+        return admissions.current.admit(
+          state.sessionId,
+          requestKey,
+          JSON.stringify([state.projectSequence, path ?? null]),
+          () => {
+            const id = enqueueStill(path ?? null, true, fp, jobId, requestKey);
+            if (!id) throw new Error("No project is open");
+            return id;
+          },
+          (id) =>
+            jobsRef.current.some(
+              (job) => job.id === id && (job.status === "queued" || job.status === "running"),
+            ),
+        );
       },
 
       async renderStill() {
-        // The still goes where the user points the save dialog; the folder
-        // defaults to <project>/renders/<name>-<timestamp>.png so a render
-        // can always be traced to its settings (JSON sidecar next to it).
-        // It is queued like every offline render, so one worker owns the
-        // engine and progress/cancel are uniform.
         if (!state) return;
+        const jobId = crypto.randomUUID();
+        const requestId = crypto.randomUUID();
+        let fp: string | null = null;
+        try {
+          fp = await verifyAdmissionBeforeEnqueue(state, "still", jobId, requestId);
+        } catch (cause) {
+          fail(cause);
+          return;
+        }
         const name = (state.project.name || "untitled").replace(/[^A-Za-z0-9-_]+/g, "-");
         const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
         const slash = Math.max(
@@ -1230,7 +1653,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           filters: [{ name: "PNG image", extensions: ["png"] }],
         });
         if (!picked) return;
-        enqueueStill(picked);
+        enqueueStill(picked, true, fp, jobId, requestId);
       },
 
       exportFrames,
@@ -1243,7 +1666,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         try {
           const saved = await snapshots.orderHistory(sessionId, current => requestProjectSnapshot(async id => {
             let path: string | null = null;
-            if (saveAs || !current.path) {
+            if (saveAs || !current.path || current.terrainCompatibility?.saveRequiresCopy) {
               const name = current.project.name || "untitled";
               const suffix = current.terrainCompatibility?.saveRequiresCopy ? " copy" : "";
               path = await saveDialog({
@@ -1253,7 +1676,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               if (!path || !snapshots.owns(id)) return null;
             }
             setBusy(true);
-            return bridge.saveProject(path, id);
+            return bridge.saveProject(path, id, !!path, current.projectSequence);
           }));
           if (!saved) return;
           await refreshRecovery();
@@ -1266,16 +1689,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
 
       async closeProject() {
-        if (!await guardUnsaved("close the project")) return;
-        setBusy(true);
-        try {
-          if (!replaceProject({ sessionId: await bridge.closeProject() })) return;
-          flash("Project closed");
-        } catch (cause) {
-          fail(cause);
-        } finally {
-          setBusy(false);
-        }
+        await transition("close").catch(transitionError);
       },
 
       apply: (command, expectedSequence) => applyCommand(command, undefined, expectedSequence),
@@ -1304,31 +1718,31 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       addPrimitive,
       duplicateSelection,
       deleteSelection,
-      importMesh,
+      importMesh: () => importMesh(),
 
       refreshEngine,
-      importMaterialTexture,
+      importMaterialTexture: () => importMaterialTexture(),
       clearMaterialTexture,
-      importEnvironment,
+      importEnvironment: () => importEnvironment(),
       clearEnvironment,
       relinkAsset,
       refreshAssetIntegrity,
-      importTerrainDem,
+      importTerrainDem: () => importTerrainDem(),
       importTerrainDemByName,
       addImageryLayerByName,
       addVectorLayerByName,
       addVectorLayer,
       addPolygonLayer,
       addImageryLayer,
-      addCartographyLayer,
-      addRampLayer,
-      addPlateLayer,
-      addGraticuleLayer,
+      async addCartographyLayer(layer, index) { await addCartographyLayer(layer, index); },
+      async addRampLayer(colormap) { await addRampLayer(colormap); },
+      async addPlateLayer(title) { await addPlateLayer(title); },
+      async addGraticuleLayer() { await addGraticuleLayer(); },
       addLabelLayer,
-      updateCartographyLayer,
-      removeCartographyLayer,
+      async updateCartographyLayer(layer) { await updateCartographyLayer(layer); },
+      async removeCartographyLayer(id) { await removeCartographyLayer(id); },
       moveCartographyLayer,
-      applyMapLook,
+      async applyMapLook() { await applyMapLook(); },
       applyRecipe,
       setViewportMode,
       setHillshade,
@@ -1336,16 +1750,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       clearRenderFrame,
 
       async restoreRecovery(id) {
-        setBusy(true);
-        try {
-          if (!replaceProject(await bridge.restoreRecovery(id))) return;
-          await refreshRecovery();
-          flash("Recovered unsaved work");
-        } catch (cause) {
-          fail(cause);
-        } finally {
-          setBusy(false);
-        }
+        await transition("restore", id).catch(transitionError);
       },
 
       async discardRecovery(id) {
@@ -1371,11 +1776,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       applyCommand,
       applyMapLook,
       applyRecipe,
+      editObjects,
+      addLocalLayer,
       deleteSelection,
       duplicateSelection,
       fail,
       flash,
-      guardUnsaved,
+      transition, transitionError, snapshots, sessionId,
       importMesh,
       importMaterialTexture,
       clearMaterialTexture,
@@ -1403,6 +1810,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       replaceProject,
       requestProjectSnapshot,
       enqueueStill,
+      verifyAdmissionBeforeEnqueue,
       renderViewport,
       clearRenderFrame,
       exportFrames,
@@ -1419,8 +1827,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
 
   const value: SessionApi = {
-    presets,
+    tier, setTier, budget, hibernate,
+    presets, starterTransfer, downloadStarter,
     newProjectOpen,
+    awaitingReplacementDecision: !!prompt,
     info,
     state,
     projectGeneration,
@@ -1450,6 +1860,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     actions,
   };
 
-  return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
+  return <SessionContext.Provider value={value}>{children}{prompt && <UnsavedDialog {...prompt} />}</SessionContext.Provider>;
 }
 

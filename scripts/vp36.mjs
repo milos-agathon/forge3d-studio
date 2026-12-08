@@ -1,38 +1,44 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { arch, release, version } from "node:os";
+import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { arch, release, tmpdir, version } from "node:os";
 import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Euler, PerspectiveCamera, Plane, Raycaster, Vector3 } from "three";
 import { decodePng } from "../node_modules/@forge3d/web/dist/png-decode.js";
-import { CUBE_ID } from "./vp01/fixture.mjs";
+import { CUBE_ID, verifyProvenance } from "./vp01/fixture.mjs";
 import { sha256 } from "./vp03/identity.mjs";
 import { beginWorldXDrag } from "./vp07-page.mjs";
-import { gpuTrace } from "./vp28-trace.mjs";
+import { delta, gpuTrace, noWork } from "./vp28-trace.mjs";
 import { until } from "./viewport-desktop.mjs";
 import { makeReleaseFixtures, retain, structure } from "./vp30-33/fixtures.mjs";
-import { activate, backend, fitViewport, invoke, menu, open, raf, state } from "./vp30-33/page.mjs";
-import { nativeVariants, renderCall } from "./vp30-33/paired.mjs";
-import { desktopRelease, observeReleaseViewport, releaseProbe } from "./vp30-33/release.mjs";
+import { activate, assertRetiredEditor, backend, fitViewport, invoke, menu, open, raf, state } from "./vp30-33/page.mjs";
+import { animationTab, nativeVariants, renderCall } from "./vp30-33/paired.mjs";
+import { desktopRelease, observeReleaseViewport, releaseProbe, releaseSource } from "./vp30-33/release.mjs";
+import { inventoryGpu } from "./rev3/gpu-inventory.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const { values } = parseArgs({ options: {
+const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   shell: { type: "string" }, out: { type: "string" }, case: { type: "string", multiple: true },
 } });
-assert.ok(values.shell && values.out, "Usage: node scripts/vp36.mjs --shell <release exe> --out <new evidence directory> [--case <name>]");
-const out = resolve(values.out);
-await mkdir(out);
+assert.ok(positionals.length <= 1, "Supply one evidence directory with --out or as a positional argument");
+values.shell ??= process.env.FORGE3D_STUDIO_REPLAY_SHELL ?? join(root, "target", "release", "forge3d-studio-shell.exe");
+const requestedOut = values.out ?? positionals[0];
+const out = requestedOut ? resolve(requestedOut) : await mkdtemp(join(tmpdir(), "studio-fallback-"));
+if (requestedOut) await mkdir(out);
 const fixtureRoot = join(root, "docs", "vp18-fixtures");
 const manifest = await structure(join(fixtureRoot, "manifest.json"));
 const reference = (await structure(join(root, "docs", "vp18-results.json"))).backends;
-const report = { base: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
-  worktreeDiffSha256: sha256(execFileSync("git", ["diff", "--no-ext-diff", "HEAD", "--", "src", "scripts/vp36.mjs", "scripts/vp30-33/paired.mjs"], { cwd: root })),
-  frontendDiffSha256: sha256(execFileSync("git", ["diff", "--no-ext-diff", "HEAD", "--", "src"], { cwd: root })),
+const { inputs, ...source } = await releaseSource(root);
+const gpuProviders = inventoryGpu();
+const report = { ...source, runtime: (await verifyProvenance()).commit,
+  executableSha256: sha256(await readFile(values.shell)),
   host: { os: version(), build: release(), arch: arch(),
-    gpu: execFileSync("nvidia-smi", ["--query-gpu=name,driver_version", "--format=csv,noheader"], { encoding: "utf8" }).trim() },
+    gpu: gpuProviders.nvidia.details ??
+      (gpuProviders.windows.adapters.map(adapter => `${adapter.Name}, ${adapter.DriverVersion}`).join("\n") || "unavailable"),
+    gpuProviders },
   cases: {} };
+await retain(join(out, "source-inputs.json"), inputs);
 
 const json = JSON.stringify;
 const surface = 'document.querySelector(".viewport canvas.viewport-canvas:not([hidden])")';
@@ -67,7 +73,7 @@ const menuItem = text => `[...document.querySelectorAll('[role="menuitem"]')].fi
 
 // Trace commands on the transport the shell actually receives. Tauri may
 // fall back to WebView2 messages when its fetch transport is blocked by CSP.
-function observeSession(fault, compatibilityFallback) {
+function observeSession(fault) {
   const replay = window.vp36 = { calls: [], transitions: [], pointer: [], cpuDraws: 0, hadGpu: !!navigator.gpu,
     startup: { fault, attempts: [] } };
   if (fault === "missing") {
@@ -104,7 +110,6 @@ function observeSession(fault, compatibilityFallback) {
       GPUAdapter.prototype.requestDevice = requestDevice;
     };
   }
-  localStorage.setItem("studio.viewport.compatibilityFallback", compatibilityFallback ? "1" : "0");
   localStorage.setItem("studio.viewport.mapGrid", "0");
   const watched = ["apply_command", "set_selection", "undo", "redo", "save_project", "open_project", "close_project"];
   const fetch = window.fetch;
@@ -202,7 +207,7 @@ const key = async (cdp, letter, modifiers) => {
 
 async function settled(cdp, status, allowTimeout = status === healthy) {
   const expectedCanvas = `viewport-canvas viewport-canvas--${status === healthy ? "terrain" : "compatibility"}`;
-  const expectedContexts = status === healthy ? ["webgpu"] : [];
+  const expectedContexts = [status === healthy ? "webgpu" : "2d"];
   const ready = `${backend} === ${json(status)} &&
     JSON.stringify([...document.querySelectorAll(".viewport canvas.viewport-canvas:not([hidden])")].map(c => c.className)) === ${json(json([expectedCanvas]))} &&
     JSON.stringify(releaseViewport().live.map(entry => entry.type)) === ${json(json(expectedContexts))}`;
@@ -704,6 +709,13 @@ async function checkSavedTerrainControls(cdp, dir, entry, data, status) {
   return { duplicateRejected: true, transformRejected: true, changeDem: { id: current[0].id, asset, sourceHash } };
 }
 
+async function idleWebGpu(cdp) {
+  await cdp.evaluate(raf);
+  const observation = await cdp.evaluate("vp29.observe(60)");
+  assert.deepEqual(delta(observation.before, observation.after), noWork);
+  return observation;
+}
+
 async function loseDevice(cdp, dir, cube, midDrag, recreate, frames) {
   const before = await snapshot(cdp, dir, "before-device-loss");
   const pose = await cdp.evaluate(camera);
@@ -757,17 +769,15 @@ async function checkStartupFault(cdp, fault, offset) {
 
 async function chooseCompatibility(cdp) {
   await activate(cdp, menuButton("View"));
-  assert.equal(await cdp.evaluate('document.querySelector(\'[role="menuitemcheckbox"]\').getAttribute("aria-checked")'), "false");
+  assert.equal(await cdp.evaluate(`[...document.querySelectorAll('[aria-label="Viewport renderer"] [role="menuitemcheckbox"]')]
+    .some(item => item.textContent.includes("Use Compatibility editor for fallback"))`), false);
   await activate(cdp, '[...document.querySelectorAll(\'[role="menuitemradio"]\')].find(item => item.textContent.trim() === "Compatibility editor")');
   await until(cdp, 'localStorage.getItem("studio.viewport.renderer") === "compatibility"');
 }
 
 async function audit(cdp, trace, usesCompatibility) {
   const audited = await trace();
-  assert.deepEqual(audited.imports.filter(url => /threeEditor|three\.module|OrbitControls|TransformControls/i.test(url)), []);
-  assert.deepEqual(audited.contexts.filter(context => context.name.includes("webgl")), []);
-  assert.deepEqual(audited.errors, []);
-  assert.deepEqual(audited.uncaught, []);
+  assertRetiredEditor(audited);
   assert.equal(await cdp.evaluate("vp36.cpuDraws > 0"), usesCompatibility);
   assert.equal(audited.imports.some(url => url.includes("compatibilityEditor")), usesCompatibility);
   assert.deepEqual(audited.network.filter(({ url }) => url?.startsWith("http") &&
@@ -797,7 +807,7 @@ async function lane(name, { layout, loss, fault, empty, explicit = false, contro
     async beforeReload(cdp) {
       await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(${observeSession})(${json(fault ?? null)}, ${!explicit && !control}); ${loss ? `window.vp29 = (${gpuTrace})();` : ""}`,
+        source: `(${observeSession})(${json(fault ?? null)}); ${loss ? `window.vp29 = (${gpuTrace})();` : ""}`,
       });
     },
   }, async (cdp, { entry, trace }) => {
@@ -815,6 +825,15 @@ async function lane(name, { layout, loss, fault, empty, explicit = false, contro
         const { raster, ...image } = await captureSurface(cdp, dir, "empty");
         assert.ok(raster.data.every((value, i) => value === raster.data[i % 4]), "Empty scene drew an object or terrain mark");
         evidence.frames.empty = image;
+        const retryOffset = await cdp.evaluate("vp36.startup.attempts.length");
+        await menu(cdp, "View", "Retry WebGPU");
+        await settled(cdp, status);
+        evidence.startup.rejectedRetry = await checkStartupFault(cdp, fault, retryOffset);
+        assert.deepEqual(await state(cdp), view);
+        await cdp.evaluate("restoreVp36WebGpu()");
+        await menu(cdp, "View", "Retry WebGPU");
+        await settled(cdp, healthy);
+        assert.deepEqual(await snapshot(cdp, dir, "retried-empty"), view);
         await menu(cdp, "File", "Close project");
         await until(cdp, '!document.querySelector(".viewport")');
         assert.equal(await hash(path), emptyHash);
@@ -837,9 +856,11 @@ async function lane(name, { layout, loss, fault, empty, explicit = false, contro
       await snapshot(cdp, dir, "opened-source");
       if (loss) {
         evidence.committedBeforeLoss = await finishMove(cdp, cube, await startMove(cdp, cube));
+        evidence.idleBeforeLoss = await idleWebGpu(cdp);
         evidence.lossCommands = await loseDevice(cdp, dir, cube, loss === "mid-drag", recreate, evidence.frames);
         assert.deepEqual(await cdp.evaluate("vp29.attempts.map(a => a.outcome)"), ["created", recreate ? "created" : "rejected"]);
         if (recreate) {
+          evidence.idleAfterRecreation = await idleWebGpu(cdp);
           await audit(cdp, trace, false);
           evidence.passed = true;
           return;
@@ -914,6 +935,7 @@ async function lane(name, { layout, loss, fault, empty, explicit = false, contro
         evidence.resumedDrag = await finishMove(cdp, cube, await startMove(cdp, cube));
         await snapshot(cdp, dir, "after-resumed-drag");
         evidence.frames.resumedDrag = await frame(cdp, dir, "after-resumed-drag");
+        evidence.idleAfterRetry = await idleWebGpu(cdp);
         assert.equal(await hash(copy), evidence.savedSha256);
       }
       if (layout) evidence.terrainControls = await checkSavedTerrainControls(cdp, dir, entry, data, status);
@@ -924,7 +946,7 @@ async function lane(name, { layout, loss, fault, empty, explicit = false, contro
       await audit(cdp, trace, !control);
       evidence.passed = true;
     } finally {
-      const replay = await cdp.evaluate(`({ ...vp36, attempts: window.vp29?.attempts })`);
+      const replay = await cdp.evaluate(`({ ...vp36, attempts: window.vp29?.attempts, gpuCounts: window.vp29?.counts() })`);
       await retain(join(dir, "commands-and-transitions.json"), replay);
       evidence.transitions = replay.transitions;
       evidence.commandCounts = Object.fromEntries([...new Set(replay.calls.map(call => call.args?.command?.type ?? call.cmd))]
@@ -952,7 +974,7 @@ async function nativeOutput(cdp, dir, route, log) {
   assert.deepEqual(still.args.view, preview.args.view);
   const sequence = join(dir, `${route}-sequence`);
   await mkdir(sequence);
-  await activate(cdp, 'document.querySelector(\'[aria-label="Properties"] [aria-label="Animation"]\')');
+  await activate(cdp, animationTab);
   await cdp.evaluate(`probe.path = ${json(sequence)}`);
   await activate(cdp, '[...document.querySelectorAll("button")].find(button => button.textContent.trim() === "Export frames…")');
   const frames = [];
@@ -966,9 +988,17 @@ async function nativeOutput(cdp, dir, route, log) {
   const records = async path => (await readFile(path, "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line));
   const requests = await records(log);
   const responses = await records(`${log}.responses`);
-  const keyedRenders = frames.map(({ args }) => {
-    const request = requests.findLast(item => item.output && resolve(item.output) === resolve(args.output));
-    assert.ok(request, `No engine request recorded for ${args.output}`);
+  const keyedRenders = frames.map(({ args, response: published }) => {
+    const destination = resolve(args.output);
+    const request = requests.findLast(item => {
+      if (!item.output) return false;
+      const output = resolve(item.output);
+      const staging = dirname(output);
+      return dirname(staging) === dirname(destination) && basename(output) === basename(destination) &&
+        /^\.forge-export-[\da-f-]{36}$/i.test(basename(staging));
+    });
+    assert.ok(request, `No same-directory staged engine request recorded for ${args.output}`);
+    assert.equal(resolve(published.path), destination);
     const response = responses.findLast(item => item.id === request.id);
     assert.equal(response?.renderPath, "mapscene");
     return { camera: request.camera, response };
@@ -998,7 +1028,7 @@ async function nativeLane(name) {
   process.env.WGPU_BACKEND = process.env.WGPU_BACKENDS = "vulkan";
   process.env.PYTHONPATH = [join(root, "scripts", "vp30-33"), process.env.PYTHONPATH].filter(Boolean).join(delimiter);
   await desktopRelease({ root, out: dir, report: evidence, values, role: "candidate",
-    beforeReload: cdp => cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeSession})(null, false)` }),
+    beforeReload: cdp => cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeSession})(null)` }),
   }, async (cdp, { entry, trace }) => {
     evidence.engine = await invoke(cdp, "forge3d_probe", { force: false });
     const observed = await observeReleaseViewport(cdp, entry, false);
@@ -1027,22 +1057,33 @@ async function nativeLane(name) {
   });
 }
 
-for (const [name, options] of [["blocked-C", { fault: "missing" }],
+const matrix = [["blocked-C", { fault: "missing" }],
   ...["adapter-unavailable", "adapter-rejected", "device-rejected"].map(fault => [`${fault}-C`, { fault }]),
   ["explicit-C", { explicit: true }], ["healthy-C", { control: true }],
   ["loss-idle", { loss: "idle" }], ["loss-mid-drag", { loss: "mid-drag" }],
   ["recreate-idle", { loss: "idle", recreate: true }], ["recreate-mid-drag", { loss: "mid-drag", recreate: true }],
   ["saved-A", { layout: "A" }], ["saved-B", { layout: "B" }],
-  ...Object.keys(startupStatus).map(fault => [`${fault}-empty`, { fault, empty: true }]), ["native-output", null]]) {
-  try { if (options) await lane(name, options); else await nativeLane(name); }
-  catch (error) {
-    report.cases[name].passed = false;
-    report.cases[name].failure = [error.stack ?? String(error), error.cause?.message].filter(Boolean).join("\n");
-    console.error(report.cases[name].failure);
+  ...Object.keys(startupStatus).map(fault => [`${fault}-empty`, { fault, empty: true }]), ["native-output", null]];
+
+export async function runFallbackMatrix(replay = "vp36") {
+  report.replay = replay;
+  const cases = matrix.filter(([name]) => replay === "vp18" ? ["saved-A", "saved-B", "healthy-C"].includes(name)
+    : replay === "vp29" ? /^(loss|recreate)-/.test(name) : true);
+  assert.ok(cases.some(([name]) => !values.case || values.case.includes(name)), `Unknown ${replay} case: ${values.case}`);
+  console.log(`${replay.toUpperCase()} evidence`, out);
+  for (const [name, options] of cases) {
+    try { if (options) await lane(name, options); else await nativeLane(name); }
+    catch (error) {
+      const result = report.cases[name] ??= {};
+      result.passed = false;
+      result.failure = [error.stack ?? String(error), error.cause?.message].filter(Boolean).join("\n");
+      console.error(result.failure);
+    }
+    await retain(join(out, "results.json"), report);
   }
+  report.passed = Object.values(report.cases).every(result => result.passed);
   await retain(join(out, "results.json"), report);
+  assert.ok(report.passed, `${replay.toUpperCase()} replay failed. See ${join(out, "results.json")}`);
 }
-assert.ok(Object.keys(report.cases).length, `Unknown VP-36 case: ${values.case}`);
-report.passed = Object.values(report.cases).every(result => result.passed);
-await retain(join(out, "results.json"), report);
-assert.ok(report.passed, `VP-36 replay failed. See ${join(out, "results.json")}`);
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runFallbackMatrix();

@@ -97,23 +97,23 @@ function TransformEditor({
     <>
       <Section title="Transform">
         <div className="triple">
-          <NumberField label="X" value={transform.translation.x} disabled={disabled} onCommit={axis("translation", "x")} />
-          <NumberField label="Y" value={transform.translation.y} disabled={disabled} onCommit={axis("translation", "y")} />
-          <NumberField label="Z" value={transform.translation.z} disabled={disabled} onCommit={axis("translation", "z")} />
+          <NumberField agentId={"object."+object.id+".translation.x"} label="X" value={transform.translation.x} disabled={disabled} onCommit={axis("translation", "x")} />
+          <NumberField agentId={"object."+object.id+".translation.y"} label="Y" value={transform.translation.y} disabled={disabled} onCommit={axis("translation", "y")} />
+          <NumberField agentId={"object."+object.id+".translation.z"} label="Z" value={transform.translation.z} disabled={disabled} onCommit={axis("translation", "z")} />
         </div>
         <span className="group-label">Translation</span>
 
         <div className="triple">
-          <NumberField label="X" value={transform.rotationDeg.x} disabled={disabled} onCommit={axis("rotationDeg", "x")} />
-          <NumberField label="Y" value={transform.rotationDeg.y} disabled={disabled} onCommit={axis("rotationDeg", "y")} />
-          <NumberField label="Z" value={transform.rotationDeg.z} disabled={disabled} onCommit={axis("rotationDeg", "z")} />
+          <NumberField agentId={"object."+object.id+".rotationDeg.x"} label="X" value={transform.rotationDeg.x} disabled={disabled} onCommit={axis("rotationDeg", "x")} />
+          <NumberField agentId={"object."+object.id+".rotationDeg.y"} label="Y" value={transform.rotationDeg.y} disabled={disabled} onCommit={axis("rotationDeg", "y")} />
+          <NumberField agentId={"object."+object.id+".rotationDeg.z"} label="Z" value={transform.rotationDeg.z} disabled={disabled} onCommit={axis("rotationDeg", "z")} />
         </div>
         <span className="group-label">Rotation (degrees)</span>
 
         <div className="triple">
-          <NumberField label="X" value={transform.scale.x} step={0.05} disabled={disabled} onCommit={axis("scale", "x")} />
-          <NumberField label="Y" value={transform.scale.y} step={0.05} disabled={disabled} onCommit={axis("scale", "y")} />
-          <NumberField label="Z" value={transform.scale.z} step={0.05} disabled={disabled} onCommit={axis("scale", "z")} />
+          <NumberField agentId={"object."+object.id+".scale.x"} label="X" value={transform.scale.x} step={0.05} disabled={disabled} onCommit={axis("scale", "x")} />
+          <NumberField agentId={"object."+object.id+".scale.y"} label="Y" value={transform.scale.y} step={0.05} disabled={disabled} onCommit={axis("scale", "y")} />
+          <NumberField agentId={"object."+object.id+".scale.z"} label="Z" value={transform.scale.z} step={0.05} disabled={disabled} onCommit={axis("scale", "z")} />
         </div>
         <span className="group-label">Scale</span>
         {object.kind.type === "terrain" && (
@@ -477,7 +477,7 @@ function AssetsPanel() {
           );
         })}
       </ul>
-      <p className="hint">
+      <p className="hint hint--optional">
         Files are checked when the project opens and whenever an asset is
         imported or relinked. Relinking points the asset at a new path without
         touching scene references.
@@ -514,7 +514,7 @@ export function RenderSettingsEditor() {
   return (
     <>
       <Section title="Look presets" id="render-presets">
-        <p className="hint">
+        <p className="hint hint--optional">
           One click applies the whole lighting package in one undoable step;
           camera, DEM and layers are untouched. Deviations from the engine's
           own preset are on each button.
@@ -543,7 +543,7 @@ export function RenderSettingsEditor() {
           <NumberField label="Height" value={render.height} step={16} min={64} max={4096} onCommit={(height) => commit({ height: Math.round(height) })} />
         </div>
         <NumberField label="Exposure" value={render.exposure} step={0.05} min={0.05} max={8} onCommit={(exposure) => commit({ exposure })} />
-        <p className="hint">
+        <p className="hint hint--optional">
           The renderer tone-maps with ACES at this exposure; the previews use
           the same value, so a still matches what you were looking at.
         </p>
@@ -653,7 +653,7 @@ export function RenderSettingsEditor() {
           max={1}
           onCommit={(vignette) => commit({ vignette })}
         />
-        <p className="hint">
+        <p className="hint hint--optional">
           Bloom and vignette are applied to the finished frame, after the
           engine's tone-map. The Rendered preview and the still show them; the
           Solid and Material previews do not — like AOVs and denoise.
@@ -681,7 +681,7 @@ export function RenderSettingsEditor() {
             <code>{engine.python}</code>.
           </p>
         )}
-        <p className="hint">
+        <p className="hint hint--optional">
           Both apply to sequence frames as well (they are final renders) and to
           viewport previews never.
         </p>
@@ -716,7 +716,7 @@ export function RenderSettingsEditor() {
                 would be a control that changes nothing in the default state:
                 measured 0 samples with the sky on, 30,127 with it off. */}
             {render.sky ? (
-              <p className="hint">
+              <p className="hint hint--optional">
                 The haze takes its colour from the analytic sky. Turn the sky
                 background off (Lighting → Sky) to tint the fog itself.
               </p>
@@ -743,13 +743,13 @@ export function RenderSettingsEditor() {
                     />
                   ))}
                 </div>
-                <p className="hint">
+                <p className="hint hint--optional">
                   Inscatter is the colour the haze scatters: white reads as
                   neutral mist, a warm tint as dust, a cool one as sea air.
                 </p>
               </>
             )}
-            <p className="hint">
+            <p className="hint hint--optional">
               Height-based fog, applied after the lighting and before the
               tone-map. Reach is how far up the terrain the haze climbs, as a
               fraction of its height — 0.5 is halfway up the mountain.
@@ -813,7 +813,7 @@ export function RenderSettingsEditor() {
                 })
               }
             />
-            <p className="hint">
+            <p className="hint hint--optional">
               The engine&apos;s own cloud field, projected along the sun onto
               the ground. The shadows land on the terrain, so a ridge keeps its
               own light. Measured on the Mount Fuji DEM: the clouds change
@@ -889,7 +889,7 @@ export function AtmosphereSection() {
                 commit({ water: { ...render.water, roughness } })
               }
             />
-            <p className="hint">
+            <p className="hint hint--optional">
               The engine derives the water mask from the DEM: ground below the
               level that is flat enough to hold it. The level is an absolute
               elevation in the DEM's own metres, so it has to sit inside the
@@ -999,7 +999,7 @@ export function SkySection() {
               albedo are fixed at 2.0 / 0.3. Pick another model to change them.
             </p>
           )}
-          <p className="hint">
+          <p className="hint hint--optional">
             The backdrop only: the environment map below (or the built-in studio
             sky) is what lights the terrain. Sky exposure moves the sky pass, not
             the scene.
@@ -1070,13 +1070,13 @@ export function EnvironmentSettings() {
         }
       />
       {!environment ? (
-        <p className="hint">
+        <p className="hint hint--optional">
           The built-in sky gives the terrain its blue fill and the viewport its
           neutral backdrop. Add an HDRI to light and backdrop your own
           environment, and to control the backdrop brightness here.
         </p>
       ) : (
-        <p className="hint">
+        <p className="hint hint--optional">
           Rendered draws this map as its sky; Material uses it behind the scene
           and as the light. Background intensity moves only the backdrop.
         </p>
@@ -1149,7 +1149,7 @@ function TerrainEditor({
   terrain: Extract<SceneObject["kind"], { type: "terrain" }>;
   asset: Asset | undefined;
 }) {
-  const { actions, terrainResolution, setTerrainResolution, state } = useSession();
+  const { actions, terrainResolution, setTerrainResolution, state, budget } = useSession();
   const hillshade = state?.project.viewport?.hillshade ?? true;
   const elevation =
     terrain.elevationRange === null
@@ -1186,22 +1186,22 @@ function TerrainEditor({
         checked={hillshade}
         onChange={(value) => void actions.setHillshade(value)}
       />
-      <p className="hint">
+      <p className="hint hint--optional">
         Preview aid — the still does not bake a hillshade; it decides its own
         highlight response. Nothing here changes the output frame.
       </p>
       <label className="field">
         <span className="field-label">
-          Solid mesh · {terrainResolution} × {terrainResolution}
+          Solid mesh · {terrainResolution} × {terrainResolution}{budget.eco && " · Eco max 64"}
         </span>
         <input
           className="slider"
           type="range"
           min={32}
-          max={512}
+          max={budget.eco ? 64 : 512}
           step={32}
           value={terrainResolution}
-          style={{ "--pct": `${((terrainResolution - 32) / 480) * 100}%` } as React.CSSProperties}
+          style={{ "--pct": `${((terrainResolution - 32) / (budget.eco ? 32 : 480)) * 100}%` } as React.CSSProperties}
           onChange={(event) => setTerrainResolution(Number(event.target.value))}
         />
       </label>

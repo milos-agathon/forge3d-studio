@@ -1,3 +1,4 @@
+import { ecoMaxPixels } from "../state/performanceProfile.ts";
 import type { Asset, Project, SceneObject, ShadowTechnique, TerrainCompatibilityReason, TerrainPreview, ViewportMode } from "../bridge/types";
 import { topImagery, topRamp } from "../state/cartography.ts";
 import { terrainCompatibilityMessages } from "../state/terrainCompatibility.ts";
@@ -120,36 +121,32 @@ export function modellingGridVisible({ settings, objects }: ViewportFrame) {
 }
 
 export function viewportTerrainBackend(frame: ViewportFrame, preference: RendererPreference,
-  device: Pick<BackendState, "gpu" | "failure"> & {
-    compatibilityFallback?: boolean;
+  device: Pick<BackendState, "gpu" | "failure" | "presentationFailure"> & {
     failedTerrains?: ReadonlyMap<string, string>;
   }) {
-  const { failedTerrains, compatibilityFallback, ...capabilities } = device;
+  const { failedTerrains, ...capabilities } = device;
   const visible = frame.objects.filter(object => object.visible && object.kind.type === "terrain");
   const terrains = visible.filter(object => !failedTerrains?.has(object.id));
   const object = frame.settings.mode === "rendered" ? visible[0] : terrains[0] ?? visible[0];
   const terrain = object && frame.terrains.get(object.id);
   const { mode, sunShadows, shadowResolution } = frame.settings;
-  const fallback = preference === "compatibility" || (compatibilityFallback && preference !== "three")
-    ? "compatibility" as const : "three" as const;
   if (frame.terrainCompatibility && mode !== "rendered") {
-    return { backend: fallback, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
+    return { backend: "compatibility" as const, reason: terrainCompatibilityMessages[frame.terrainCompatibility].reason,
       object, terrain, objects: [] };
   }
   const choice = chooseViewportBackend({ ...capabilities, preference, mode,
     terrainCount: terrains.length,
     transformSupported: !object || supportsTransform(object.rotationDeg, object.scale) });
-  if (choice.backend !== "forge3d-web") return {
-    ...choice, backend: choice.backend === "three" ? fallback : choice.backend,
-    object, terrain, objects: [] as ViewportObject[],
-  };
+  if (choice.backend !== "forge3d-web") return { ...choice, object, terrain, objects: [] as ViewportObject[] };
   if (sunShadows && (shadowResolution < 256 || shadowResolution > 4096 || (shadowResolution & (shadowResolution - 1)))) {
-    return { backend: "three" as const, reason: "Shadow map size requires three.js", object, terrain, objects: [] as ViewportObject[] };
+    return { backend: "unavailable" as const, reason: "WebGPU preview does not support this shadow map size",
+      object, terrain, objects: [] as ViewportObject[] };
   }
   const objects = frame.objects.filter(item => item.visible &&
     (item.kind.type === "mesh" || item.kind.type === "camera" || item.kind.type === "light"));
   if (mode === "material" && objects.some(({ kind }) => kind.type === "mesh" && kind.source.type !== "gltf" && kind.material.texture)) {
-    return { backend: "three" as const, reason: "Mesh objects require three.js", object, terrain, objects: [] as ViewportObject[] };
+    return { backend: "unavailable" as const, reason: "WebGPU Material preview does not support textured primitives",
+      object, terrain, objects: [] as ViewportObject[] };
   }
   return { ...choice, object, terrain, objects };
 }
@@ -179,8 +176,13 @@ export function validateTerrainPreview(preview: TerrainPreview, limit = 256, exp
   }
 }
 
-export function viewportDimensions(cssWidth: number, cssHeight: number, displayDpr: number): ViewportDimensions {
-  const pixelRatio = Math.min(2, displayDpr || 1);
+export function viewportDimensions(cssWidth: number, cssHeight: number, displayDpr: number, maxDpr = 2): ViewportDimensions {
+  if (!Number.isFinite(cssWidth) || !Number.isFinite(cssHeight) || cssWidth <= 0 || cssHeight <= 0) {
+    return { cssWidth, cssHeight, pixelRatio: 0, width: 0, height: 0 };
+  }
+  const dpr = Number.isFinite(displayDpr) && displayDpr > 0 ? displayDpr : 1;
+  const pixelRatio = Math.min(maxDpr, dpr,
+    maxDpr === 1 ? Math.sqrt(ecoMaxPixels / Math.max(1, cssWidth * cssHeight)) : Infinity);
   return { cssWidth, cssHeight, pixelRatio,
     width: Math.floor(cssWidth * pixelRatio), height: Math.floor(cssHeight * pixelRatio) };
 }

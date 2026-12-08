@@ -17,6 +17,13 @@ use crate::scene::{validate_name, CameraObject, LightObject, MeshObject, Primiti
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CommandError {
+    #[error("{source}")]
+    BatchChild {
+        index: usize,
+        #[source]
+        source: Box<CommandError>,
+    },
+
     #[error("object {id} does not exist")]
     ObjectNotFound { id: ObjectId },
 
@@ -341,7 +348,7 @@ impl Command {
     /// On error the project is left unchanged: every variant reads and
     /// validates before it writes.
     pub fn apply(&self, project: &mut Project) -> Result<Command, CommandError> {
-        self.apply_inner(project).map(|outcome| outcome.inverse)
+        self.apply_with_effect(project).map(|(inverse, _)| inverse)
     }
 
     /// Apply and also return the object IDs that actually changed.
@@ -352,11 +359,22 @@ impl Command {
         &self,
         project: &mut Project,
     ) -> Result<(Command, Vec<ObjectId>), CommandError> {
-        self.apply_inner(project)
-            .map(|outcome| (outcome.inverse, outcome.affected))
+        let result = if matches!(self, Command::Batch { .. }) {
+            let mut staged = project.clone();
+            let result = self.apply_inner(&mut staged)?;
+            staged
+                .validate()
+                .map_err(|reason| CommandError::invalid("project", reason))?;
+            *project = staged;
+            result
+        } else {
+            self.apply_inner(project)?
+        };
+        Ok((result.inverse, result.affected))
     }
 
-    fn apply_inner(&self, project: &mut Project) -> Result<Outcome, CommandError> {
+    // The caller owns a disposable candidate for the entire transaction.
+    pub(crate) fn apply_inner(&self, project: &mut Project) -> Result<Outcome, CommandError> {
         match self {
             Command::CreateObject { object, index } => {
                 object
@@ -375,12 +393,28 @@ impl Command {
                         return Err(CommandError::AssetNotFound { id: asset });
                     }
                 }
-                // Terrain references must resolve too — CreateObject already
-                // guards mesh assets; a dangling DEM would fail validation
-                // later (autosave) instead of at the door.
-                if let Some(asset) = object.terrain().map(|terrain| terrain.asset) {
-                    if project.asset(asset).is_none() {
-                        return Err(CommandError::AssetNotFound { id: asset });
+                if let Some(terrain) = object.terrain() {
+                    let asset = project
+                        .asset(terrain.asset)
+                        .ok_or(CommandError::AssetNotFound { id: terrain.asset })?;
+                    if asset.kind != AssetKind::Dem {
+                        return Err(CommandError::invalid("terrain", "expected a DEM asset"));
+                    }
+                    if let Some(albedo) = terrain.albedo {
+                        if project.asset(albedo).is_none() {
+                            return Err(CommandError::AssetNotFound { id: albedo });
+                        }
+                    }
+                }
+                if let Some(texture) = object.mesh().and_then(|mesh| mesh.material.texture) {
+                    let asset = project
+                        .asset(texture)
+                        .ok_or(CommandError::AssetNotFound { id: texture })?;
+                    if !asset.kind.is_raster() {
+                        return Err(CommandError::invalid(
+                            "material",
+                            "expected a raster texture",
+                        ));
                     }
                 }
                 let len = project.scene.objects.len();
@@ -1371,10 +1405,21 @@ impl Command {
             }
 
             Command::Batch { commands } => {
+                if commands.is_empty() {
+                    return Err(CommandError::invalid(
+                        "batch",
+                        "at least one edit is required",
+                    ));
+                }
                 let mut inverses = Vec::with_capacity(commands.len());
                 let mut affected = Vec::new();
-                for command in commands {
-                    let applied = command.apply_inner(project)?;
+                for (index, command) in commands.iter().enumerate() {
+                    let applied = command.apply_inner(project).map_err(|source| {
+                        CommandError::BatchChild {
+                            index,
+                            source: Box::new(source),
+                        }
+                    })?;
                     affected.extend(applied.affected);
                     inverses.push(applied.inverse);
                 }

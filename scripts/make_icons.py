@@ -1,95 +1,49 @@
-#!/usr/bin/env python3
-"""Generate the Studio app icons from code, so they are reproducible.
+"""Build deterministic app tiles and a six-resolution ICO from the UI vectors.
 
-Run from `studio/`:  python3 scripts/make_icons.py
-
-The mark is an isometric cube on the Forge3D amber gradient: the product is a
-3D editor, and the cube is the Phase 1 starter object.
+Run python scripts/make_icons.py [output-directory] after npm ci.
+The pinned Tauri CLI rasterizes the SVGs. ICO stores the PNG bytes unchanged.
 """
-
-from __future__ import annotations
-
 from pathlib import Path
+from struct import pack
+from subprocess import run
+import sys
+from tempfile import TemporaryDirectory
 
-from PIL import Image, ImageDraw
-
-SS = 4  # supersampling factor
-AMBER_TOP = (245, 181, 95)
-AMBER_BOTTOM = (217, 124, 43)
-INK = (26, 18, 6)
-
-
-def rounded_mask(size: int, radius: float) -> Image.Image:
-    mask = Image.new("L", (size, size), 0)
-    draw = ImageDraw.Draw(mask)
-    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
-    return mask
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "node_modules/@tauri-apps/cli/tauri.js"
 
 
-def gradient(size: int) -> Image.Image:
-    image = Image.new("RGB", (size, size))
-    draw = ImageDraw.Draw(image)
-    for y in range(size):
-        t = y / max(1, size - 1)
-        colour = tuple(
-            round(AMBER_TOP[i] + (AMBER_BOTTOM[i] - AMBER_TOP[i]) * t) for i in range(3)
-        )
-        draw.line(((0, y), (size, y)), fill=colour)
-    return image
+def rasterize(folder: Path, variant: str, sizes: list[int]) -> dict[int, bytes]:
+    svg = (ROOT / f"public/anvil-peak{variant}.svg").read_text(encoding="utf8")
+    body = svg.split(">", 1)[1].rsplit("</svg>", 1)[0]
+    tile = folder / "tile.svg"
+    tile.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="512" height="512">'
+        '<rect width="160" height="160" rx="32" fill="#1b1816"/>'
+        '<g transform="translate(16 24)">' + body + "</g></svg>", encoding="utf8"
+    )
+    args = [arg for size in sizes for arg in ("--png", str(size))]
+    run(["node", str(CLI), "icon", str(tile), "-o", str(folder), *args], check=True, cwd=ROOT)
+    return {size: (folder / f"{size}x{size}.png").read_bytes() for size in sizes}
 
 
-def draw_cube(draw: ImageDraw.ImageDraw, size: int) -> None:
-    cx, cy = size / 2, size / 2
-    u = size * 0.105
-    w = size * 0.205
-    stroke = max(2, round(size * 0.032))
-    top = (cx, cy - 2 * u)
-    right_top = (cx + w, cy - u)
-    centre = (cx, cy)
-    left_top = (cx - w, cy - u)
-    right_bottom = (cx + w, cy + u)
-    bottom = (cx, cy + 2 * u)
-    left_bottom = (cx - w, cy + u)
-
-    draw.polygon([top, right_top, centre, left_top], fill=(255, 255, 255, 56))
-    draw.polygon([right_top, right_bottom, bottom, centre], fill=(26, 18, 6, 40))
-    draw.polygon([left_top, centre, bottom, left_bottom], fill=(26, 18, 6, 20))
-
-    for a, b in [
-        (top, right_top), (right_top, centre), (centre, left_top), (left_top, top),
-        (right_top, right_bottom), (right_bottom, bottom), (bottom, centre),
-        (left_top, left_bottom), (left_bottom, bottom),
-    ]:
-        draw.line([a, b], fill=INK, width=stroke, joint="curve")
-
-
-def render(size: int) -> Image.Image:
-    big = size * SS
-    base = gradient(big).convert("RGBA")
-    overlay = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    draw_cube(ImageDraw.Draw(overlay), big)
-    base = Image.alpha_composite(base, overlay)
-    base.putalpha(rounded_mask(big, big * 0.22))
-    return base.resize((size, size), Image.LANCZOS)
-
-
-def main() -> None:
-    out = Path(__file__).resolve().parent.parent / "src-tauri" / "icons"
+def main(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-
-    for size, name in [
-        (32, "32x32.png"),
-        (128, "128x128.png"),
-        (256, "128x128@2x.png"),
-        (512, "icon.png"),
-    ]:
-        render(size).save(out / name)
-        print(f"wrote {name}")
-
-    ico = out / "icon.ico"
-    render(256).save(ico, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    print("wrote icon.ico")
+    with TemporaryDirectory() as temp:
+        icons = rasterize(Path(temp), "-small", [16, 32])
+        icons.update(rasterize(Path(temp), "", [48, 64, 128, 256, 512]))
+    entries = bytearray()
+    images = bytearray()
+    sizes = [16, 32, 48, 64, 128, 256]
+    for size in sizes:
+        data = icons[size]
+        entries += pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data),
+                        6 + 16 * len(sizes) + len(images))
+        images += data
+    for size, name in [(32, "32x32"), (128, "128x128"), (256, "128x128@2x"), (512, "icon")]:
+        (out / f"{name}.png").write_bytes(icons[size])
+    (out / "icon.ico").write_bytes(pack("<HHH", 0, 1, len(sizes)) + entries + images)
 
 
 if __name__ == "__main__":
-    main()
+    main(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "src-tauri/icons")

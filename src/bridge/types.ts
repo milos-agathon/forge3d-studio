@@ -418,6 +418,7 @@ export interface DatasetInfo {
 
 /** One frame of an offline sequence export. */
 export interface AnimationFrameRequest {
+  expectedSequence?: number;
   sessionId: number;
   frame: number;
   width: number;
@@ -425,14 +426,23 @@ export interface AnimationFrameRequest {
   quality?: RenderQuality;
   /** Absolute output path (the frontend picks the directory). */
   output: string;
+  /** Engine identity fingerprint frozen at enqueue time (B02/B05). */
+  expectedEngineFingerprint?: string | null;
+  jobId?: string | null;
+  requestId?: string | null;
+  sequenceId?: string | null;
+  totalFrames?: number | null;
 }
 
 /** One rendered frame of a sequence. */
 export interface WrittenFrame {
+  outputFiles?: string[];
   path: string;
   ms: number;
   /** The clamped timeline frame actually rendered. */
   evaluatedFrame: number;
+  meshReport?: MeshReport | null;
+  receipt?: JobReceipt | null;
 }
 
 export type TerrainCompatibilityReason = "multipleTerrains" | "terrainTransform";
@@ -586,8 +596,36 @@ export interface TerrainPreview {
   heights: number[];
 }
 
+export type EngineReadiness = "missing" | "incompatible" | "limited" | "verified";
+
+export type CapabilityState = "verified" | "unsupported" | "unknown";
+
+export interface CapabilityProbe {
+  status: CapabilityState;
+  probeKind: string;
+  detail: string;
+}
+
+export interface EngineIdentity {
+  pythonExecutable: string;
+  pythonExecutableSha256?: string | null;
+  packageVersion: string;
+  forge3dFile: string;
+  nativeExtensionPath: string;
+  nativeExtensionSha256: string;
+  wheelSha256?: string | null;
+  adapter: string;
+  backend: string;
+  driver?: string | null;
+  driverVersion?: string | null;
+  contractVersion: string;
+  fingerprint: string;
+}
+
 export interface EngineStatus {
   available: boolean;
+  readiness?: EngineReadiness;
+  contractVersion?: string;
   python: string;
   packageVersion: string | null;
   viewerBinary: string | null;
@@ -600,11 +638,100 @@ export interface EngineStatus {
   software?: boolean | null;
   /** Device features the adapter granted (`forge3d.capabilities().granted`). */
   features?: string[] | null;
+  /** Cryptographic identity binding interpreter, package, native binary and driver. */
+  identity?: EngineIdentity | null;
+  /** Per-capability evidence keyed by A04 contract capability ID. */
+  capabilities?: Record<string, CapabilityProbe>;
+  /** Actionable remediation guidance when missing, incompatible or limited. */
+  remediation?: string | null;
   detail: string;
+}
+
+export type MeshDisposition =
+  | "rendered"
+  | "skipped_node_scoped"
+  | "skipped_empty_mask"
+  | "failed_import"
+  | "failed_render"
+  | "unsupported_camera";
+
+export interface MeshDispositionEntry {
+  objectId: string;
+  name?: string | null;
+  disposition: MeshDisposition;
+  reason?: string | null;
+}
+
+export interface MeshReport {
+  requestedIds: string[];
+  renderedIds: string[];
+  dispositions: MeshDispositionEntry[];
+  meshesRendered?: number;
+  meshesSkipped?: string[];
+}
+
+export type RenderReplyStatus =
+  | "ok"
+  | "unsupported"
+  | "partial"
+  | "cancelled"
+  | "stale"
+  | "malformed"
+  | "failed";
+
+export interface RenderErrorInfo {
+  code: string;
+  message: string;
+  retryable: boolean;
+  missingCapabilities?: string[] | null;
+  remediation?: string | null;
+}
+
+export interface JobReceipt {
+  contractVersion: string;
+  messageType: "job_receipt";
+  jobId: string;
+  requestId: string;
+  sessionId: number;
+  revision: number;
+  sequence: number;
+  kind: "preview" | "still" | "keyed-frame";
+  sequenceId?: string | null;
+  frameIndex?: number | null;
+  status: RenderReplyStatus;
+  engineIdentity: {
+    pythonExecutable: string;
+    packageVersion: string;
+    forge3dFile: string;
+    nativeExtensionPath: string;
+    nativeExtensionSha256: string;
+    adapter: string;
+    backend: string;
+    driverVersion?: string | null;
+    contractVersion: string;
+    wheelSha256?: string | null;
+  };
+  requiredCapabilities: string[];
+  expectedFiles: string[];
+  publishedFiles: string[];
+  meshReport?: MeshReport | null;
+  error?: RenderErrorInfo | null;
+}
+
+export interface RenderAdmissionResult {
+  admitted: boolean;
+  status: RenderReplyStatus;
+  requiredCapabilities: string[];
+  missingCapabilities: string[];
+  engineFingerprint: string | null;
+  error?: RenderErrorInfo | null;
+  receipt?: JobReceipt | null;
 }
 
 /** A starter scene offered when creating a project. */
 export interface ScenePreset {
+  downloadBytes?: number | null;
+  reason?: string | null;
   id: string;
   name: string;
   description: string;
@@ -634,12 +761,12 @@ export interface RenderView {
 }
 
 export interface RenderFrame {
+  outputFiles?: string[];
   width: number;
   height: number;
   /** Render time in milliseconds. */
   ms: number;
-  /** Which engine path made the frame: `concordia` (the quality surface, with
-   *  the screen-space effects) or `plain` (the AOV renderer). */
+  /** Current renderer reports the MapScene recipe for both previews and finals. */
   renderPath: string;
   /** Whether the frame is temporally filtered (the engine's TAA): the quality
    *  surface's frame is the converged one, not byte-stable. */
@@ -649,6 +776,8 @@ export interface RenderFrame {
   /** Where a still was written, when it went to disk. */
   path: string | null;
   source?: { sessionId: number; terrainId: string };
+  meshReport?: MeshReport | null;
+  receipt?: JobReceipt | null;
 }
 
 export interface RenderStatus {

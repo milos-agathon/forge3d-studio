@@ -23,16 +23,23 @@ IBL prefiltering dominate start-up, and a viewport needs frames in sequence.
 
 from __future__ import annotations
 
+import atexit
 import base64
+import contextlib
 import io
 import json
 import math
+import os
+import shutil
+import stat
 import sys
 import tempfile
+import time
 import traceback
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -169,8 +176,278 @@ class RolledFrame:
                                Image.Resampling.NEAREST if nearest else Image.Resampling.BILINEAR)
 
 
+_SCRATCH_OWNER_TAG = "forge3d-studio-render"
+_SCRATCH_OWNER_MARKER = ".forge3d-studio-scratch-owner.json"
+_SCRATCH_LEASE_FILE = "lease.lock"
+
+
+def default_scratch_root() -> Path:
+    """Owned root for transient render artifacts (B04)."""
+    custom = os.environ.get("FORGE3D_STUDIO_SCRATCH_DIR", "").strip()
+    if custom:
+        return Path(custom)
+    return Path(tempfile.gettempdir()) / "forge3d-studio-render-scratch"
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True for symlinks or Windows junctions/reparse points."""
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        return True
+    return stat.S_ISLNK(st.st_mode)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok) and int(exit_code.value) == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _remove_owned_tree_safely(root: Path) -> Optional[str]:
+    """Delete an owned scratch directory tree without following symlinks/junctions.
+
+    Returns an error string on failure (never silently hides cleanup failure)
+    or None on complete removal. Retries briefly on Windows transient locks.
+    """
+    if not root.exists() and not root.is_symlink():
+        return None
+    if _is_reparse_or_symlink(root):
+        return f"refused to remove redirected scratch path: {root}"
+
+    def _delete_once(directory: Path) -> None:
+        if _is_reparse_or_symlink(directory):
+            raise OSError(f"refused redirected scratch directory: {directory}")
+        for entry in list(directory.iterdir()):
+            if _is_reparse_or_symlink(entry):
+                raise OSError(f"refused redirected scratch entry: {entry}")
+            if entry.is_dir():
+                _delete_once(entry)
+            else:
+                entry.unlink()
+        directory.rmdir()
+
+    last_err: Optional[Exception] = None
+    for attempt in range(5):
+        try:
+            _delete_once(root)
+            return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            last_err = exc
+            if "refused redirected" in str(exc):
+                break
+            time.sleep(0.05 * (attempt + 1))
+    return f"failed to clean scratch directory {root}: {last_err}"
+
+
+def reclaim_abandoned_scratch_dirs(scratch_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Reclaim ONLY proven abandoned owned scratch session directories (B04).
+
+    Checks ownership marker, rejects symlinks/junctions, checks active leases
+    and live PIDs, preserves unrelated files, and records warnings on failure.
+    """
+    root = Path(scratch_root) if scratch_root is not None else default_scratch_root()
+    report: Dict[str, Any] = {
+        "reclaimed": [],
+        "skippedActive": [],
+        "skippedRedirected": [],
+        "skippedUnowned": [],
+        "warnings": [],
+    }
+    if not root.exists() and not root.is_symlink():
+        return report
+    if _is_reparse_or_symlink(root):
+        msg = f"refused redirected scratch root: {root}"
+        report["skippedRedirected"].append(str(root))
+        report["warnings"].append(msg)
+        warn(msg)
+        return report
+    try:
+        entries = list(root.iterdir())
+    except OSError as exc:
+        msg = f"could not scan scratch root {root}: {exc}"
+        report["warnings"].append(msg)
+        warn(msg)
+        return report
+
+    current_pid = os.getpid()
+    for entry in entries:
+        if _is_reparse_or_symlink(entry):
+            msg = f"refused redirected scratch entry: {entry}"
+            report["skippedRedirected"].append(str(entry))
+            report["warnings"].append(msg)
+            warn(msg)
+            continue
+        if not entry.is_dir() or not entry.name.startswith("session-"):
+            report["skippedUnowned"].append(str(entry))
+            continue
+        marker = entry / _SCRATCH_OWNER_MARKER
+        if not marker.is_file() or _is_reparse_or_symlink(marker):
+            report["skippedUnowned"].append(str(entry))
+            continue
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            report["skippedUnowned"].append(str(entry))
+            continue
+        if not isinstance(meta, dict) or meta.get("owner") != _SCRATCH_OWNER_TAG:
+            report["skippedUnowned"].append(str(entry))
+            continue
+        pid = meta.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            report["skippedUnowned"].append(str(entry))
+            continue
+        if pid == current_pid or _is_pid_alive(pid):
+            report["skippedActive"].append(str(entry))
+            continue
+        # Verify lease file is not actively locked on Windows before reclaiming
+        lease_path = entry / _SCRATCH_LEASE_FILE
+        if lease_path.exists() and not _is_reparse_or_symlink(lease_path):
+            try:
+                with lease_path.open("r+b") as handle:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                report["skippedActive"].append(str(entry))
+                continue
+        err = _remove_owned_tree_safely(entry)
+        if err is None:
+            report["reclaimed"].append(str(entry))
+        else:
+            report["warnings"].append(err)
+            warn(err)
+    return report
+
+
+class StructuredRenderError(RuntimeError):
+    """Typed render error carrying structured errorCode and optional meshReport (B03)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        mesh_report: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.mesh_report = mesh_report
+
+
+class _OwnedScratchSession:
+    """Process-owned scratch session with exclusive lease and per-request subdirs."""
+
+    def __init__(self, scratch_root: Optional[Path] = None) -> None:
+        self.root = Path(scratch_root) if scratch_root is not None else default_scratch_root()
+        if self.root.exists() and _is_reparse_or_symlink(self.root):
+            raise RuntimeError(f"scratch root {self.root} is a redirected path (symlink/junction)")
+        self.root.mkdir(parents=True, exist_ok=True)
+        reclaim_abandoned_scratch_dirs(self.root)
+        self.session_id = uuid.uuid4().hex[:12]
+        self.dir = self.root / f"session-{os.getpid()}-{self.session_id}"
+        self.dir.mkdir(parents=False, exist_ok=False)
+        marker = self.dir / _SCRATCH_OWNER_MARKER
+        marker.write_text(
+            json.dumps(
+                {
+                    "owner": _SCRATCH_OWNER_TAG,
+                    "pid": os.getpid(),
+                    "sessionId": self.session_id,
+                    "createdAtUtc": datetime.now(timezone.utc).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._lease_path = self.dir / _SCRATCH_LEASE_FILE
+        self._lease_handle = self._lease_path.open("w+b")
+        self._lease_handle.write(b"1")
+        self._lease_handle.flush()
+        if os.name == "nt":
+            try:
+                import msvcrt
+
+                self._lease_handle.seek(0)
+                msvcrt.locking(self._lease_handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                pass
+        self._req_counter = 0
+        self._closed = False
+
+    @contextlib.contextmanager
+    def request_dir(self):
+        self._req_counter += 1
+        req_dir = self.dir / f"req-{self._req_counter}-{uuid.uuid4().hex}"
+        req_dir.mkdir(parents=False, exist_ok=False)
+        try:
+            yield req_dir
+        finally:
+            err = _remove_owned_tree_safely(req_dir)
+            if err is not None:
+                warn(err)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._lease_handle is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    self._lease_handle.seek(0)
+                    msvcrt.locking(self._lease_handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                self._lease_handle.close()
+            except OSError:
+                pass
+            self._lease_handle = None
+        err = _remove_owned_tree_safely(self.dir)
+        if err is not None:
+            warn(err)
+
+
 class StudioRenderer:
-    def __init__(self, dem_path: str, z_scale: float = 1.0) -> None:
+    def __init__(self, dem_path: str, z_scale: float = 1.0, *, low_ram: bool = False) -> None:
         import forge3d as f3d
 
         self.f3d = f3d
@@ -200,7 +477,9 @@ class StudioRenderer:
         # legend, which are in the DEM's metres.
         self.scaled_range = engine_height_domain(self.heights)
 
-        env_path = Path(tempfile.gettempdir()) / "forge3d-studio-sky.hdr"
+        self._scratch_session = _OwnedScratchSession()
+        atexit.register(self.close)
+        env_path = self._scratch_session.dir / "studio-sky.hdr"
         write_sky_hdr(env_path)
         self.sky_path = env_path
         # The built-in sky is the fallback; a project HDRI replaces it.
@@ -210,10 +489,16 @@ class StudioRenderer:
         # A land-cover raster is read whole (overviews or not, a 10 m national
         # raster costs ~9 s to decode), so the RGBA is cached by file identity.
         # Only the strength (the layer's opacity) is applied per request.
-        self._overlay_rgba_cache: Dict[tuple, np.ndarray] = {}
-        self._overlay_rgba_limit = 4
+        self._overlay_rgba_cache: Dict[tuple, tuple] = {}
+        self._overlay_rgba_limit = 1 if low_ram else 4
+        self._overlay_byte_limit = (32 if low_ram else 256) * 1024**2
 
         self.size: Optional[tuple[int, int]] = None
+
+    def close(self) -> None:
+        session = getattr(self, "_scratch_session", None)
+        if session is not None:
+            session.close()
 
     def sun_visibility_settings(self, quality: Dict[str, Any]):
         """The engine's heightfield sun-visibility pass, or None when off.
@@ -364,7 +649,12 @@ class StudioRenderer:
     def overlay_classes(self, overlay: Dict[str, Any]):
         """The class IDs a cached class raster holds (empty for an RGB one)."""
         entry = self._overlay_rgba_cache.get(self.overlay_key(overlay))
-        return list(entry[1]) if entry else []
+        if entry is not None:
+            return list(entry[1])
+        # A large drape can exceed the cache budget. Its tiny legend still
+        # belongs to the frame being composed, even after pixel eviction.
+        key, classes = getattr(self, "_last_overlay_classes", (None, ()))
+        return list(classes) if key == self.overlay_key(overlay) else []
 
     def overlay_key(self, overlay: Dict[str, Any]):
         """What the cached RGBA depends on: the file's identity and the class
@@ -396,8 +686,12 @@ class StudioRenderer:
         if entry is None:
             entry = self.read_overlay_rgba(overlay)
             self._overlay_rgba_cache[key] = entry
-            while len(self._overlay_rgba_cache) > self._overlay_rgba_limit:
+            while self._overlay_rgba_cache and (
+                len(self._overlay_rgba_cache) > self._overlay_rgba_limit
+                or sum(value[0].nbytes for value in self._overlay_rgba_cache.values()) > self._overlay_byte_limit
+            ):
                 self._overlay_rgba_cache.pop(next(iter(self._overlay_rgba_cache)))
+        self._last_overlay_classes = (key, tuple(entry[1]))
         rgba = entry[0]
         return {
             "rgba": np.ascontiguousarray(rgba),
@@ -580,45 +874,166 @@ class StudioRenderer:
     ) -> tuple[np.ndarray, Dict[str, Any]]:
         """Render the scene's imported meshes over the still with one camera.
 
-        The placements arrive from the core's viewport -> render conversion in
-        metres; the eye is derived from the same orbit the recipe was given,
-        with Z up (the terrain's `mesh:zup:north:dem` frame). The instanced
-        renderer clears to opaque black, so non-black pixels are the mesh
-        silhouette — a black-painted model is indistinguishable from the clear
-        colour and is not composited. Recorded, not hidden.
+        Carries every requested `objectId`, `renderedIds`, and structured
+        dispositions across the boundary (B03 / A04 §5.2). Duplicate or missing
+        dispositions are rejected; zero-mesh scenes return an empty report.
         """
         if not meshes:
-            return rgb, {"meshesRendered": 0, "meshesSkipped": []}
+            return rgb, {
+                "requestedIds": [],
+                "renderedIds": [],
+                "dispositions": [],
+                "meshesRendered": 0,
+                "meshesSkipped": [],
+            }
         import forge3d as f3d
         import forge3d.io as fio
 
-        orbit = orbit_for_meshes(camera, target, radius, clip)
+        requested_ids: list[str] = []
+        seen_ids: set[str] = set()
+        normalized_entries: list[tuple[str, Optional[str], Mapping[str, Any]]] = []
+        for idx, entry in enumerate(meshes):
+            raw_oid = entry.get("objectId")
+            oid = str(raw_oid).strip() if raw_oid is not None and str(raw_oid).strip() else f"mesh-{idx}"
+            if oid in seen_ids:
+                raise RuntimeError(f"malformed_reply: duplicate mesh objectId {oid!r}")
+            seen_ids.add(oid)
+            requested_ids.append(oid)
+            raw_name = entry.get("name")
+            name = str(raw_name) if raw_name is not None and str(raw_name).strip() else None
+            normalized_entries.append((oid, name, entry))
+
+        orbit = None
+        orbit_error: Optional[str] = None
+        try:
+            orbit = orbit_for_meshes(camera, target, radius, clip)
+        except Exception as exc:  # noqa: BLE001
+            orbit_error = str(exc)
+
         out = rgb.copy()
-        rendered = 0
+        rendered_ids: list[str] = []
+        dispositions: list[Dict[str, Any]] = []
         skipped: list[str] = []
-        for entry in meshes:
+
+        for oid, name, entry in normalized_entries:
             node = entry.get("node")
             if node:
                 skipped.append(str(node))
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": "skipped_node_scoped",
+                        "reason": f"node-scoped glTF selection {node!r} is not supported by the mesh path",
+                    }
+                )
+                continue
+            if orbit is None:
+                msg = orbit_error or "camera validation rejected the mesh orbit"
+                skipped.append(f"{entry.get('path')}: {msg}")
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": "unsupported_camera",
+                        "reason": msg,
+                    }
+                )
+                continue
+            mesh_path = str(entry.get("path") or "").strip()
+            if not mesh_path or not Path(mesh_path).is_file():
+                msg = f"mesh file not found: {mesh_path or '<empty>'}"
+                skipped.append(f"{mesh_path}: {msg}")
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": "failed_import",
+                        "reason": msg,
+                    }
+                )
                 continue
             try:
-                mesh = fio.import_gltf(str(entry["path"]))
+                mesh = fio.import_gltf(mesh_path)
+            except Exception as exc:  # noqa: BLE001
+                skipped.append(f"{mesh_path}: {exc}")
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": "failed_import",
+                        "reason": str(exc),
+                    }
+                )
+                continue
+            try:
                 transforms = np.asarray(entry["transform"], dtype=np.float32).reshape(1, 16)
                 rgba = f3d.geometry.instance_mesh_gpu_render(
                     mesh, transforms, width, height, camera=orbit
                 )
-            except Exception as exc:  # noqa: BLE001 - one bad asset must not kill the still
-                skipped.append(f"{entry.get('path')}: {exc}")
+            except TypeError as exc:
+                skipped.append(f"{mesh_path}: {exc}")
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": "unsupported_camera",
+                        "reason": str(exc),
+                    }
+                )
+                continue
+            except Exception as exc:  # noqa: BLE001
+                err_text = str(exc)
+                lowered = err_text.lower()
+                disp = (
+                    "unsupported_camera"
+                    if any(tok in lowered for tok in ("camera", "fov", "near", "far", "aspect"))
+                    else "failed_render"
+                )
+                skipped.append(f"{mesh_path}: {err_text}")
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": disp,
+                        "reason": err_text,
+                    }
+                )
                 continue
             mask = np.any(rgba[..., :3] != 0, axis=2)
             if not mask.any():
-                skipped.append(f"{entry.get('path')}: nothing visible")
+                skipped.append(f"{mesh_path}: nothing visible")
+                dispositions.append(
+                    {
+                        "objectId": oid,
+                        "name": name,
+                        "disposition": "skipped_empty_mask",
+                        "reason": "mesh rendered zero visible pixels in frame",
+                    }
+                )
                 continue
-            region = out[mask].astype(np.float32)
             src = rgba[..., :3][mask].astype(np.float32)
             out[mask] = np.clip(src, 0, 255).astype(np.uint8)
-            rendered += 1
-        return out, {"meshesRendered": rendered, "meshesSkipped": skipped, "eye": list(orbit["eye"])}
+            rendered_ids.append(oid)
+            dispositions.append(
+                {
+                    "objectId": oid,
+                    "name": name,
+                    "disposition": "rendered",
+                    "reason": None,
+                }
+            )
+
+        report: Dict[str, Any] = {
+            "requestedIds": requested_ids,
+            "renderedIds": rendered_ids,
+            "dispositions": dispositions,
+            "meshesRendered": len(rendered_ids),
+            "meshesSkipped": skipped,
+        }
+        if orbit is not None:
+            report["eye"] = list(orbit["eye"])
+        return out, report
 
     def _mapscene_still(
         self,
@@ -769,7 +1184,8 @@ class StudioRenderer:
                     scene.render()
         else:
             scene.render()
-        frame = np.asarray(Image.open(output_path).convert("RGB"), dtype=np.float32) / 255.0
+        with Image.open(output_path) as _img:
+            frame = np.asarray(_img.convert("RGB"), dtype=np.float32) / 255.0
         params = getattr(scene, "last_terrain_params", None)
         if need_projection and params is None:
             # MapScene 1.53 publishes the image without retaining its render
@@ -803,6 +1219,14 @@ class StudioRenderer:
             draw_camera = {**camera, "fovDeg": rolled.fov}
         sun = request.get("sun") or {}
         quality = request.get("quality") or {}
+        render_mode = str(
+            quality.get("mode") or ("final" if request.get("output") else "preview")
+        ).lower()
+        if request.get("output") and render_mode != "final":
+            raise StructuredRenderError(
+                "malformed_reply",
+                f"malformed_reply: file export requires quality.mode='final' (got {render_mode!r})",
+            )
         # Final-quality extras: AOV export and OIDN denoise of the beauty.
         # Viewport previews send neither, so the interactive path is unchanged.
         aov = quality.get("aov") or {}
@@ -852,352 +1276,343 @@ class StudioRenderer:
             ramp_layer = None
         from PIL import Image
 
-        baked_paths: list[Path] = []
-        # The typed `RasterOverlay` layer the recipe drapes onto the terrain
-        # UV grid natively — no second overlay implementation. The imagery's
-        # decode is cached at source resolution; the drape PNG is small.
-        drape_png = None
-        if imagery_layer is not None:
-            try:
-                spec = self.drape_spec(imagery_layer)
-                drape_png = Path(tempfile.gettempdir()) / (
-                    "forge3d-drape-%s.png" % uuid.uuid4().hex
-                )
-                Image.fromarray(spec["rgba"]).save(drape_png)
-                baked_paths.append(drape_png)
-            except Exception as exc:  # noqa: BLE001
-                print(json.dumps({"event": "warning", "message": "overlay skipped: %s" % (exc,)}), flush=True)
-                drape_png = None
+        with self._scratch_session.request_dir() as req_dir:
+            # The typed `RasterOverlay` layer the recipe drapes onto the terrain
+            # UV grid natively — no second overlay implementation. The imagery's
+            # decode is cached at source resolution; the drape PNG lives strictly
+            # inside the per-request scratch directory (B04).
+            drape_png = None
+            if imagery_layer is not None:
+                try:
+                    spec = self.drape_spec(imagery_layer)
+                    drape_png = req_dir / "drape.png"
+                    Image.fromarray(spec["rgba"]).save(drape_png)
+                except Exception as exc:  # noqa: BLE001
+                    print(json.dumps({"event": "warning", "message": "overlay skipped: %s" % (exc,)}), flush=True)
+                    drape_png = None
 
-        span = span_x
-        radius = float(camera.get("radius") or 1.5 * max(self.span_x, self.span_y)) * self.scale
-        raw_target = camera.get("target") or [self.span_x / 2, self.span_y / 2, float(self.heights.mean())]
-        # Targets arrive in metres; the whole scene (heights, span, radius) is
-        # scaled into the renderer's view budget together.
-        target = [
-            float(raw_target[0]) * self.scale,
-            float(raw_target[1]) * self.scale,
-            float(raw_target[2]) * self.scale,
-        ]
-
-        # The still always goes through the engine's MapScene recipe: the
-        # engine compiles the terrain params from the recipe, renders, and
-        # hands the params back for the studio's own 2D projection work —
-        # the plate resolution, the vector drape, the graticule. No
-        # hand-built params exist anywhere on this path.
-        sky_settings = self.sky_settings(request, quality, environment)
-        sun_visibility = self.sun_visibility_settings(quality)
-        water_mask, water_settings = self.water(request)
-        fog_settings = self.fog_settings(quality)
-        # The recipe reads the water mask from a file, never from the
-        # caller's memory: the mask the studio derived goes in a temp .npy.
-        water_npy = None
-        if water_mask is not None and water_settings is not None:
-            water_npy = Path(tempfile.gettempdir()) / (
-                "forge3d-water-%s.npy" % uuid.uuid4().hex
-            )
-            np.save(water_npy, np.ascontiguousarray(water_mask.astype(np.float32)))
-        output_path = request.get("output")
-        shadows_enabled = bool(quality.get("shadows", True))
-        studio_settings = {
-            # The project's HDRI (or the studio sky) lights the scene; the
-            # intensity rides inside the IBL map the recipe builds from it.
-            "ibl": {"path": str(Path(self.sky_path).resolve()) if not environment else str(Path(environment).resolve()),
-                    "intensity": float(request.get("iblIntensity", 1.0))},
-            "sky": _settings_mapping(sky_settings)
-            if sky_settings is not None
-            else {"enabled": False},
-            # The project's shadow filter and map size, not the service's.
-            "renderer_config": {
-                "ibl": {"path": str(Path(self.sky_path).resolve()) if not environment else str(Path(environment).resolve())},
-                "gi": {"modes": ["ibl"]},
-                "lighting": {"exposure": float(request.get("exposure", 1.35))},
-                "shadows": {
-                    "enabled": shadows_enabled,
-                    "technique": str(quality.get("shadowTechnique") or "pcf").lower(),
-                    "map_size": int(quality.get("shadowResolution") or 4096),
-                    "cascades": 1,
-                    "moment_bias": 5e-05,
-                    "max_distance": 30000.0,
-                    "slope_scale_bias": 0.0001,
-                    "normal_bias": 0.00001,
-                },
-            },
-        }
-        clouds = cloud_recipe_settings(quality.get("clouds"))
-        if clouds is not None:
-            studio_settings["clouds"] = clouds
-        if fog_settings is not None:
-            studio_settings["fog"] = _settings_mapping(fog_settings)
-        if sun_visibility is not None:
-            studio_settings["sun_visibility"] = _settings_mapping(sun_visibility)
-        if water_npy is not None:
-            studio_settings["water"] = {
-                "enabled": True,
-                "mask_path": str(water_npy),
-                "slope_threshold": float(getattr(water_settings, "slope_threshold", 0.02)),
-                "level": getattr(water_settings, "level", None),
-            }
-        else:
-            # No project water: the recipe renders what the request asks for.
-            studio_settings.pop("water", None)
-        ramp_colormap = str(ramp_layer.get("colormap", "")).strip() if ramp_layer is not None else ""
-        ramp_strength = float(ramp_layer.get("strength", 1.0)) if ramp_layer is not None else 0.0
-        ramp_visible = bool(ramp_colormap) and ramp_strength > 0.0
-        imagery_active = drape_png is not None
-        if ramp_visible and not imagery_active:
-            # The elevation ramp rides the engine's own colormap overlay,
-            # blended into the terrain in mix mode with the project's LUT.
-            # No `overlays` key: the recipe builds the one colour source the
-            # shader allows, with this named LUT.
-            studio_settings["colormap"] = ramp_colormap
-            studio_settings["albedo_mode"] = "mix"
-            studio_settings["colormap_strength"] = ramp_strength
-        else:
-            # No ramp (or a ramp hidden behind the imagery): hold back the
-            # recipe's built-in colourmap overlay so the material/drain keep
-            # the pre-switch look.
-            studio_settings["overlays"] = []
-        recipe_layers = []
-        if drape_png is not None:
-            import forge3d as f3d
-
-            recipe_layers = [
-                f3d.RasterOverlay(
-                    layer_id="studio-imagery",
-                    path=str(drape_png),
-                    crs=str(self.dem_crs or "EPSG:4326"),
-                    opacity=float(imagery_layer.get("opacity", 0.82)),
-                )
+            span = span_x
+            radius = float(camera.get("radius") or 1.5 * max(self.span_x, self.span_y)) * self.scale
+            raw_target = camera.get("target") or [self.span_x / 2, self.span_y / 2, float(self.heights.mean())]
+            # Targets arrive in metres; the whole scene (heights, span, radius) is
+            # scaled into the renderer's view budget together.
+            target = [
+                float(raw_target[0]) * self.scale,
+                float(raw_target[1]) * self.scale,
+                float(raw_target[2]) * self.scale,
             ]
-        try:
-            import tempfile as _tempfile
-            import uuid as _uuid
 
-            mapscene_path = str(
-                Path(_tempfile.gettempdir()) / ("forge3d-mapscene-still-%s.png" % _uuid.uuid4().hex)
-            )
-            try:
-                frame, scene, params = self._mapscene_still(
-                    width,
-                    height,
-                    draw_camera,
-                    sun,
-                    environment,
-                    mapscene_path,
-                    exposure=float(request.get("exposure", 1.35)),
-                    aovs=tuple(
-                        channel
-                        for channel in ("albedo", "normal", "depth")
-                        if aov_flags[channel] or want_denoise
-                    ),
-                    taa=not (want_aov or want_denoise),
-                    studio_settings=studio_settings,
-                    target=target,
-                    radius=radius,
-                    recipe_layers=recipe_layers,
-                    need_projection=need_projection,
-                )
-                aov_frame = getattr(scene, "last_aov_frame", None)
-                # The recipe returns 0..1 floats; the rest of the path is
-                # uint8. The recipe's own PNG is a temp file — it is read
-                # into numpy and removed, not shipped as a second artifact.
-                image = np.ascontiguousarray(
-                    np.clip(np.rint(frame * 255.0), 0, 255).astype(np.uint8)
-                )
-            finally:
-                Path(mapscene_path).unlink(missing_ok=True)
-        finally:
+            # The still always goes through the engine's MapScene recipe: the
+            # engine compiles the terrain params from the recipe, renders, and
+            # hands the params back for the studio's own 2D projection work —
+            # the plate resolution, the vector drape, the graticule. No
+            # hand-built params exist anywhere on this path.
+            sky_settings = self.sky_settings(request, quality, environment)
+            sun_visibility = self.sun_visibility_settings(quality)
+            water_mask, water_settings = self.water(request)
+            fog_settings = self.fog_settings(quality)
+            # The recipe reads the water mask from a file inside the owned
+            # request directory so teardown reclaims it unconditionally (B04).
+            water_npy = None
+            if water_mask is not None and water_settings is not None:
+                water_npy = req_dir / "water-mask.npy"
+                np.save(water_npy, np.ascontiguousarray(water_mask.astype(np.float32)))
+            output_path = request.get("output")
+            shadows_enabled = bool(quality.get("shadows", True))
+            studio_settings = {
+                # The project's HDRI (or the studio sky) lights the scene; the
+                # intensity rides inside the IBL map the recipe builds from it.
+                "ibl": {"path": str(Path(self.sky_path).resolve()) if not environment else str(Path(environment).resolve()),
+                        "intensity": float(request.get("iblIntensity", 1.0))},
+                "sky": _settings_mapping(sky_settings)
+                if sky_settings is not None
+                else {"enabled": False},
+                # The project's shadow filter and map size, not the service's.
+                "renderer_config": {
+                    "ibl": {"path": str(Path(self.sky_path).resolve()) if not environment else str(Path(environment).resolve())},
+                    "gi": {"modes": ["ibl"]},
+                    "lighting": {"exposure": float(request.get("exposure", 1.35))},
+                    "shadows": {
+                        "enabled": shadows_enabled,
+                        "technique": str(quality.get("shadowTechnique") or "pcf").lower(),
+                        "map_size": int(quality.get("shadowResolution") or 4096),
+                        "cascades": 1,
+                        "moment_bias": 5e-05,
+                        "max_distance": 30000.0,
+                        "slope_scale_bias": 0.0001,
+                        "normal_bias": 0.00001,
+                    },
+                },
+            }
+            clouds = cloud_recipe_settings(quality.get("clouds"))
+            if clouds is not None:
+                studio_settings["clouds"] = clouds
+            if fog_settings is not None:
+                studio_settings["fog"] = _settings_mapping(fog_settings)
+            if sun_visibility is not None:
+                studio_settings["sun_visibility"] = _settings_mapping(sun_visibility)
             if water_npy is not None:
-                Path(water_npy).unlink(missing_ok=True)
-            for baked in baked_paths:
-                try:
-                    baked.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        # The map's cartography, prepared with the camera the frame used: the
-        # engine's GPU batches (the lines and the labels drawn in the
-        # terrain's own pass) and the numpy overlays the recipe frame cannot
-        # carry yet (vectors, labels, graticule drawn as numpy overlays here).
-        if params is None:
-            if need_projection:
-                raise RuntimeError("This Forge3D MapScene does not expose the terrain projection required by the scene overlays")
-            cartography = PreparedCartography()
-        else:
-            cartography = prepare_cartography(params, visible, width, height, self.dem_bounds, self.heights, self.dem_crs)
-        if aov_frame is None and (want_denoise or want_aov):
-            raise RuntimeError("This Forge3D MapScene does not expose the in-memory frame required by the requested AOVs or denoise")
-        rgb = image[:, :, :3].astype(np.uint8)
-        mesh_report: Dict[str, Any] = {"meshesRendered": 0, "meshesSkipped": []}
-        if request.get("meshes"):
-            rgb, mesh_report = self._composite_meshes(
-                rgb, draw_camera, target, radius, request["meshes"], width, height, params.clip
-            )
-        # Neither AOVs nor the recipe carries the studio's numpy cartography:
-        # the overlays are composited over the frame here. The recipe moved
-        # the terrain pass into the engine; the vector/label/graticule
-        # compositor stays the studio's until the recipe layers build it.
-        rgb = cartography.composite_overlays(rgb, scene.recipe)
+                studio_settings["water"] = {
+                    "enabled": True,
+                    "mask_path": str(water_npy),
+                    "slope_threshold": float(getattr(water_settings, "slope_threshold", 0.02)),
+                    "level": getattr(water_settings, "level", None),
+                }
+            else:
+                # No project water: the recipe renders what the request asks for.
+                studio_settings.pop("water", None)
+            ramp_colormap = str(ramp_layer.get("colormap", "")).strip() if ramp_layer is not None else ""
+            ramp_strength = float(ramp_layer.get("strength", 1.0)) if ramp_layer is not None else 0.0
+            ramp_visible = bool(ramp_colormap) and ramp_strength > 0.0
+            imagery_active = drape_png is not None
+            if ramp_visible and not imagery_active:
+                # The elevation ramp rides the engine's own colormap overlay,
+                # blended into the terrain in mix mode with the project's LUT.
+                # No `overlays` key: the recipe builds the one colour source the
+                # shader allows, with this named LUT.
+                studio_settings["colormap"] = ramp_colormap
+                studio_settings["albedo_mode"] = "mix"
+                studio_settings["colormap_strength"] = ramp_strength
+            else:
+                # No ramp (or a ramp hidden behind the imagery): hold back the
+                # recipe's built-in colourmap overlay so the material/drain keep
+                # the pre-switch look.
+                studio_settings["overlays"] = []
+            recipe_layers = []
+            if drape_png is not None:
+                import forge3d as f3d
 
-        if want_denoise:
-            albedo = aov_frame.albedo() if aov_frame is not None and aov_frame.has_albedo else None
-            normal = aov_frame.normal() if aov_frame is not None and aov_frame.has_normal else None
-            try:
-                from forge3d.denoise_oidn import oidn_denoise
-
-                # OIDN operates on linear radiance and its albedo/normal
-                # guidance is linear too, but the engine's frame is
-                # display-referred sRGB (ACES + exposure already applied).
-                # Denoising the sRGB-encoded 8-bit values in place fed the
-                # filter the wrong space against linear guidance; decode to
-                # linear first and re-encode the result.
-                beauty = srgb_to_linear(rgb.astype(np.float32) / 255.0)
-                denoised = oidn_denoise(beauty, albedo, normal, hdr=False, quality="high")
-                rgb = np.clip(np.rint(linear_to_srgb(denoised) * 255.0), 0, 255).astype(np.uint8)
-            except Exception as exc:
-                # The frame must not come back silently un-denoised; fail it.
-                raise RuntimeError(
-                    "denoise requested but the OIDN runtime is not available or failed: %s "
-                    "(install it with `pip install oidn` / `pip install pyoidn` next to the engine)" % (exc,)
-                ) from exc
-
-        if rolled:
-            from PIL import Image
-            rgb = np.asarray(rolled.sample(Image.fromarray(rgb)))
-            width, height = rolled.output
-        rgb = apply_post_effects(rgb, quality)
-        legend_name = str(ramp_layer.get("colormap", "") or "").strip() if ramp_layer else ""
-        if ramp_layer is not None and bool(ramp_layer.get("legend", False)) and legend_name:
-            rgb = compose_legend(rgb, legend_name, self.range)
-
-        # The plate: the uppermost visible plate layer is the map's page.
-        plate_layer = None
-        for layer in visible:
-            if str(layer.get("type", "")) == "plate":
-                plate_layer = layer
-        plate_rgb = None
-        plate_skipped_for = None
-        if plate_layer is not None and (aov_frame is None or not getattr(aov_frame, "has_depth", False)):
-            plate_skipped_for = str(plate_layer.get("name", "plate"))
-        if plate_skipped_for:
-            print(
-                json.dumps(
-                    {
-                        "event": "warning",
-                        "message": "the MapScene still has no depth AOV, so the plate "
-                        "layer %r was not composited; the AOV finals keep the plate." % plate_skipped_for,
-                    }
-                ),
-                flush=True,
-            )
-        if (
-            plate_layer is not None
-            and aov_frame is not None
-            and getattr(aov_frame, "has_depth", False)
-        ):
-            depth = np.asarray(aov_frame.depth())
-            if rolled:
-                depth = depth[..., 0] if depth.ndim == 3 else depth
-                depth = np.asarray(rolled.sample(Image.fromarray(depth), nearest=True))
-            title = str(plate_layer.get("title", "") or "").strip()
-            if not title:
-                title = Path(self.dem_path).stem.replace("_", " ").title()
-            legends = []
-            class_ids = self.overlay_classes(imagery_layer) if imagery_layer else []
-            if class_ids:
-                # A class raster: the legend names the classes the palette
-                # already paints.
-                legends.append(plate_class_legend(class_ids))
-            elif legend_name:
-                try:
-                    legends.append(plate_legend(legend_name, self.range))
-                except Exception:  # noqa: BLE001 - the plate still has its title
-                    pass
-            for vector in cartography.vector_layers:
-                # A category-coloured vector layer: one swatch per class.
-                for label, rgba in vector.get("legend_entries", ()) or ():
-                    legends.append(plate_vector_legend(rgba, str(label)))
-                if vector.get("legend_entries"):
-                    continue
-                # Otherwise the layer gets its own entry: swatch and file.
-                legends.append(
-                    plate_vector_legend(
-                        vector.get("colour", (0.9, 0.29, 0.1, 1.0)),
-                        Path(str(vector.get("path", "vector"))).name,
+                recipe_layers = [
+                    f3d.RasterOverlay(
+                        layer_id="studio-imagery",
+                        path=str(drape_png),
+                        crs=str(self.dem_crs or "EPSG:4326"),
+                        opacity=float(imagery_layer.get("opacity", 0.82)),
                     )
-                )
-            # The furniture is the plate layer's business: each piece is
-            # drawn only when the layer asks for it, and only where it is
-            # true (the scale bar needs a known ground scale, the view not
-            # too oblique; the arrow turns with the map).
-            caption = str(plate_layer.get("caption", "") or "")
-            if not caption:
-                caption = "Forge3D Studio - %s" % Path(self.dem_path).stem
-            legend = legends or None
-            if not bool(plate_layer.get("legend", True)):
-                legend = None
-            fov = math.radians(float(camera.get("fovDeg", 45.0) or 45.0))
-            visible_metres = 2.0 * radius * math.tan(fov * 0.5) / max(self.scale, 1e-9)
-            metres_per_pixel = visible_metres / max(width, 1)
-            theta = float(camera.get("thetaDeg", 45.0) or 45.0)
-            phi = float(camera.get("phiDeg", 135.0) or 135.0)
-            # The map's rotation: the engine's azimuth runs from east towards
-            # north with the `north` camera mode the studio renders with, so
-            # at phi = 270 the camera looks north and the screen's top is
-            # north (the arrow's rotation is 0 there). The engine's arrow
-            # rotation is clockwise from north on the page — the same
-            # convention.
-            north_rotation = (phi + 90.0 + roll) % 360.0
-            plate_rgb = compose_plate(
-                rgb,
-                depth,
-                title=title,
-                legend=legend,
-                caption=caption,
-                metres_per_pixel=metres_per_pixel if theta <= 45.0 else None,
-                north_rotation_deg=north_rotation,
-                scale_bar=bool(plate_layer.get("scaleBar", True)),
-                north_arrow=bool(plate_layer.get("northArrow", True)),
+                ]
+            # Place transient beauty PNG AND any engine-written EXR AOVs inside
+            # the unique owned per-request directory so normal teardown leaves
+            # zero abandoned files (B04).
+            mapscene_path = str(req_dir / "mapscene-beauty.png")
+            frame, scene, params = self._mapscene_still(
+                width,
+                height,
+                draw_camera,
+                sun,
+                environment,
+                mapscene_path,
+                exposure=float(request.get("exposure", 1.35)),
+                aovs=tuple(
+                    channel
+                    for channel in ("albedo", "normal", "depth")
+                    if aov_flags[channel] or want_denoise
+                ),
+                taa=not (want_aov or want_denoise),
+                studio_settings=studio_settings,
+                target=target,
+                radius=radius,
+                recipe_layers=recipe_layers,
+                need_projection=need_projection,
             )
+            aov_frame = getattr(scene, "last_aov_frame", None)
+            # The recipe returns 0..1 floats; the rest of the path is uint8.
+            image = np.ascontiguousarray(
+                np.clip(np.rint(frame * 255.0), 0, 255).astype(np.uint8)
+            )
+            # The map's cartography, prepared with the camera the frame used: the
+            # engine's GPU batches (the lines and the labels drawn in the
+            # terrain's own pass) and the numpy overlays the recipe frame cannot
+            # carry yet (vectors, labels, graticule drawn as numpy overlays here).
+            if params is None:
+                if need_projection:
+                    raise RuntimeError("This Forge3D MapScene does not expose the terrain projection required by the scene overlays")
+                cartography = PreparedCartography()
+            else:
+                cartography = prepare_cartography(params, visible, width, height, self.dem_bounds, self.heights, self.dem_crs)
+            if aov_frame is None and (want_denoise or want_aov):
+                raise RuntimeError("This Forge3D MapScene does not expose the in-memory frame required by the requested AOVs or denoise")
+            rgb = image[:, :, :3].astype(np.uint8)
+            mesh_report: Dict[str, Any] = {
+                "requestedIds": [],
+                "renderedIds": [],
+                "dispositions": [],
+                "meshesRendered": 0,
+                "meshesSkipped": [],
+            }
+            if request.get("meshes"):
+                rgb, mesh_report = self._composite_meshes(
+                    rgb, draw_camera, target, radius, request["meshes"], width, height, params.clip
+                )
+            # Neither AOVs nor the recipe carries the studio's numpy cartography:
+            # the overlays are composited over the frame here. The recipe moved
+            # the terrain pass into the engine; the vector/label/graticule
+            # compositor stays the studio's until the recipe layers build it.
+            rgb = cartography.composite_overlays(rgb, scene.recipe)
 
-        png = encode_png(rgb)
+            if want_denoise:
+                albedo = aov_frame.albedo() if aov_frame is not None and aov_frame.has_albedo else None
+                normal = aov_frame.normal() if aov_frame is not None and aov_frame.has_normal else None
+                try:
+                    from forge3d.denoise_oidn import oidn_denoise
 
-        output = request.get("output")
-        if output:
-            Path(output).parent.mkdir(parents=True, exist_ok=True)
-            if want_aov and aov_frame is not None:
-                # Engine naming, next to the still / the frame. Written before
-                # the beauty: a failed AOV save must not leave a still on disk
-                # that looks complete while the command reports failure.
-                stem = Path(output).with_suffix("")
-                for channel, enabled in aov_flags.items():
-                    if enabled:
-                        path = str(stem) + "_" + channel + ".png"
-                        getattr(aov_frame, "save_" + channel)(path)
-                        if rolled:
-                            with Image.open(path) as source:
-                                result = rolled.sample(source, nearest=channel != "albedo")
-                            result.save(path)
-            if plate_rgb is not None:
-                stem = Path(output).with_suffix("")
-                Path(str(stem) + "_plate.png").write_bytes(encode_png(plate_rgb))
-            Path(output).write_bytes(png)
+                    # OIDN operates on linear radiance and its albedo/normal
+                    # guidance is linear too, but the engine's frame is
+                    # display-referred sRGB (ACES + exposure already applied).
+                    # Denoising the sRGB-encoded 8-bit values in place fed the
+                    # filter the wrong space against linear guidance; decode to
+                    # linear first and re-encode the result.
+                    beauty = srgb_to_linear(rgb.astype(np.float32) / 255.0)
+                    denoised = oidn_denoise(beauty, albedo, normal, hdr=False, quality="high")
+                    rgb = np.clip(np.rint(linear_to_srgb(denoised) * 255.0), 0, 255).astype(np.uint8)
+                except Exception as exc:
+                    # The frame must not come back silently un-denoised; fail it.
+                    raise RuntimeError(
+                        "denoise requested but the OIDN runtime is not available or failed: %s "
+                        "(install it with `pip install oidn` / `pip install pyoidn` next to the engine)" % (exc,)
+                    ) from exc
 
-        return {
-            "width": width,
-            "height": height,
-            # Which engine path made the frame: always the recipe now.
-            "renderPath": "mapscene",
-            "meshReport": mesh_report,
-            # The recipe warms its temporal history like every still (three
-            # frames, converged) unless AOVs/denoise were requested, in which
-            # case the frame is a one-shot capture.
-            "temporal": not (want_aov or want_denoise),
-            # The plate is composited only when the path exposes a depth AOV.
-            "plate": plate_rgb is not None,
-            "plateSkippedFor": plate_skipped_for,
-            "png": base64.b64encode(png).decode("ascii"),
-        }
+            if rolled:
+                rgb = np.asarray(rolled.sample(Image.fromarray(rgb)))
+                width, height = rolled.output
+            rgb = apply_post_effects(rgb, quality)
+            legend_name = str(ramp_layer.get("colormap", "") or "").strip() if ramp_layer else ""
+            if ramp_layer is not None and bool(ramp_layer.get("legend", False)) and legend_name:
+                rgb = compose_legend(rgb, legend_name, self.range)
+
+            # The plate: the uppermost visible plate layer is the map's page.
+            plate_layer = None
+            for layer in visible:
+                if str(layer.get("type", "")) == "plate":
+                    plate_layer = layer
+            plate_rgb = None
+            plate_skipped_for = None
+            if plate_layer is not None and (aov_frame is None or not getattr(aov_frame, "has_depth", False)):
+                plate_skipped_for = str(plate_layer.get("name", "plate"))
+            if plate_skipped_for:
+                print(
+                    json.dumps(
+                        {
+                            "event": "warning",
+                            "message": "the MapScene still has no depth AOV, so the plate "
+                            "layer %r was not composited; the AOV finals keep the plate." % plate_skipped_for,
+                        }
+                    ),
+                    flush=True,
+                )
+            if (
+                plate_layer is not None
+                and aov_frame is not None
+                and getattr(aov_frame, "has_depth", False)
+            ):
+                depth = np.asarray(aov_frame.depth())
+                if rolled:
+                    depth = depth[..., 0] if depth.ndim == 3 else depth
+                    depth = np.asarray(rolled.sample(Image.fromarray(depth), nearest=True))
+                title = str(plate_layer.get("title", "") or "").strip()
+                if not title:
+                    title = Path(self.dem_path).stem.replace("_", " ").title()
+                legends = []
+                class_ids = self.overlay_classes(imagery_layer) if imagery_layer else []
+                if class_ids:
+                    # A class raster: the legend names the classes the palette
+                    # already paints.
+                    legends.append(plate_class_legend(class_ids))
+                elif legend_name:
+                    try:
+                        legends.append(plate_legend(legend_name, self.range))
+                    except Exception:  # noqa: BLE001 - the plate still has its title
+                        pass
+                for vector in cartography.vector_layers:
+                    # A category-coloured vector layer: one swatch per class.
+                    for label, rgba in vector.get("legend_entries", ()) or ():
+                        legends.append(plate_vector_legend(rgba, str(label)))
+                    if vector.get("legend_entries"):
+                        continue
+                    # Otherwise the layer gets its own entry: swatch and file.
+                    legends.append(
+                        plate_vector_legend(
+                            vector.get("colour", (0.9, 0.29, 0.1, 1.0)),
+                            Path(str(vector.get("path", "vector"))).name,
+                        )
+                    )
+                caption = str(plate_layer.get("caption", "") or "")
+                if not caption:
+                    caption = "Forge3D Studio - %s" % Path(self.dem_path).stem
+                legend = legends or None
+                if not bool(plate_layer.get("legend", True)):
+                    legend = None
+                fov = math.radians(float(camera.get("fovDeg", 45.0) or 45.0))
+                visible_metres = 2.0 * radius * math.tan(fov * 0.5) / max(self.scale, 1e-9)
+                metres_per_pixel = visible_metres / max(width, 1)
+                theta = float(camera.get("thetaDeg", 45.0) or 45.0)
+                phi = float(camera.get("phiDeg", 135.0) or 135.0)
+                north_rotation = (phi + 90.0 + roll) % 360.0
+                plate_rgb = compose_plate(
+                    rgb,
+                    depth,
+                    title=title,
+                    legend=legend,
+                    caption=caption,
+                    metres_per_pixel=metres_per_pixel if theta <= 45.0 else None,
+                    north_rotation_deg=north_rotation,
+                    scale_bar=bool(plate_layer.get("scaleBar", True)),
+                    north_arrow=bool(plate_layer.get("northArrow", True)),
+                )
+
+            png = encode_png(rgb)
+
+            output = request.get("output")
+            if output:
+                # At the final file boundary, unfulfilled requested meshes MUST fail
+                # before writing any output files (B03 DoD #2/#3).
+                unfulfilled = [
+                    d for d in mesh_report.get("dispositions", [])
+                    if d.get("disposition") != "rendered"
+                ]
+                if unfulfilled:
+                    details = "; ".join(
+                        f"{d.get('name') or d.get('objectId')} ({d.get('objectId')}: {d.get('disposition')} - {d.get('reason') or 'skipped'})"
+                        for d in unfulfilled
+                    )
+                    raise StructuredRenderError(
+                        "mesh_missing_or_failed",
+                        f"mesh_missing_or_failed: requested mesh(es) did not render: {details}",
+                        mesh_report=mesh_report,
+                    )
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                if want_aov and aov_frame is not None:
+                    # Engine naming, next to the still / the frame. Written before
+                    # the beauty: a failed AOV save must not leave a still on disk
+                    # that looks complete while the command reports failure.
+                    stem = Path(output).with_suffix("")
+                    for channel, enabled in aov_flags.items():
+                        if enabled:
+                            path = str(stem) + "_" + channel + ".png"
+                            getattr(aov_frame, "save_" + channel)(path)
+                            if rolled:
+                                with Image.open(path) as source:
+                                    result = rolled.sample(source, nearest=channel != "albedo")
+                                result.save(path)
+                if plate_rgb is not None:
+                    stem = Path(output).with_suffix("")
+                    Path(str(stem) + "_plate.png").write_bytes(encode_png(plate_rgb))
+                Path(output).write_bytes(png)
+
+            return {
+                "width": width,
+                "height": height,
+                # Which engine path made the frame: always the recipe now.
+                "renderPath": "mapscene",
+                "meshReport": mesh_report,
+                # The recipe warms its temporal history like every still (three
+                # frames, converged) unless AOVs/denoise were requested, in which
+                # case the frame is a one-shot capture.
+                "temporal": not (want_aov or want_denoise),
+                # The plate is composited only when the path exposes a depth AOV.
+                "plate": plate_rgb is not None,
+                "plateSkippedFor": plate_skipped_for,
+                "png": base64.b64encode(png).decode("ascii"),
+            }
 
 
 def _box_blur_axis(image: np.ndarray, radius: int, axis: int) -> np.ndarray:
@@ -3371,7 +3786,7 @@ def main() -> int:
         return 2
 
     try:
-        renderer = StudioRenderer(dem, z_scale=z_scale)
+        renderer = StudioRenderer(dem, z_scale=z_scale, low_ram=config.get("lowRam") is True)
     except Exception as exc:  # noqa: BLE001
         emit({"event": "error", "message": f"the renderer did not start: {exc}", "trace": traceback.format_exc()})
         return 3
@@ -3385,28 +3800,42 @@ def main() -> int:
 
     import time
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-        except Exception as exc:  # noqa: BLE001
-            emit({"id": None, "ok": False, "error": f"bad request: {exc}"})
-            continue
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+            except Exception as exc:  # noqa: BLE001
+                emit({"id": None, "ok": False, "error": f"bad request: {exc}"})
+                continue
 
-        request_id = request.get("id")
-        if request.get("cmd") == "close":
-            emit({"id": request_id, "ok": True})
-            return 0
+            request_id = request.get("id")
+            if request.get("cmd") == "close":
+                renderer.close()
+                emit({"id": request_id, "ok": True})
+                return 0
 
-        try:
-            started = time.perf_counter()
-            result = renderer.render(request)
-            result.update({"id": request_id, "ok": True, "ms": round((time.perf_counter() - started) * 1000.0, 1)})
-            emit(result)
-        except Exception as exc:  # noqa: BLE001
-            emit({"id": request_id, "ok": False, "error": str(exc)})
+            try:
+                started = time.perf_counter()
+                result = renderer.render(request)
+                result.update({"id": request_id, "ok": True, "ms": round((time.perf_counter() - started) * 1000.0, 1)})
+                emit(result)
+            except StructuredRenderError as exc:
+                err_reply: Dict[str, Any] = {
+                    "id": request_id,
+                    "ok": False,
+                    "error": str(exc),
+                    "errorCode": exc.code,
+                }
+                if exc.mesh_report is not None:
+                    err_reply["meshReport"] = exc.mesh_report
+                emit(err_reply)
+            except Exception as exc:  # noqa: BLE001
+                emit({"id": request_id, "ok": False, "error": str(exc)})
+    finally:
+        renderer.close()
 
     return 0
 

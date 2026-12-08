@@ -69,14 +69,14 @@ export function LayerStack() {
           return (
             <li
               key={layer.id}
-              data-layer-id={layer.id}
+              data-layer-id={layer.id} data-agent-id={"layer."+layer.id}
               className={`layerrow${
                 layer.id === selectedLayerId ? " is-selected" : ""
               }${layer.visible ? "" : " is-hidden"}`}
             >
               <button
                 type="button"
-                className="layerrow__eye"
+                data-agent-id={"layer."+layer.id+".visibility"} className="layerrow__eye"
                 title={layer.visible ? "Hide this layer" : "Show this layer"}
                 aria-label={layer.visible ? "Hide this layer" : "Show this layer"}
                 onClick={() =>

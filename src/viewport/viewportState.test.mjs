@@ -1,3 +1,4 @@
+import { ecoMaxPixels } from "../state/performanceProfile.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -84,7 +85,7 @@ test("the visible terrain appearance and its asset revision are available withou
   const { settings } = model.current;
   assert.deepEqual(settings.imagery, { layerId: "image", asset: imagery, revision: assetRevision(imagery) });
   assert.deepEqual(settings.elevationRamp, { layerId: "ramp", colormap: "viridis", strength: 0.25 });
-  const choice = viewportTerrainBackend(model.current, "auto", { gpu: true, editorAvailable: false });
+  const choice = viewportTerrainBackend(model.current, "auto", { gpu: true });
   assert.equal(choice.backend, "forge3d-web");
   assert.ok(choice.objects.some(object => object.id === meshObject.id));
   model.setProject(project, 1, false, new Map([[imagery.id, 2]]));
@@ -248,10 +249,11 @@ test("backend eligibility follows the headless project's mode, environment and s
     const { iblIntensity, environmentBackgroundIntensity, environmentRevision } = model.current.settings;
     assert.deepEqual([iblIntensity, environmentBackgroundIntensity, environmentRevision], [0.6, 0.2, assetRevision(hdr, 2)]);
     assert.equal(choose().backend, "forge3d-web");
-    assert.equal(viewportTerrainBackend(model.current, "three", { gpu: true }).backend, "three");
+    assert.equal(viewportTerrainBackend(model.current, "compatibility", { gpu: true }).backend, "compatibility");
   }
   model.setProject({ ...project, render: { ...project.render, shadows: true, shadowResolution: 8192 } }, 1, false);
-  assert.equal(choose().reason, "Shadow map size requires three.js");
+  assert.equal(choose().backend, "unavailable");
+  assert.match(choose().reason, /shadow map size/);
   model.setProject({ ...project, viewport: { ...project.viewport, mode: "rendered" } }, 1, false);
   assert.equal(choose().backend, "native");
 });
@@ -260,27 +262,25 @@ test("the replacement can be selected before WebGPU and retains the saved-layout
   const project = structuredClone(bryce);
   project.viewport.mode = "solid";
   const model = new ViewportModel(project, 1);
-  const choose = (preference, gpu, compatibilityFallback = false, failure) =>
-    viewportTerrainBackend(model.current, preference, { gpu, compatibilityFallback, failure });
-  assert.equal(choose("auto", false).backend, "three");
-  assert.equal(choose("auto", false, true).backend, "compatibility");
-  assert.equal(choose("auto", true, true, "WebGPU startup failed").backend, "compatibility");
-  assert.equal(choose("auto", true, true).backend, "forge3d-web");
+  const choose = (preference, gpu, failure) => viewportTerrainBackend(model.current, preference, { gpu, failure });
+  assert.equal(choose("auto", false).backend, "compatibility");
+  assert.equal(choose("auto", true, "WebGPU startup failed").backend, "compatibility");
+  assert.equal(choose("auto", true, "WebGPU recovery failed").backend, "compatibility");
+  assert.equal(choose("auto", true).backend, "forge3d-web");
   for (const gpu of [false, true]) {
-    assert.equal(choose("three", gpu, true).backend, "three");
     assert.equal(choose("compatibility", gpu).backend, "compatibility");
   }
-  for (const reason of ["multipleTerrains", "terrainTransform"]) {
-    model.setProject(project, 1, false, undefined, undefined, reason);
-    assert.equal(choose("auto", true).backend, "three");
-    assert.equal(choose("auto", true, true).backend, "compatibility");
-    assert.equal(choose("compatibility", true).reason, reason === "multipleTerrains"
-      ? "Multiple visible terrains" : "Terrain transform");
-    assert.equal(choose("three", true, true).backend, "three");
+  for (const [policy, reason] of [["multipleTerrains", "Multiple visible terrains"], ["terrainTransform", "Terrain transform"]]) {
+    model.setProject(project, 1, false, undefined, undefined, policy);
+    for (const preference of ["auto", "forge3d-web", "compatibility"]) {
+      const result = choose(preference, true);
+      assert.equal(result.backend, "compatibility");
+      assert.equal(result.reason, reason);
+    }
   }
   project.viewport.mode = "rendered";
   model.setProject(project, 1, false, undefined, undefined, "multipleTerrains");
-  assert.equal(choose("compatibility", false, true).backend, "native");
+  assert.equal(choose("compatibility", false).backend, "native");
 });
 
 test("a failed sibling DEM does not disqualify the admitted terrain from WebGPU", () => {
@@ -291,19 +291,15 @@ test("a failed sibling DEM does not disqualify the admitted terrain from WebGPU"
   const second = { ...first, id: "second" };
   project.scene.objects = [first, second];
   const model = new ViewportModel(project, 1);
-  const choose = (failedTerrains, editorAvailable) => viewportTerrainBackend(model.current, "auto", {
-    gpu: true, failedTerrains, editorAvailable,
-  });
+  const choose = failedTerrains => viewportTerrainBackend(model.current, "auto", { gpu: true, failedTerrains });
   const good = model.acceptTerrain(model.beginTerrain(second.id, 2), brycePreview());
-  for (const editorAvailable of [true, false]) {
-    assert.equal(choose(new Map(), editorAvailable).backend, "three", "unresolved siblings still need probing");
-    const result = choose(new Map([[first.id, "missing DEM"]]), editorAvailable);
-    assert.equal(result.backend, "forge3d-web");
-    assert.equal(result.object.id, second.id);
-    assert.equal(result.terrain, good);
-  }
+  assert.equal(choose(new Map()).backend, "unavailable");
+  const result = choose(new Map([[first.id, "missing DEM"]]));
+  assert.equal(result.backend, "forge3d-web");
+  assert.equal(result.object.id, second.id);
+  assert.equal(result.terrain, good);
   model.acceptTerrain(model.beginTerrain(first.id, 2), brycePreview());
-  assert.equal(choose(new Map(), false).reason, "Multiple visible terrains");
+  assert.equal(choose(new Map()).reason, "WebGPU preview supports one visible terrain");
 });
 
 test("saved terrain compatibility takes effect before submission and preserves native Rendered", () => {
@@ -311,13 +307,13 @@ test("saved terrain compatibility takes effect before submission and preserves n
   project.render.environment = null;
   project.render.shadows = project.render.sunVisibility = false;
   const model = new ViewportModel();
-  const device = { gpu: true, editorAvailable: false, failedTerrains: new Map([[terrainObject.id, "pending relink"]]) };
+  const device = { gpu: true, failedTerrains: new Map([[terrainObject.id, "pending relink"]]) };
   for (const [policy, reason] of [["multipleTerrains", "Multiple visible terrains"], ["terrainTransform", "Terrain transform"]]) {
     for (const mode of ["solid", "material", "rendered"]) {
       project.viewport.mode = mode;
       model.setProject(project, 1, false, undefined, undefined, policy);
       const result = viewportTerrainBackend(model.current, "forge3d-web", device);
-      assert.equal(result.backend, mode === "rendered" ? "native" : "three");
+      assert.equal(result.backend, mode === "rendered" ? "native" : "compatibility");
       assert.equal(result.reason, mode === "rendered" ? "Rendered mode" : reason);
       assert.deepEqual(result.objects, []);
     }
@@ -329,37 +325,27 @@ test("saved terrain compatibility takes effect before submission and preserves n
 
 test("untextured primitives share the terrain backend and keep their UUIDs without a DEM", () => {
   const model = new ViewportModel();
-  const choose = (objects, editorAvailable, layers = []) => {
+  const choose = (objects, layers = [], mode = "material") => {
     model.setProject({ ...bryce, scene: { ...bryce.scene, objects }, cartography: layers,
-      viewport: { ...bryce.viewport, mode: "material" },
+      viewport: { ...bryce.viewport, mode },
       render: { ...bryce.render, environment: null, shadows: false } }, 1, false);
-    return viewportTerrainBackend(model.current, "auto", { gpu: true, editorAvailable });
+    return viewportTerrainBackend(model.current, "auto", { gpu: true });
   };
   for (const objects of [[meshObject], [meshObject, terrainObject]]) {
-    for (const editor of [false, true]) {
-      const result = choose(objects, editor);
-      assert.equal(result.backend, "forge3d-web");
-      assert.equal(result.objects[0].id, meshObject.id);
-      assert.equal(result.objects[0].kind.source.primitive.size, 2);
-    }
-  }
-  const duplicate = { ...meshObject, id: "second-cube" };
-  assert.equal(choose([meshObject, duplicate], false).backend, "forge3d-web");
-  assert.deepEqual(choose([meshObject, duplicate], true).objects.map(o => o.id), [meshObject.id, duplicate.id]);
-  assert.equal(choose([{ ...meshObject, visible: false }], false).objects.length, 0);
-  const labels = [{ type: "labels", visible: true }];
-  assert.equal(choose([meshObject, terrainObject], false, labels).backend, "forge3d-web");
-  assert.equal(choose([meshObject, terrainObject], true, labels).objects[0].id, meshObject.id);
-  const polygon = [{ type: "polygon", visible: true }];
-  const cartography = choose([meshObject, terrainObject], false, [...polygon, ...labels]);
-  assert.equal(cartography.backend, "forge3d-web");
-  assert.equal(cartography.objects[0].id, meshObject.id);
-  const imagery = [{ type: "imagery", visible: true, asset: terrainObject.kind.overlay.asset }];
-  for (const editor of [false, true]) {
-    const result = choose([meshObject, terrainObject], editor, imagery);
+    const result = choose(objects);
     assert.equal(result.backend, "forge3d-web");
     assert.equal(result.objects[0].id, meshObject.id);
+    assert.equal(result.objects[0].kind.source.primitive.size, 2);
   }
+  const duplicate = { ...meshObject, id: "second-cube" };
+  assert.deepEqual(choose([meshObject, duplicate]).objects.map(o => o.id), [meshObject.id, duplicate.id]);
+  assert.equal(choose([{ ...meshObject, visible: false }]).objects.length, 0);
+  const layers = [{ type: "labels", visible: true }, { type: "polygon", visible: true },
+    { type: "imagery", visible: true, asset: terrainObject.kind.overlay.asset }];
+  assert.equal(choose([meshObject, terrainObject], layers).objects[0].id, meshObject.id);
+  const textured = { ...meshObject, kind: { ...meshObject.kind, material: { ...meshObject.kind.material, texture: "image" } } };
+  assert.equal(choose([textured]).backend, "unavailable");
+  assert.equal(choose([textured], [], "solid").backend, "forge3d-web");
 });
 
 function submittedCube(pose, placement, parent) {
@@ -668,6 +654,30 @@ test("the viewport keeps CSS size and caps and floors physical size", () => {
   });
 });
 
+test("suspended surfaces have no physical frame and invalid DPR falls back to one", () => {
+  for (const [width, height] of [[0, 599], [801, 0], [Infinity, 599], [-801, 599]]) {
+    const frame = viewportDimensions(width, height, 1.5);
+    assert.equal(frame.width, 0);
+    assert.equal(frame.height, 0);
+    assert.equal(frame.pixelRatio, 0);
+  }
+  for (const dpr of [-1, 0, NaN, Infinity]) {
+    assert.equal(viewportDimensions(801, 599, dpr).width, 801);
+    assert.equal(viewportDimensions(801, 599, dpr, 1).height, 599);
+  }
+});
+
+test("Eco retains CSS coordinates and admits bounded physical dimensions", () => {
+  assert.deepEqual(viewportDimensions(801, 599, 1.75, 1), {
+    cssWidth: 801, cssHeight: 599, width: 801, height: 599, pixelRatio: 1,
+  });
+  const big = viewportDimensions(3840, 2160, 2, 1);
+  assert.equal(big.cssWidth, 3840);
+  assert.ok(big.pixelRatio < 1 && big.width * big.height <= ecoMaxPixels);
+  assert.equal(big.width, Math.floor(big.cssWidth * big.pixelRatio));
+  assert.equal(big.height, Math.floor(big.cssHeight * big.pixelRatio));
+});
+
 test("queries include exact projected corners and exclude the adjacent exterior coordinates", () => {
   // Exact rational half-spans rounded once to binary64, and their next floats.
   for (const [width, depth, edgeZ, exteriorZ, scale = 1] of [
@@ -778,7 +788,7 @@ test("camera view hides its fallback camera when no camera is explicitly active"
 test("default empty projects can add a primitive in the standalone viewport", () => {
   const project = {...bryce, render:{...bryce.render, shadows:true}, scene:{...bryce.scene,objects:[meshObject]}};
   const model = new ViewportModel(project);
-  const choice = viewportTerrainBackend(model.current,"auto",{gpu:true,editorAvailable:false});
+  const choice = viewportTerrainBackend(model.current,"auto",{gpu:true});
   assert.equal(choice.backend,"forge3d-web");
   assert.deepEqual(choice.objects.map(o=>o.id),[meshObject.id]);
 });
