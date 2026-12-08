@@ -358,7 +358,7 @@ def reclaim_abandoned_scratch_dirs(scratch_root: Optional[Path] = None) -> Dict[
 
 
 class StructuredRenderError(RuntimeError):
-    """Typed render error carrying structured errorCode and optional meshReport (B03)."""
+    """Typed render error carrying structured errorCode and optional meshReport (B03/D03)."""
 
     def __init__(
         self,
@@ -370,6 +370,588 @@ class StructuredRenderError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.mesh_report = mesh_report
+
+
+ADAPTER_VERSION = "1.0.0"
+EXPECTED_FRAME_RESULT_VERSION = "forge3d.mapscene.frame/1"
+REQUIRED_NATIVE_CONTRACTS = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
+
+
+class _FrameBundle:
+    """Validated per-render buffers and projection extracted from one MapScene pass (D03)."""
+
+    def __init__(
+        self,
+        *,
+        source: str,
+        version: Optional[str],
+        render_id: Optional[int],
+        width: int,
+        height: int,
+        beauty_rgb: np.ndarray,
+        planes: Dict[str, np.ndarray],
+        plane_metadata: Dict[str, Dict[str, Any]],
+        params: Any,
+        projection: Any,
+        aov_frame: Any,
+        raw_frame: Any,
+    ) -> None:
+        self.source = source
+        self.version = version
+        self.render_id = render_id
+        self.width = width
+        self.height = height
+        self.beauty_rgb = beauty_rgb
+        self.planes = planes
+        self.plane_metadata = plane_metadata
+        self.params = params
+        self.projection = projection
+        self.aov_frame = aov_frame
+        self.raw_frame = raw_frame
+
+
+def _validate_aov_plane(channel: str, array: Any, height: int, width: int) -> tuple[np.ndarray, Dict[str, Any]]:
+    """Strictly validate an in-memory AOV plane against the current beauty dimensions (D03)."""
+    arr = np.asarray(array)
+    if channel == "depth":
+        if arr.ndim == 3 and arr.shape[2] >= 1:
+            arr = arr[..., 0]
+        if arr.ndim != 2 or tuple(arr.shape) != (height, width):
+            raise StructuredRenderError(
+                "aov_dimension_mismatch",
+                f"aov_dimension_mismatch: depth plane shape {tuple(arr.shape)} != expected {(height, width)}",
+            )
+        floats = np.ascontiguousarray(arr, dtype=np.float32)
+        if not bool(np.isfinite(floats).all()):
+            raise StructuredRenderError(
+                "corrupt_aov_plane",
+                "corrupt_aov_plane: depth plane contains non-finite samples (NaN/Inf)",
+            )
+        if bool((floats < 0.0).any()):
+            raise StructuredRenderError(
+                "corrupt_aov_plane",
+                f"corrupt_aov_plane: depth plane contains negative values (min={float(floats.min()):.4f})",
+            )
+        fg_mask = floats > 0.0
+        fg_count = int(fg_mask.sum())
+        bg_count = int(floats.size - fg_count)
+        meta = {
+            "shape": [int(height), int(width)],
+            "dtype": "float32",
+            "finite": True,
+            "min": float(floats.min()) if floats.size else 0.0,
+            "max": float(floats.max()) if floats.size else 0.0,
+            "foregroundPixels": fg_count,
+            "backgroundPixels": bg_count,
+        }
+        return floats, meta
+
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[..., :3]
+    if arr.ndim != 3 or tuple(arr.shape) != (height, width, 3):
+        raise StructuredRenderError(
+            "aov_dimension_mismatch",
+            f"aov_dimension_mismatch: {channel} plane shape {tuple(arr.shape)} != expected {(height, width, 3)}",
+        )
+    floats = np.ascontiguousarray(arr, dtype=np.float32)
+    if not bool(np.isfinite(floats).all()):
+        raise StructuredRenderError(
+            "corrupt_aov_plane",
+            f"corrupt_aov_plane: {channel} plane contains non-finite samples (NaN/Inf)",
+        )
+    if channel == "normal":
+        norms = np.linalg.norm(floats, axis=-1)
+        if bool((norms > 2.5).any()):
+            raise StructuredRenderError(
+                "corrupt_aov_plane",
+                f"corrupt_aov_plane: normal plane has non-unit corrupt magnitude (max norm={float(norms.max()):.3f})",
+            )
+    meta = {
+        "shape": [int(height), int(width), 3],
+        "dtype": "float32",
+        "finite": True,
+        "min": float(floats.min()) if floats.size else 0.0,
+        "max": float(floats.max()) if floats.size else 0.0,
+    }
+    return floats, meta
+
+
+def _encode_aov_plane_png(channel: str, plane: np.ndarray, *, rolled: Optional[RolledFrame] = None) -> bytes:
+    """Encode a validated float32 AOV plane to RGB PNG matching Forge3D conventions (D03)."""
+    from PIL import Image
+
+    if channel == "albedo":
+        rgb = np.clip(np.rint(np.clip(plane, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+        img = Image.fromarray(rgb, mode="RGB")
+        if rolled is not None:
+            img = rolled.sample(img, nearest=False)
+    elif channel == "normal":
+        mapped = np.clip(plane * 0.5 + 0.5, 0.0, 1.0)
+        rgb = np.clip(np.rint(mapped * 255.0), 0, 255).astype(np.uint8)
+        img = Image.fromarray(rgb, mode="RGB")
+        if rolled is not None:
+            img = rolled.sample(img, nearest=True)
+    elif channel == "depth":
+        d = np.clip(plane, 0.0, 1.0)
+        gray = np.clip(np.rint(d * 255.0), 0, 255).astype(np.uint8)
+        rgb = np.stack((gray, gray, gray), axis=-1)
+        img = Image.fromarray(rgb, mode="RGB")
+        if rolled is not None:
+            img = rolled.sample(img, nearest=True)
+    else:
+        raise ValueError(f"unsupported AOV channel {channel!r}")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _run_oidn_c_api(
+    beauty_linear: np.ndarray,
+    albedo: Optional[np.ndarray],
+    normal: Optional[np.ndarray],
+) -> np.ndarray:
+    """Invoke the `oidn` 0.2.x flat C-API when `forge3d.denoise_oidn` expects pyoidn OO API."""
+    import oidn as backend
+
+    new_device = getattr(backend, "NewDevice", None)
+    new_filter = getattr(backend, "NewFilter", None)
+    set_image = getattr(backend, "SetSharedFilterImage", None)
+    commit_device = getattr(backend, "CommitDevice", None)
+    commit_filter = getattr(backend, "CommitFilter", None)
+    execute = getattr(backend, "ExecuteFilter", None)
+    release_filter = getattr(backend, "ReleaseFilter", None)
+    release_device = getattr(backend, "ReleaseDevice", None)
+    format_float3 = getattr(backend, "FORMAT_FLOAT3", None)
+    if not (
+        all(callable(fn) for fn in (new_device, new_filter, set_image, commit_device, commit_filter, execute))
+        and format_float3 is not None
+    ):
+        raise RuntimeError("oidn C-API symbols unavailable")
+    device_type = int(
+        getattr(backend, "DEVICE_TYPE_DEFAULT", getattr(backend, "DEVICE_TYPE_CPU", 0))
+    )
+    device = new_device(device_type)
+    try:
+        commit_device(device)
+        flt = new_filter(device, "RT")
+        try:
+            height, width = beauty_linear.shape[:2]
+            color_in = np.ascontiguousarray(beauty_linear, dtype=np.float32)
+            set_image(flt, "color", color_in, format_float3, width, height)
+            if albedo is not None:
+                set_image(flt, "albedo", np.ascontiguousarray(albedo, dtype=np.float32), format_float3, width, height)
+            if normal is not None:
+                set_image(flt, "normal", np.ascontiguousarray(normal, dtype=np.float32), format_float3, width, height)
+            output = np.empty_like(color_in, dtype=np.float32)
+            set_image(flt, "output", output, format_float3, width, height)
+            commit_filter(flt)
+            execute(flt)
+            return output
+        finally:
+            if callable(release_filter):
+                release_filter(flt)
+    finally:
+        if callable(release_device):
+            release_device(device)
+
+
+class StudioEngineAdapter:
+    """Single versioned adapter bridging Studio to pinned control, C07 candidate, and limited 1.53 (D01).
+
+    Selected strictly from verified capabilities and contracts. Never invokes
+    private engine symbols on an unrecognized build.
+    """
+
+    version = ADAPTER_VERSION
+
+    def __init__(self, f3d: Any) -> None:
+        import importlib
+        import inspect
+
+        self.f3d = f3d
+        self.package_version = str(getattr(f3d, "__version__", "") or "unknown")
+        native = getattr(f3d, "_forge3d", None)
+        raw_contracts = getattr(native, "__contracts__", None) if native is not None else None
+        self.native_contracts: Tuple[str, ...] = (
+            tuple(str(c) for c in raw_contracts) if raw_contracts is not None else ()
+        )
+        is_live_pkg = f3d is sys.modules.get("forge3d")
+
+        def _submod(attr: str) -> Any:
+            existing = getattr(f3d, attr, None)
+            if existing is not None:
+                return existing
+            if is_live_pkg:
+                return importlib.import_module(f"forge3d.{attr}")
+            return None
+
+        self.has_mapscene_frame = False
+        self.frame_result_version: Optional[str] = None
+        try:
+            msf = _submod("map_scene_frame")
+            ver = getattr(msf, "FRAME_RESULT_VERSION", None) if msf is not None else None
+            if ver == EXPECTED_FRAME_RESULT_VERSION and hasattr(
+                getattr(f3d, "MapScene", None), "release_frame"
+            ):
+                self.has_mapscene_frame = True
+                self.frame_result_version = str(ver)
+        except Exception:
+            self.has_mapscene_frame = False
+
+        self.has_mesh_camera = False
+        try:
+            fgeom = _submod("geometry")
+            fn = getattr(fgeom, "instance_mesh_gpu_render", None) if fgeom is not None else None
+            if callable(fn) and "camera" in inspect.signature(fn).parameters:
+                self.has_mesh_camera = True
+        except Exception:
+            self.has_mesh_camera = False
+
+        self.has_hdri_sky = False
+        try:
+            tp = _submod("terrain_params")
+            sky_cls = getattr(tp, "SkySettings", None) if tp is not None else None
+            if sky_cls is not None:
+                s = sky_cls(enabled=True, model="hdri", aerial_perspective=False, turbidity=2.0, sky_exposure=0.5)
+                self.has_hdri_sky = getattr(s, "model", None) == "hdri"
+        except Exception:
+            self.has_hdri_sky = False
+
+        self.has_ibl_intensity = False
+        try:
+            ms = _submod("map_scene")
+            res_cls = getattr(ms, "_TerrainRenderResources", None) if ms is not None else None
+            if res_cls is not None and callable(getattr(res_cls, "env_maps", None)):
+                self.has_ibl_intensity = "intensity" in inspect.signature(res_cls.env_maps).parameters
+        except Exception:
+            self.has_ibl_intensity = False
+
+        self.has_write_hdr = False
+        try:
+            fio = _submod("io")
+            self.has_write_hdr = callable(getattr(fio, "write_hdr", None)) if fio is not None else False
+        except Exception:
+            self.has_write_hdr = False
+
+        all_native_contracts = all(c in self.native_contracts for c in REQUIRED_NATIVE_CONTRACTS)
+        if (
+            self.has_mapscene_frame
+            and all_native_contracts
+            and self.has_mesh_camera
+            and self.has_hdri_sky
+            and self.has_ibl_intensity
+        ):
+            self.profile = "forge3d.adapter.v1/candidate-mapscene-frame"
+        elif (
+            not self.native_contracts
+            and not self.has_mapscene_frame
+            and self.has_mesh_camera
+            and self.has_hdri_sky
+            and self.has_ibl_intensity
+            and self.has_write_hdr
+        ):
+            self.profile = "forge3d.adapter.v1/pinned-control"
+        elif (
+            not self.native_contracts
+            and not self.has_mapscene_frame
+            and self.package_version.startswith("1.53")
+        ):
+            self.profile = "forge3d.adapter.v1/public-1.53-limited"
+        else:
+            self.profile = "forge3d.adapter.v1/unrecognized"
+
+    @property
+    def is_supported_full(self) -> bool:
+        return self.profile in (
+            "forge3d.adapter.v1/candidate-mapscene-frame",
+            "forge3d.adapter.v1/pinned-control",
+        )
+
+    @property
+    def is_recognized(self) -> bool:
+        return self.profile != "forge3d.adapter.v1/unrecognized"
+
+    def identity_summary(self) -> Dict[str, Any]:
+        return {
+            "adapterProfile": self.profile,
+            "adapterVersion": self.version,
+            "packageVersion": self.package_version,
+            "nativeContracts": list(self.native_contracts),
+            "frameResultVersion": self.frame_result_version,
+        }
+
+    def render_scene(self, scene: Any, *, taa: bool) -> None:
+        """Render a MapScene with TAA warmup only on recognized engine profiles (D01)."""
+        if taa and self.is_recognized:
+            from forge3d.map_scene import _shared_terrain_render_context
+
+            with _shared_terrain_render_context():
+                for _ in range(3):
+                    scene.render()
+        else:
+            scene.render()
+
+    def extract_frame_bundle(
+        self,
+        scene: Any,
+        fallback_rgb: np.ndarray,
+        *,
+        expected_width: int,
+        expected_height: int,
+        requested_planes: Sequence[str],
+        need_projection: bool,
+        plate_requested: bool,
+        denoise_requested: bool,
+    ) -> _FrameBundle:
+        """Read beauty, requested AOV planes, and terrain projection from the exact render pass (D03).
+
+        Never invokes private symbol fallbacks (`_build_mapscene_terrain_params`) on
+        file-only or unrecognized builds. Raises exact `StructuredRenderError` codes
+        on missing planes, mismatched dimensions, corrupt samples, or missing projection.
+        """
+        wanted = tuple(dict.fromkeys(requested_planes))
+        last_frame = getattr(scene, "last_frame", None)
+        aov_frame = getattr(scene, "last_aov_frame", None)
+
+        if last_frame is not None and getattr(last_frame, "version", None) == EXPECTED_FRAME_RESULT_VERSION:
+            if bool(getattr(last_frame, "released", False)):
+                raise StructuredRenderError(
+                    "malformed_reply",
+                    "malformed_reply: MapSceneFrame was already released before consumption",
+                )
+            beauty_raw = np.asarray(last_frame.beauty)
+            if (
+                beauty_raw.ndim != 3
+                or beauty_raw.shape[:2] != (expected_height, expected_width)
+                or beauty_raw.shape[2] < 3
+            ):
+                raise StructuredRenderError(
+                    "aov_dimension_mismatch",
+                    f"aov_dimension_mismatch: MapSceneFrame beauty shape {tuple(beauty_raw.shape)} != {(expected_height, expected_width, 4)}",
+                )
+            beauty_rgb = np.ascontiguousarray(beauty_raw[..., :3], dtype=np.uint8)
+
+            projection = None
+            params = None
+            if need_projection:
+                try:
+                    projection = last_frame.projection
+                except Exception as exc:
+                    raise StructuredRenderError(
+                        "projection_unavailable",
+                        f"projection_unavailable: MapSceneFrame carries no terrain projection ({exc})",
+                    ) from exc
+                if projection is None or getattr(projection, "size", None) != (expected_width, expected_height):
+                    raise StructuredRenderError(
+                        "projection_unavailable",
+                        f"projection_unavailable: MapSceneFrame projection size {getattr(projection, 'size', None)!r} != {(expected_width, expected_height)}",
+                    )
+                params = getattr(projection, "params", None)
+                if params is None or not callable(getattr(params, "project_terrain_points", None)) or not hasattr(params, "clip"):
+                    raise StructuredRenderError(
+                        "projection_unavailable",
+                        "projection_unavailable: TerrainFrameProjection is missing native TerrainRenderParams",
+                    )
+
+            planes: Dict[str, np.ndarray] = {}
+            plane_metadata: Dict[str, Dict[str, Any]] = {}
+            for ch in wanted:
+                if not last_frame.has_plane(ch):
+                    code = (
+                        "plate_depth_unavailable"
+                        if ch == "depth" and plate_requested
+                        else ("denoise_unavailable" if denoise_requested else "aov_unavailable")
+                    )
+                    raise StructuredRenderError(
+                        code,
+                        f"{code}: MapSceneFrame is missing requested plane {ch!r}",
+                    )
+                validated, meta = _validate_aov_plane(ch, last_frame.plane(ch), expected_height, expected_width)
+                planes[ch] = validated
+                plane_metadata[ch] = meta
+
+            return _FrameBundle(
+                source="mapscene_frame",
+                version=str(getattr(last_frame, "version", EXPECTED_FRAME_RESULT_VERSION)),
+                render_id=getattr(last_frame, "render_id", None),
+                width=expected_width,
+                height=expected_height,
+                beauty_rgb=beauty_rgb,
+                planes=planes,
+                plane_metadata=plane_metadata,
+                params=params,
+                projection=projection,
+                aov_frame=aov_frame,
+                raw_frame=last_frame,
+            )
+
+        # Pinned control (`last_aov_frame` / `last_terrain_params`) or file-only engine.
+        beauty_rgb = np.ascontiguousarray(fallback_rgb[:, :, :3], dtype=np.uint8)
+        if beauty_rgb.shape[:2] != (expected_height, expected_width):
+            raise StructuredRenderError(
+                "aov_dimension_mismatch",
+                f"aov_dimension_mismatch: rendered beauty shape {tuple(beauty_rgb.shape)} != {(expected_height, expected_width, 3)}",
+            )
+
+        params = getattr(scene, "last_terrain_params", None)
+        if need_projection:
+            if params is None or not callable(getattr(params, "project_terrain_points", None)) or not hasattr(params, "clip"):
+                raise StructuredRenderError(
+                    "projection_unavailable",
+                    "projection_unavailable: selected Forge3D MapScene does not expose per-render terrain projection (file-only engine; hidden fallback refused)",
+                )
+
+        planes = {}
+        plane_metadata = {}
+        if wanted:
+            if aov_frame is None:
+                code = (
+                    "plate_depth_unavailable"
+                    if plate_requested and "depth" in wanted
+                    else ("denoise_unavailable" if denoise_requested else "aov_unavailable")
+                )
+                raise StructuredRenderError(
+                    code,
+                    f"{code}: selected Forge3D MapScene does not expose in-memory frame buffers for {list(wanted)}",
+                )
+            for ch in wanted:
+                has_flag = bool(getattr(aov_frame, "has_" + ch, False))
+                getter = getattr(aov_frame, ch, None)
+                if not has_flag or not callable(getter):
+                    code = (
+                        "plate_depth_unavailable"
+                        if ch == "depth" and plate_requested
+                        else ("denoise_unavailable" if denoise_requested else "aov_unavailable")
+                    )
+                    raise StructuredRenderError(
+                        code,
+                        f"{code}: MapScene.last_aov_frame does not provide requested plane {ch!r}",
+                    )
+                validated, meta = _validate_aov_plane(ch, getter(), expected_height, expected_width)
+                planes[ch] = validated
+                plane_metadata[ch] = meta
+
+        return _FrameBundle(
+            source="last_aov_frame" if aov_frame is not None else "file_only",
+            version=None,
+            render_id=None,
+            width=expected_width,
+            height=expected_height,
+            beauty_rgb=beauty_rgb,
+            planes=planes,
+            plane_metadata=plane_metadata,
+            params=params,
+            projection=None,
+            aov_frame=aov_frame,
+            raw_frame=None,
+        )
+
+    def release_scene_frame(self, scene: Any) -> None:
+        release = getattr(scene, "release_frame", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:
+                pass
+
+    def denoise_linear_beauty(
+        self,
+        beauty_linear: np.ndarray,
+        albedo: Optional[np.ndarray],
+        normal: Optional[np.ndarray],
+        *,
+        quality: str = "high",
+    ) -> tuple[np.ndarray, Dict[str, Any]]:
+        """Run OIDN on linearized beauty with validated current-frame albedo & normal (D03)."""
+        if albedo is None or normal is None:
+            raise StructuredRenderError(
+                "denoise_unavailable",
+                "denoise_unavailable: OIDN requires current-frame albedo and normal planes",
+            )
+        height, width = beauty_linear.shape[:2]
+        albedo_val, _ = _validate_aov_plane("albedo", albedo, height, width)
+        normal_val, _ = _validate_aov_plane("normal", normal, height, width)
+        beauty_in = np.ascontiguousarray(beauty_linear, dtype=np.float32)
+        if not bool(np.isfinite(beauty_in).all()):
+            raise StructuredRenderError(
+                "corrupt_aov_plane",
+                "corrupt_aov_plane: linearized beauty input to OIDN contains non-finite samples",
+            )
+        try:
+            from forge3d.denoise_oidn import oidn_available, oidn_denoise
+        except Exception as exc:
+            raise StructuredRenderError(
+                "denoise_unavailable",
+                f"denoise_unavailable: forge3d.denoise_oidn import failed: {exc}",
+            ) from exc
+        if not bool(oidn_available()):
+            raise StructuredRenderError(
+                "denoise_unavailable",
+                "denoise_unavailable: OIDN runtime is not installed or oidn_available() returned False",
+            )
+        backend_used = "forge3d.denoise_oidn"
+        try:
+            denoised = np.asarray(
+                oidn_denoise(beauty_in, albedo_val, normal_val, hdr=False, quality=quality),
+                dtype=np.float32,
+            )
+        except RuntimeError as exc:
+            if "does not expose a filter constructor" in str(exc):
+                try:
+                    denoised = np.asarray(
+                        _run_oidn_c_api(beauty_in, albedo_val, normal_val),
+                        dtype=np.float32,
+                    )
+                    backend_used = "oidn.c_api"
+                except Exception as c_exc:
+                    raise StructuredRenderError(
+                        "denoise_unavailable",
+                        f"denoise_unavailable: OIDN runtime failed: {c_exc}",
+                    ) from c_exc
+            else:
+                raise StructuredRenderError(
+                    "denoise_unavailable",
+                    f"denoise_unavailable: OIDN runtime failed: {exc}",
+                ) from exc
+        except Exception as exc:
+            raise StructuredRenderError(
+                "denoise_unavailable",
+                f"denoise_unavailable: OIDN runtime failed: {exc}",
+            ) from exc
+        if denoised.shape != beauty_in.shape or not bool(np.isfinite(denoised).all()):
+            raise StructuredRenderError(
+                "denoise_unavailable",
+                f"denoise_unavailable: OIDN produced invalid output shape {tuple(denoised.shape)}",
+            )
+        trace = {
+            "applied": True,
+            "backend": backend_used,
+            "inputColorSpace": "linear_srgb_eotf",
+            "shape": [int(height), int(width), 3],
+            "albedoShape": list(albedo_val.shape),
+            "normalShape": list(normal_val.shape),
+        }
+        return denoised, trace
+
+    def composite_labels(self, rgb: np.ndarray, layer: Any, plan: Any, recipe: Any) -> np.ndarray:
+        """Composite labels without invoking private symbols on an unrecognized build (D01)."""
+        plans = {layer.layer_id: plan}
+        if hasattr(self.f3d, "composite_label_layers"):
+            out, _rendered = self.f3d.composite_label_layers(rgb, [layer], plans)
+            return out
+        if not self.is_supported_full:
+            raise StructuredRenderError(
+                "capability_unsupported",
+                f"capability_unsupported: label composition is unavailable on adapter {self.profile}",
+            )
+        from dataclasses import replace
+        from forge3d.map_scene import _composite_native_label_layers
+
+        if rgb.shape[2] == 3:
+            alpha = np.full((*rgb.shape[:2], 1), 255, dtype=np.uint8)
+            rgb = np.concatenate((rgb, alpha), axis=2)
+        out, _rendered = _composite_native_label_layers(rgb, replace(recipe, layers=(layer,)), plans)
+        return out
 
 
 class _OwnedScratchSession:
@@ -451,6 +1033,7 @@ class StudioRenderer:
         import forge3d as f3d
 
         self.f3d = f3d
+        self.adapter = StudioEngineAdapter(f3d)
         (
             self.heights,
             self.span_x,
@@ -494,6 +1077,13 @@ class StudioRenderer:
         self._overlay_byte_limit = (32 if low_ram else 256) * 1024**2
 
         self.size: Optional[tuple[int, int]] = None
+
+    def _engine_adapter(self) -> StudioEngineAdapter:
+        adapter = getattr(self, "adapter", None)
+        if adapter is None:
+            adapter = StudioEngineAdapter(self.f3d)
+            self.adapter = adapter
+        return adapter
 
     def close(self) -> None:
         session = getattr(self, "_scratch_session", None)
@@ -827,11 +1417,18 @@ class StudioRenderer:
         if not enabled:
             return SkySettings(enabled=False)
         if environment is not None:
+            bg_intensity = float(request.get("environmentBackgroundIntensity", 1.0))
+            if not math.isfinite(bg_intensity) or bg_intensity < 0.0:
+                raise StructuredRenderError(
+                    "malformed_reply",
+                    f"malformed_reply: environmentBackgroundIntensity must be finite >= 0.0 (got {bg_intensity!r})",
+                )
             return SkySettings(
                 enabled=enabled,
                 model="hdri",
                 aerial_perspective=False,
-                sky_exposure=float(request.get("environmentBackgroundIntensity", 1.0)),
+                turbidity=2.0,
+                sky_exposure=bg_intensity,
             )
 
         model = str(quality.get("skyModel") or "hosek").lower()
@@ -1093,9 +1690,28 @@ class StudioRenderer:
         if radius is None:
             radius = float(camera.get("radius") or 1.5 * max(span_x, span_y)) * self.scale
         clip_near = min(10.0, max(float(radius) * 0.001, 0.01))
-        environment_path = str(_Path(self.sky_path).resolve()) if environment is None else str(_Path(environment).resolve())
-        if not _Path(environment_path).exists():
+        if environment is None or str(environment).strip() == "":
             environment_path = str(_Path(self.sky_path).resolve())
+        else:
+            env_candidate = _Path(str(environment)).resolve()
+            if not env_candidate.is_file():
+                raise StructuredRenderError(
+                    "hdr_invalid_or_missing",
+                    f"hdr_invalid_or_missing: environment HDRI file does not exist: {environment}",
+                )
+            try:
+                head = env_candidate.read_bytes()[:16]
+            except OSError as exc:
+                raise StructuredRenderError(
+                    "hdr_invalid_or_missing",
+                    f"hdr_invalid_or_missing: environment HDRI file is unreadable: {environment} ({exc})",
+                ) from exc
+            if not (head.startswith(b"#?RADIANCE") or head.startswith(b"#?RGBE") or head.startswith(b"\x76\x2f\x31\x01")):
+                raise StructuredRenderError(
+                    "hdr_invalid_or_missing",
+                    f"hdr_invalid_or_missing: environment file is not a valid Radiance HDR or EXR: {environment}",
+                )
+            environment_path = str(env_candidate)
 
         terrain = f3d.TerrainSource(
             data=heights,
@@ -1171,31 +1787,23 @@ class StudioRenderer:
         )
         from PIL import Image
 
-        if taa:
-            # The default still renders through the temporal filter three
-            # times and keeps the converged frame; the recipe one-shot does
-            # not converge. The engine's own flythrough helper shares one
-            # native renderer across the sequence, so the temporal history is
-            # warm exactly as it is in the default path.
-            from forge3d.map_scene import _shared_terrain_render_context
-
-            with _shared_terrain_render_context():
-                for _ in range(3):
-                    scene.render()
-        else:
-            scene.render()
+        adapter = self._engine_adapter()
+        adapter.render_scene(scene, taa=taa)
         with Image.open(output_path) as _img:
             frame = np.asarray(_img.convert("RGB"), dtype=np.float32) / 255.0
-        params = getattr(scene, "last_terrain_params", None)
-        if need_projection and params is None:
-            # MapScene 1.53 publishes the image without retaining its render
-            # params. Its projection compiler uses the resolved recipe's
-            # camera, terrain extent and height domain, as for the beauty.
-            from forge3d.map_scene import _build_mapscene_terrain_params
-
-            params = _build_mapscene_terrain_params(
-                scene.recipe, heights, (width, height), projection_only=True
-            )
+        last_frame = getattr(scene, "last_frame", None)
+        params = None
+        if last_frame is not None and getattr(last_frame, "version", None) == EXPECTED_FRAME_RESULT_VERSION:
+            try:
+                proj = last_frame.projection
+                params = getattr(proj, "params", None)
+            except Exception:
+                params = None
+        if params is None:
+            params = getattr(scene, "last_terrain_params", None)
+        # D01/D03: Never invoke private `_build_mapscene_terrain_params` fallback
+        # on file-only or unrecognized engines. Missing projection is enforced
+        # explicitly in `extract_frame_bundle` with `projection_unavailable`.
         return frame, scene, params
 
     def render(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -1211,8 +1819,20 @@ class StudioRenderer:
         span_y = self.span_y * self.scale
 
         camera = request.get("camera") or {}
-        roll = float(camera.get("rollDeg", 0.0))
-        rolled = RolledFrame(width, height, roll, float(camera.get("fovDeg") or 45.0)) if roll else None
+        raw_fov_req = camera.get("fovDeg", None)
+        resolved_fov = 45.0 if raw_fov_req is None else float(raw_fov_req)
+        if not math.isfinite(resolved_fov) or resolved_fov <= 0.0 or resolved_fov >= 180.0:
+            raise StructuredRenderError(
+                "camera_invalid",
+                f"camera_invalid: fovDeg must be finite in (0, 180) (got {raw_fov_req!r})",
+            )
+        roll = float(camera.get("rollDeg", 0.0) or 0.0)
+        if not math.isfinite(roll) or roll < -180.0 or roll > 180.0:
+            raise StructuredRenderError(
+                "camera_invalid",
+                f"camera_invalid: rollDeg must be finite in [-180, 180] (got {roll!r})",
+            )
+        rolled = RolledFrame(width, height, roll, resolved_fov) if roll else None
         draw_camera = camera
         if rolled:
             width, height = rolled.size
@@ -1226,6 +1846,18 @@ class StudioRenderer:
             raise StructuredRenderError(
                 "malformed_reply",
                 f"malformed_reply: file export requires quality.mode='final' (got {render_mode!r})",
+            )
+        exposure = float(request.get("exposure", 1.35))
+        if not math.isfinite(exposure) or exposure <= 0.0:
+            raise StructuredRenderError(
+                "malformed_reply",
+                f"malformed_reply: exposure must be finite > 0.0 (got {exposure!r})",
+            )
+        ibl_intensity = float(request.get("iblIntensity", 1.0))
+        if not math.isfinite(ibl_intensity) or ibl_intensity < 0.0:
+            raise StructuredRenderError(
+                "ibl_invalid",
+                f"ibl_invalid: iblIntensity must be finite >= 0.0 (got {ibl_intensity!r})",
             )
         # Final-quality extras: AOV export and OIDN denoise of the beauty.
         # Viewport previews send neither, so the interactive path is unchanged.
@@ -1394,19 +2026,21 @@ class StudioRenderer:
             # the unique owned per-request directory so normal teardown leaves
             # zero abandoned files (B04).
             mapscene_path = str(req_dir / "mapscene-beauty.png")
-            frame, scene, params = self._mapscene_still(
+            requested_mapscene_aovs = tuple(
+                channel
+                for channel in ("albedo", "normal", "depth")
+                if aov_flags[channel] or want_denoise
+            )
+            adapter = self._engine_adapter()
+            frame, scene, _raw_params = self._mapscene_still(
                 width,
                 height,
                 draw_camera,
                 sun,
                 environment,
                 mapscene_path,
-                exposure=float(request.get("exposure", 1.35)),
-                aovs=tuple(
-                    channel
-                    for channel in ("albedo", "normal", "depth")
-                    if aov_flags[channel] or want_denoise
-                ),
+                exposure=exposure,
+                aovs=requested_mapscene_aovs,
                 taa=not (want_aov or want_denoise),
                 studio_settings=studio_settings,
                 target=target,
@@ -1414,205 +2048,217 @@ class StudioRenderer:
                 recipe_layers=recipe_layers,
                 need_projection=need_projection,
             )
-            aov_frame = getattr(scene, "last_aov_frame", None)
-            # The recipe returns 0..1 floats; the rest of the path is uint8.
-            image = np.ascontiguousarray(
-                np.clip(np.rint(frame * 255.0), 0, 255).astype(np.uint8)
-            )
-            # The map's cartography, prepared with the camera the frame used: the
-            # engine's GPU batches (the lines and the labels drawn in the
-            # terrain's own pass) and the numpy overlays the recipe frame cannot
-            # carry yet (vectors, labels, graticule drawn as numpy overlays here).
-            if params is None:
-                if need_projection:
-                    raise RuntimeError("This Forge3D MapScene does not expose the terrain projection required by the scene overlays")
-                cartography = PreparedCartography()
-            else:
-                cartography = prepare_cartography(params, visible, width, height, self.dem_bounds, self.heights, self.dem_crs)
-            if aov_frame is None and (want_denoise or want_aov):
-                raise RuntimeError("This Forge3D MapScene does not expose the in-memory frame required by the requested AOVs or denoise")
-            rgb = image[:, :, :3].astype(np.uint8)
-            mesh_report: Dict[str, Any] = {
-                "requestedIds": [],
-                "renderedIds": [],
-                "dispositions": [],
-                "meshesRendered": 0,
-                "meshesSkipped": [],
-            }
-            if request.get("meshes"):
-                rgb, mesh_report = self._composite_meshes(
-                    rgb, draw_camera, target, radius, request["meshes"], width, height, params.clip
+            try:
+                # The recipe returns 0..1 floats; the rest of the path is uint8.
+                fallback_image = np.ascontiguousarray(
+                    np.clip(np.rint(frame * 255.0), 0, 255).astype(np.uint8)
                 )
-            # Neither AOVs nor the recipe carries the studio's numpy cartography:
-            # the overlays are composited over the frame here. The recipe moved
-            # the terrain pass into the engine; the vector/label/graticule
-            # compositor stays the studio's until the recipe layers build it.
-            rgb = cartography.composite_overlays(rgb, scene.recipe)
+                bundle = adapter.extract_frame_bundle(
+                    scene,
+                    fallback_image,
+                    expected_width=width,
+                    expected_height=height,
+                    requested_planes=requested_mapscene_aovs,
+                    need_projection=need_projection,
+                    plate_requested=has_plate,
+                    denoise_requested=want_denoise,
+                )
+                params = bundle.params if bundle.params is not None else _raw_params
+                # The map's cartography, prepared with the camera the frame used.
+                if params is None:
+                    if need_projection:
+                        raise StructuredRenderError(
+                            "projection_unavailable",
+                            "projection_unavailable: This Forge3D MapScene does not expose the terrain projection required by the scene overlays",
+                        )
+                    cartography = PreparedCartography()
+                else:
+                    cartography = prepare_cartography(params, visible, width, height, self.dem_bounds, self.heights, self.dem_crs)
+                rgb = bundle.beauty_rgb.copy()
+                mesh_report: Dict[str, Any] = {
+                    "requestedIds": [],
+                    "renderedIds": [],
+                    "dispositions": [],
+                    "meshesRendered": 0,
+                    "meshesSkipped": [],
+                }
+                if request.get("meshes"):
+                    rgb, mesh_report = self._composite_meshes(
+                        rgb, draw_camera, target, radius, request["meshes"], width, height, params.clip
+                    )
+                rgb = cartography.composite_overlays(rgb, scene.recipe, adapter=adapter)
 
-            if want_denoise:
-                albedo = aov_frame.albedo() if aov_frame is not None and aov_frame.has_albedo else None
-                normal = aov_frame.normal() if aov_frame is not None and aov_frame.has_normal else None
-                try:
-                    from forge3d.denoise_oidn import oidn_denoise
-
+                oidn_trace: Optional[Dict[str, Any]] = None
+                if want_denoise:
+                    albedo = bundle.planes.get("albedo")
+                    normal = bundle.planes.get("normal")
                     # OIDN operates on linear radiance and its albedo/normal
                     # guidance is linear too, but the engine's frame is
                     # display-referred sRGB (ACES + exposure already applied).
-                    # Denoising the sRGB-encoded 8-bit values in place fed the
-                    # filter the wrong space against linear guidance; decode to
-                    # linear first and re-encode the result.
+                    # Decode to linear first and re-encode the result.
                     beauty = srgb_to_linear(rgb.astype(np.float32) / 255.0)
-                    denoised = oidn_denoise(beauty, albedo, normal, hdr=False, quality="high")
+                    denoised, oidn_trace = adapter.denoise_linear_beauty(
+                        beauty, albedo, normal, quality="high"
+                    )
                     rgb = np.clip(np.rint(linear_to_srgb(denoised) * 255.0), 0, 255).astype(np.uint8)
-                except Exception as exc:
-                    # The frame must not come back silently un-denoised; fail it.
-                    raise RuntimeError(
-                        "denoise requested but the OIDN runtime is not available or failed: %s "
-                        "(install it with `pip install oidn` / `pip install pyoidn` next to the engine)" % (exc,)
-                    ) from exc
 
-            if rolled:
-                rgb = np.asarray(rolled.sample(Image.fromarray(rgb)))
-                width, height = rolled.output
-            rgb = apply_post_effects(rgb, quality)
-            legend_name = str(ramp_layer.get("colormap", "") or "").strip() if ramp_layer else ""
-            if ramp_layer is not None and bool(ramp_layer.get("legend", False)) and legend_name:
-                rgb = compose_legend(rgb, legend_name, self.range)
-
-            # The plate: the uppermost visible plate layer is the map's page.
-            plate_layer = None
-            for layer in visible:
-                if str(layer.get("type", "")) == "plate":
-                    plate_layer = layer
-            plate_rgb = None
-            plate_skipped_for = None
-            if plate_layer is not None and (aov_frame is None or not getattr(aov_frame, "has_depth", False)):
-                plate_skipped_for = str(plate_layer.get("name", "plate"))
-            if plate_skipped_for:
-                print(
-                    json.dumps(
-                        {
-                            "event": "warning",
-                            "message": "the MapScene still has no depth AOV, so the plate "
-                            "layer %r was not composited; the AOV finals keep the plate." % plate_skipped_for,
-                        }
-                    ),
-                    flush=True,
-                )
-            if (
-                plate_layer is not None
-                and aov_frame is not None
-                and getattr(aov_frame, "has_depth", False)
-            ):
-                depth = np.asarray(aov_frame.depth())
                 if rolled:
-                    depth = depth[..., 0] if depth.ndim == 3 else depth
-                    depth = np.asarray(rolled.sample(Image.fromarray(depth), nearest=True))
-                title = str(plate_layer.get("title", "") or "").strip()
-                if not title:
-                    title = Path(self.dem_path).stem.replace("_", " ").title()
-                legends = []
-                class_ids = self.overlay_classes(imagery_layer) if imagery_layer else []
-                if class_ids:
-                    # A class raster: the legend names the classes the palette
-                    # already paints.
-                    legends.append(plate_class_legend(class_ids))
-                elif legend_name:
-                    try:
-                        legends.append(plate_legend(legend_name, self.range))
-                    except Exception:  # noqa: BLE001 - the plate still has its title
-                        pass
-                for vector in cartography.vector_layers:
-                    # A category-coloured vector layer: one swatch per class.
-                    for label, rgba in vector.get("legend_entries", ()) or ():
-                        legends.append(plate_vector_legend(rgba, str(label)))
-                    if vector.get("legend_entries"):
-                        continue
-                    # Otherwise the layer gets its own entry: swatch and file.
-                    legends.append(
-                        plate_vector_legend(
-                            vector.get("colour", (0.9, 0.29, 0.1, 1.0)),
-                            Path(str(vector.get("path", "vector"))).name,
+                    rgb = np.asarray(rolled.sample(Image.fromarray(rgb), nearest=False))
+                    width, height = rolled.output
+                rgb = apply_post_effects(rgb, quality)
+                legend_name = str(ramp_layer.get("colormap", "") or "").strip() if ramp_layer else ""
+                if ramp_layer is not None and bool(ramp_layer.get("legend", False)) and legend_name:
+                    rgb = compose_legend(rgb, legend_name, self.range)
+
+                # The plate: the uppermost visible plate layer is the map's page.
+                plate_layer = None
+                for layer in visible:
+                    if str(layer.get("type", "")) == "plate":
+                        plate_layer = layer
+                plate_rgb = None
+                plate_skipped_for = None
+                depth_plane = bundle.planes.get("depth")
+                if plate_layer is not None and depth_plane is None:
+                    if output_path:
+                        raise StructuredRenderError(
+                            "plate_depth_unavailable",
+                            "plate_depth_unavailable: visible map plate requires depth plane from the current render",
                         )
+                    plate_skipped_for = str(plate_layer.get("name", "plate"))
+                if plate_skipped_for:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "warning",
+                                "message": "the MapScene still has no depth AOV, so the plate "
+                                "layer %r was not composited; the AOV finals keep the plate." % plate_skipped_for,
+                            }
+                        ),
+                        flush=True,
                     )
-                caption = str(plate_layer.get("caption", "") or "")
-                if not caption:
-                    caption = "Forge3D Studio - %s" % Path(self.dem_path).stem
-                legend = legends or None
-                if not bool(plate_layer.get("legend", True)):
-                    legend = None
-                fov = math.radians(float(camera.get("fovDeg", 45.0) or 45.0))
-                visible_metres = 2.0 * radius * math.tan(fov * 0.5) / max(self.scale, 1e-9)
-                metres_per_pixel = visible_metres / max(width, 1)
-                theta = float(camera.get("thetaDeg", 45.0) or 45.0)
-                phi = float(camera.get("phiDeg", 135.0) or 135.0)
-                north_rotation = (phi + 90.0 + roll) % 360.0
-                plate_rgb = compose_plate(
-                    rgb,
-                    depth,
-                    title=title,
-                    legend=legend,
-                    caption=caption,
-                    metres_per_pixel=metres_per_pixel if theta <= 45.0 else None,
-                    north_rotation_deg=north_rotation,
-                    scale_bar=bool(plate_layer.get("scaleBar", True)),
-                    north_arrow=bool(plate_layer.get("northArrow", True)),
-                )
-
-            png = encode_png(rgb)
-
-            output = request.get("output")
-            if output:
-                # At the final file boundary, unfulfilled requested meshes MUST fail
-                # before writing any output files (B03 DoD #2/#3).
-                unfulfilled = [
-                    d for d in mesh_report.get("dispositions", [])
-                    if d.get("disposition") != "rendered"
-                ]
-                if unfulfilled:
-                    details = "; ".join(
-                        f"{d.get('name') or d.get('objectId')} ({d.get('objectId')}: {d.get('disposition')} - {d.get('reason') or 'skipped'})"
-                        for d in unfulfilled
+                if plate_layer is not None and depth_plane is not None:
+                    depth = np.asarray(depth_plane, dtype=np.float32)
+                    if rolled:
+                        depth = depth[..., 0] if depth.ndim == 3 else depth
+                        depth = np.asarray(rolled.sample(Image.fromarray(depth), nearest=True))
+                    title = str(plate_layer.get("title", "") or "").strip()
+                    if not title:
+                        title = Path(self.dem_path).stem.replace("_", " ").title()
+                    legends = []
+                    class_ids = self.overlay_classes(imagery_layer) if imagery_layer else []
+                    if class_ids:
+                        legends.append(plate_class_legend(class_ids))
+                    elif legend_name:
+                        try:
+                            legends.append(plate_legend(legend_name, self.range))
+                        except Exception:  # noqa: BLE001 - the plate still has its title
+                            pass
+                    for vector in cartography.vector_layers:
+                        for label, rgba in vector.get("legend_entries", ()) or ():
+                            legends.append(plate_vector_legend(rgba, str(label)))
+                        if vector.get("legend_entries"):
+                            continue
+                        legends.append(
+                            plate_vector_legend(
+                                vector.get("colour", (0.9, 0.29, 0.1, 1.0)),
+                                Path(str(vector.get("path", "vector"))).name,
+                            )
+                        )
+                    caption = str(plate_layer.get("caption", "") or "")
+                    if not caption:
+                        caption = "Forge3D Studio - %s" % Path(self.dem_path).stem
+                    legend = legends or None
+                    if not bool(plate_layer.get("legend", True)):
+                        legend = None
+                    fov = math.radians(resolved_fov)
+                    visible_metres = 2.0 * radius * math.tan(fov * 0.5) / max(self.scale, 1e-9)
+                    metres_per_pixel = visible_metres / max(width, 1)
+                    theta = float(camera.get("thetaDeg", 45.0) or 45.0)
+                    phi = float(camera.get("phiDeg", 135.0) or 135.0)
+                    north_rotation = (phi + 90.0 + roll) % 360.0
+                    plate_rgb = compose_plate(
+                        rgb,
+                        depth,
+                        title=title,
+                        legend=legend,
+                        caption=caption,
+                        metres_per_pixel=metres_per_pixel if theta <= 45.0 else None,
+                        north_rotation_deg=north_rotation,
+                        scale_bar=bool(plate_layer.get("scaleBar", True)),
+                        north_arrow=bool(plate_layer.get("northArrow", True)),
                     )
-                    raise StructuredRenderError(
-                        "mesh_missing_or_failed",
-                        f"mesh_missing_or_failed: requested mesh(es) did not render: {details}",
-                        mesh_report=mesh_report,
-                    )
-                Path(output).parent.mkdir(parents=True, exist_ok=True)
-                if want_aov and aov_frame is not None:
-                    # Engine naming, next to the still / the frame. Written before
-                    # the beauty: a failed AOV save must not leave a still on disk
-                    # that looks complete while the command reports failure.
-                    stem = Path(output).with_suffix("")
-                    for channel, enabled in aov_flags.items():
-                        if enabled:
-                            path = str(stem) + "_" + channel + ".png"
-                            getattr(aov_frame, "save_" + channel)(path)
-                            if rolled:
-                                with Image.open(path) as source:
-                                    result = rolled.sample(source, nearest=channel != "albedo")
-                                result.save(path)
-                if plate_rgb is not None:
-                    stem = Path(output).with_suffix("")
-                    Path(str(stem) + "_plate.png").write_bytes(encode_png(plate_rgb))
-                Path(output).write_bytes(png)
 
-            return {
-                "width": width,
-                "height": height,
-                # Which engine path made the frame: always the recipe now.
-                "renderPath": "mapscene",
-                "meshReport": mesh_report,
-                # The recipe warms its temporal history like every still (three
-                # frames, converged) unless AOVs/denoise were requested, in which
-                # case the frame is a one-shot capture.
-                "temporal": not (want_aov or want_denoise),
-                # The plate is composited only when the path exposes a depth AOV.
-                "plate": plate_rgb is not None,
-                "plateSkippedFor": plate_skipped_for,
-                "png": base64.b64encode(png).decode("ascii"),
-            }
+                png = encode_png(rgb)
+
+                output = request.get("output")
+                produced_files: list[str] = []
+                if output:
+                    # At the final file boundary, unfulfilled requested meshes MUST fail
+                    # before writing any output files (B03 DoD #2/#3).
+                    unfulfilled = [
+                        d for d in mesh_report.get("dispositions", [])
+                        if d.get("disposition") != "rendered"
+                    ]
+                    if unfulfilled:
+                        details = "; ".join(
+                            f"{d.get('name') or d.get('objectId')} ({d.get('objectId')}: {d.get('disposition')} - {d.get('reason') or 'skipped'})"
+                            for d in unfulfilled
+                        )
+                        raise StructuredRenderError(
+                            "mesh_missing_or_failed",
+                            f"mesh_missing_or_failed: requested mesh(es) did not render: {details}",
+                            mesh_report=mesh_report,
+                        )
+                    Path(output).parent.mkdir(parents=True, exist_ok=True)
+                    if want_aov:
+                        # Write validated AOV planes before beauty so a failed write never
+                        # leaves a beauty PNG that looks complete.
+                        stem = Path(output).with_suffix("")
+                        for channel, enabled in aov_flags.items():
+                            if enabled:
+                                plane_path = Path(str(stem) + "_" + channel + ".png")
+                                plane_path.write_bytes(
+                                    _encode_aov_plane_png(channel, bundle.planes[channel], rolled=rolled)
+                                )
+                                produced_files.append(str(plane_path))
+                    if plate_rgb is not None:
+                        stem = Path(output).with_suffix("")
+                        plate_path = Path(str(stem) + "_plate.png")
+                        plate_path.write_bytes(encode_png(plate_rgb))
+                        produced_files.append(str(plate_path))
+                    Path(output).write_bytes(png)
+                    produced_files.append(str(output))
+
+                reply_payload: Dict[str, Any] = {
+                    "width": width,
+                    "height": height,
+                    "renderPath": "mapscene",
+                    "adapterProfile": adapter.profile,
+                    "adapterVersion": adapter.version,
+                    "frameMetadata": {
+                        "source": bundle.source,
+                        "version": bundle.version,
+                        "renderId": bundle.render_id,
+                        "renderSize": [bundle.width, bundle.height],
+                        "outputSize": [width, height],
+                        "rolled": rolled is not None,
+                        "requestedPlanes": list(requested_mapscene_aovs),
+                        "hasProjection": bundle.params is not None,
+                    },
+                    "planeMetadata": bundle.plane_metadata,
+                    "meshReport": mesh_report,
+                    "temporal": not (want_aov or want_denoise),
+                    "plate": plate_rgb is not None,
+                    "plateSkippedFor": plate_skipped_for,
+                    "png": base64.b64encode(png).decode("ascii"),
+                }
+                if produced_files:
+                    reply_payload["producedFiles"] = produced_files
+                if oidn_trace is not None:
+                    reply_payload["oidnTrace"] = oidn_trace
+                return reply_payload
+            finally:
+                adapter.release_scene_frame(scene)
 
 
 def _box_blur_axis(image: np.ndarray, radius: int, axis: int) -> np.ndarray:
@@ -2706,32 +3352,57 @@ def orbit_for_meshes(
     radius: float,
     clip: Sequence[float],
 ) -> Dict[str, Any]:
-    """The orbit the mesh pass shares with the terrain recipe.
+    """The orbit the mesh pass shares with the terrain recipe (A04 §1.2 / D02).
 
-    `fovDeg` may arrive as an explicit null — a still saved before a camera FOV
-    existed, or a cleared field. The value is resolved once, with the fallback,
-    so a null can never reach `float()`. (It previously appeared twice in this
-    dict; the second assignment dropped the fallback and raised `TypeError`.)
+    `fovDeg` may arrive as an explicit null or omitted — resolved once to 45.0°.
+    Non-finite, degenerate, or out-of-range camera inputs fail before drawing
+    with `camera_invalid`.
     """
-    azimuth = math.radians(float(camera.get("phiDeg", 90.0)))
+    raw_phi = camera.get("phiDeg", 90.0)
+    raw_theta = camera.get("thetaDeg", 45.0)
+    raw_fov = camera.get("fovDeg", None)
+    phi_deg = 90.0 if raw_phi is None else float(raw_phi)
+    theta_deg = 45.0 if raw_theta is None else float(raw_theta)
+    fov_deg = 45.0 if raw_fov is None else float(raw_fov)
+    rad = float(radius)
+    tgt = tuple(float(value) for value in target)
+    if len(tgt) != 3 or not all(math.isfinite(v) for v in tgt):
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: non-finite target {target!r}")
+    if not math.isfinite(phi_deg):
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: non-finite phiDeg {phi_deg!r}")
+    if not math.isfinite(theta_deg) or theta_deg <= 0.0 or theta_deg >= 180.0:
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: thetaDeg must be in (0, 180) (got {theta_deg!r})")
+    if not math.isfinite(rad) or rad <= 0.0:
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: radius must be finite > 0 (got {rad!r})")
+    if not math.isfinite(fov_deg) or fov_deg <= 0.0 or fov_deg >= 180.0:
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: fovDeg must be finite in (0, 180) (got {fov_deg!r})")
+    if len(clip) != 2:
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: clip must have 2 elements (got {clip!r})")
+    near, far = float(clip[0]), float(clip[1])
+    if not (math.isfinite(near) and math.isfinite(far) and 0.0 < near < far):
+        raise StructuredRenderError("camera_invalid", f"camera_invalid: clip must satisfy 0 < near < far (got {[near, far]!r})")
+
+    azimuth = math.radians(phi_deg)
     # The request's theta is polar (0 = overhead); the orbit eye wants the
     # elevation above the horizon.
-    elevation = math.radians(90.0 - float(camera.get("thetaDeg", 45.0)))
-    horizontal = radius * math.cos(elevation)
+    elevation = math.radians(90.0 - theta_deg)
+    horizontal = rad * math.cos(elevation)
     eye = (
-        float(target[0]) + horizontal * math.cos(azimuth),
-        float(target[1]) + horizontal * math.sin(azimuth),
-        float(target[2]) + radius * math.sin(elevation),
+        tgt[0] + horizontal * math.cos(azimuth),
+        tgt[1] + horizontal * math.sin(azimuth),
+        tgt[2] + rad * math.sin(elevation),
     )
+    if not all(math.isfinite(v) for v in eye) or eye == tgt:
+        raise StructuredRenderError("camera_invalid", "camera_invalid: degenerate eye == target")
     return {
         "eye": eye,
-        "target": tuple(float(value) for value in target),
+        "target": tgt,
         "up": (0.0, 1.0, 0.0) if abs(math.cos(elevation)) < 1e-4 else (0.0, 0.0, 1.0),
-        "fov_deg": float(camera.get("fovDeg") or 45.0),
+        "fov_deg": fov_deg,
         # The instanced renderer's default far plane is 100 units; the still is
         # in metres. Share the terrain's own clip range.
-        "near": float(clip[0]),
-        "far": float(clip[1]),
+        "near": near,
+        "far": far,
     }
 
 
@@ -2752,7 +3423,13 @@ class PreparedCartography:
         # The engine's GPU path: the batches `render_interactive` takes.
         self.vector_batches: List[Any] = []
 
-    def composite_overlays(self, rgb: "np.ndarray", recipe) -> "np.ndarray":
+    def composite_overlays(
+        self,
+        rgb: "np.ndarray",
+        recipe,
+        *,
+        adapter: Optional[StudioEngineAdapter] = None,
+    ) -> "np.ndarray":
         """The cartography over a frame (the plain path's compositing)."""
         import forge3d as f3d
         import numpy as np
@@ -2762,21 +3439,9 @@ class PreparedCartography:
 
         for overlay in self.vector_overlays:
             rgb = composite_overlay(rgb, overlay)
+        active_adapter = adapter or StudioEngineAdapter(f3d)
         for layer, plan in self.label_plans:
-            # The public compositor returns RGBA for an RGB input; Studio's
-            # frame is RGB, so crop back once at this boundary.
-            plans = {layer.layer_id: plan}
-            if hasattr(f3d, "composite_label_layers"):
-                rgb, _rendered = f3d.composite_label_layers(rgb, [layer], plans)
-            else:
-                # 1.53 accepts a recipe and RGBA in its MapScene compositor.
-                from dataclasses import replace
-                from forge3d.map_scene import _composite_native_label_layers
-
-                if rgb.shape[2] == 3:
-                    alpha = np.full((*rgb.shape[:2], 1), 255, dtype=np.uint8)
-                    rgb = np.concatenate((rgb, alpha), axis=2)
-                rgb, _rendered = _composite_native_label_layers(rgb, replace(recipe, layers=(layer,)), plans)
+            rgb = active_adapter.composite_labels(rgb, layer, plan, recipe)
         if input_channels == 3:
             rgb = np.ascontiguousarray(np.asarray(rgb)[..., :3])
         return rgb
@@ -3796,6 +4461,7 @@ def main() -> int:
         "dem": dem,
         "span": [renderer.span_x, renderer.span_y],
         "range": list(renderer.range),
+        **renderer._engine_adapter().identity_summary(),
     })
 
     import time

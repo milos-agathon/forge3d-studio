@@ -77,14 +77,26 @@ export function deriveRequiredCapabilities(
     caps.add("render.keyed_frame");
   }
 
+  const byId = new Map(project.scene.objects.map((o) => [o.id, o]));
+  const isEffectivelyVisible = (obj: Project["scene"]["objects"][number]): boolean => {
+    const visited = new Set<string>();
+    let cur: Project["scene"]["objects"][number] | undefined = obj;
+    while (cur) {
+      if (!cur.visible) return false;
+      if (visited.has(cur.id)) break;
+      visited.add(cur.id);
+      cur = cur.parent ? byId.get(cur.parent) : undefined;
+    }
+    return true;
+  };
   const hasVisibleTerrain = project.scene.objects.some(
-    (obj) => obj.visible && obj.kind.type === "terrain",
+    (obj) => isEffectivelyVisible(obj) && obj.kind.type === "terrain",
   );
   const hasVisibleGltfMesh =
     hasVisibleTerrain &&
     project.scene.objects.some(
       (obj) =>
-        obj.visible &&
+        isEffectivelyVisible(obj) &&
         obj.kind.type === "mesh" &&
         obj.kind.source.type === "gltf",
     );
@@ -303,6 +315,34 @@ export interface RenderJobFailure {
   receipt?: JobReceipt | null;
 }
 
+/**
+ * Merge cumulative published files and terminal status into a `JobReceipt` so
+ * sequence/multi-file cancellations and partial failures never omit earlier
+ * published frames (D04).
+ */
+export function mergeJobReceipt(
+  baseReceipt: JobReceipt | null | undefined,
+  outputFiles: string[],
+  statusOverride?: JobReceipt["status"],
+  errorOverride?: JobReceipt["error"],
+): JobReceipt | null {
+  if (!baseReceipt) return null;
+  const mergedFiles = [
+    ...new Set([
+      ...outputFiles.filter((file): file is string => typeof file === "string" && file.length > 0),
+      ...(baseReceipt.publishedFiles ?? []).filter(
+        (file): file is string => typeof file === "string" && file.length > 0,
+      ),
+    ]),
+  ];
+  return {
+    ...baseReceipt,
+    ...(statusOverride ? { status: statusOverride } : {}),
+    publishedFiles: mergedFiles,
+    ...(errorOverride !== undefined ? { error: errorOverride } : {}),
+  };
+}
+
 /** Classify an IPC failure without depending on React's publication order. */
 export function renderJobFailure(
   job: RenderJob,
@@ -317,7 +357,19 @@ export function renderJobFailure(
     detail && Array.isArray(detail.outputFiles)
       ? detail.outputFiles.filter((file): file is string => typeof file === "string" && file.length > 0)
       : [];
-  const outputFiles = [...new Set([...(job.outputFiles ?? []), ...partial])];
+  const rawReceipt =
+    detail && typeof detail.receipt === "object" && detail.receipt !== null
+      ? (detail.receipt as JobReceipt)
+      : null;
+  const priorReceiptFiles = Array.isArray(job.receipt?.publishedFiles)
+    ? job.receipt.publishedFiles.filter((file): file is string => typeof file === "string" && file.length > 0)
+    : [];
+  const rawReceiptFiles = Array.isArray(rawReceipt?.publishedFiles)
+    ? rawReceipt.publishedFiles.filter((file): file is string => typeof file === "string" && file.length > 0)
+    : [];
+  const outputFiles = [
+    ...new Set([...(job.outputFiles ?? []), ...priorReceiptFiles, ...rawReceiptFiles, ...partial]),
+  ];
   const published = outputFiles.length ? { outputFiles } : {};
   const errorCode =
     detail && typeof detail.code === "string" ? detail.code : null;
@@ -327,12 +379,9 @@ export function renderJobFailure(
     detail && Array.isArray(detail.missingCapabilities)
       ? detail.missingCapabilities.filter((c): c is string => typeof c === "string" && c.length > 0)
       : undefined;
-  const receipt =
-    detail && typeof detail.receipt === "object" && detail.receipt !== null
-      ? (detail.receipt as JobReceipt)
-      : null;
+  const baseReceipt = rawReceipt ?? job.receipt ?? null;
   const meshReport =
-    receipt?.meshReport ??
+    rawReceipt?.meshReport ??
     (detail && typeof detail.meshReport === "object" && detail.meshReport !== null
       ? (detail.meshReport as MeshReport)
       : null);
@@ -341,16 +390,37 @@ export function renderJobFailure(
     !staleEngine &&
     (job.sessionId !== currentSessionId || message.includes("studio.session_mismatch"));
   if (explicitlyCancelled || staleProject) {
+    const code = errorCode ?? (staleProject ? "stale_session_or_engine" : "cancelled");
+    const receiptStatus: JobReceipt["status"] =
+      outputFiles.length > 0 ? "partial" : staleProject ? "stale" : "cancelled";
+    const receipt = mergeJobReceipt(
+      baseReceipt,
+      outputFiles,
+      receiptStatus,
+      rawReceipt?.error ?? {
+        code,
+        message: staleProject ? "Project changed before render" : message || "Render cancelled",
+        retryable: true,
+      },
+    );
     return {
       status: "cancelled",
       error: staleProject ? "Project changed before render" : null,
-      errorCode: errorCode ?? (staleProject ? "stale_session_or_engine" : "cancelled"),
+      errorCode: code,
       remediation,
       receipt,
       meshReport,
       ...published,
     };
   }
+  const failReceiptStatus: JobReceipt["status"] =
+    outputFiles.length > 0 ? "partial" : (rawReceipt?.status ?? "failed");
+  const receipt = mergeJobReceipt(
+    baseReceipt,
+    outputFiles,
+    failReceiptStatus,
+    rawReceipt?.error,
+  );
   return {
     status: "failed",
     error: message,

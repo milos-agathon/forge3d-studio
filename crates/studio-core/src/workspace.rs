@@ -373,9 +373,51 @@ pub fn mesh_render_matrix(
     mesh_render_matrix_with_placement(transform, terrain, &crate::math::Transform::default())
 }
 
+/// Compose an object's world row-major 4x4 matrix through its parent chain (D02).
+///
+/// Returns `None` if a parent cycle is detected. When `object.parent` is `None`,
+/// returns `object.transform.row_major_matrix()` unchanged.
+pub fn scene_world_matrix(
+    scene: &crate::scene::Scene,
+    object: &crate::scene::SceneObject,
+) -> Option<[f32; 16]> {
+    let mut world = object.transform.row_major_matrix();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(object.id);
+    let mut parent = object.parent.and_then(|id| scene.object(id));
+    while let Some(node) = parent {
+        if !visited.insert(node.id) {
+            return None;
+        }
+        world = mul_row_major(&node.transform.row_major_matrix(), &world);
+        parent = node.parent.and_then(|id| scene.object(id));
+    }
+    Some(world)
+}
+
+/// Place a scene mesh in the same terrain-local metre frame as the native camera,
+/// honoring the full transformed parent chain (D02).
+pub fn mesh_render_matrix_in_scene(
+    scene: &crate::scene::Scene,
+    object: &crate::scene::SceneObject,
+    terrain: &crate::scene::TerrainObject,
+    placement: &crate::math::Transform,
+) -> Option<[f32; 16]> {
+    let world = scene_world_matrix(scene, object)?;
+    mesh_render_matrix_from_world_with_placement(&world, terrain, placement)
+}
+
 /// Place a scene mesh in the same terrain-local metre frame as the native camera.
 pub fn mesh_render_matrix_with_placement(
     transform: &crate::math::Transform,
+    terrain: &crate::scene::TerrainObject,
+    placement: &crate::math::Transform,
+) -> Option<[f32; 16]> {
+    mesh_render_matrix_from_world_with_placement(&transform.row_major_matrix(), terrain, placement)
+}
+
+fn mesh_render_matrix_from_world_with_placement(
+    world_row_major: &[f32; 16],
     terrain: &crate::scene::TerrainObject,
     placement: &crate::math::Transform,
 ) -> Option<[f32; 16]> {
@@ -402,10 +444,7 @@ pub fn mesh_render_matrix_with_placement(
         0.0,
         1.0,
     ];
-    Some(mul_row_major(
-        &viewport_to_render,
-        &transform.row_major_matrix(),
-    ))
+    Some(mul_row_major(&viewport_to_render, world_row_major))
 }
 
 /// A DEM handed to the viewer's terrain pipeline.
@@ -1596,5 +1635,105 @@ mod tests {
 
         let next = handoff(&project, 8, Workspace::Forge3d);
         assert_ne!(first.idempotency_key, next.idempotency_key);
+    }
+
+    #[test]
+    fn d02_scene_world_matrix_and_mesh_render_matrix_compose_parent_chain_and_guard_cycles() {
+        use crate::ids::new_id;
+        use crate::scene::{MeshObject, ObjectKind, Primitive, Scene, SceneObject, TerrainObject};
+
+        let mut scene = Scene::new("ParentChain");
+        let gp_id = new_id();
+        let parent_id = new_id();
+        let child_id = new_id();
+
+        scene.objects.push(SceneObject {
+            id: gp_id,
+            name: "Grandparent".to_owned(),
+            kind: ObjectKind::Mesh(MeshObject::primitive(Primitive::Cube { size: 1.0 })),
+            parent: None,
+            visible: true,
+            locked: false,
+            transform: Transform {
+                translation: Vec3::new(100.0, 20.0, -50.0),
+                rotation_deg: Vec3::new(0.0, 90.0, 0.0),
+                scale: Vec3::new(2.0, 2.0, 2.0),
+            },
+        });
+        scene.objects.push(SceneObject {
+            id: parent_id,
+            name: "Parent".to_owned(),
+            kind: ObjectKind::Mesh(MeshObject::primitive(Primitive::Cube { size: 1.0 })),
+            parent: Some(gp_id),
+            visible: true,
+            locked: false,
+            transform: Transform {
+                translation: Vec3::new(10.0, 5.0, 0.0),
+                rotation_deg: Vec3::ZERO,
+                scale: Vec3::ONE,
+            },
+        });
+        scene.objects.push(SceneObject {
+            id: child_id,
+            name: "ChildMesh".to_owned(),
+            kind: ObjectKind::Mesh(MeshObject::primitive(Primitive::Cube { size: 1.0 })),
+            parent: Some(parent_id),
+            visible: true,
+            locked: false,
+            transform: Transform {
+                translation: Vec3::new(3.0, 0.0, 0.0),
+                rotation_deg: Vec3::ZERO,
+                scale: Vec3::ONE,
+            },
+        });
+
+        // In local coordinates: child origin is (3, 0, 0) in parent -> (13, 5, 0) in grandparent.
+        // Grandparent rotates +90° around Y: (x, y, z) -> (z, y, -x) => (0, 5, -13),
+        // scales by 2 => (0, 10, -26), translates by (100, 20, -50) => (100, 30, -76).
+        let child_obj = scene.object(child_id).unwrap().clone();
+        let world = scene_world_matrix(&scene, &child_obj).expect("acyclic parent chain");
+        // Row-major 4x4 translation lives in indices 3, 7, 11.
+        assert!((world[3] - 100.0).abs() < 1e-3, "tx={}", world[3]);
+        assert!((world[7] - 30.0).abs() < 1e-3, "ty={}", world[7]);
+        assert!((world[11] - (-76.0)).abs() < 1e-3, "tz={}", world[11]);
+
+        // `mesh_render_matrix_in_scene` maps composed world transform into terrain-local metre frame.
+        let terrain = TerrainObject {
+            asset: new_id(),
+            albedo: None,
+            z_scale: 1.0,
+            dimensions: Some([512, 512]),
+            elevation_range: Some([0.0, 100.0]),
+            world_origin_xz: None,
+            world_span_xz: Some([1000.0, 1000.0]),
+            span_metres_per_unit: None,
+        };
+        let render_mat =
+            mesh_render_matrix_in_scene(&scene, &child_obj, &terrain, &Transform::default())
+                .expect("terrain render matrix");
+        let local_only = mesh_render_matrix_with_placement(
+            &child_obj.transform,
+            &terrain,
+            &Transform::default(),
+        )
+        .expect("local-only matrix");
+        // Parent chain translation must meaningfully shift the mesh relative to local-only transform!
+        assert!(
+            (render_mat[3] - local_only[3]).abs() > 10.0,
+            "parent chain must shift mesh X: world={} local={}",
+            render_mat[3],
+            local_only[3]
+        );
+        assert!(
+            (render_mat[7] - local_only[7]).abs() > 10.0,
+            "parent chain must shift mesh Y (north): world={} local={}",
+            render_mat[7],
+            local_only[7]
+        );
+
+        // Cycle guard: cyclic parent links return None instead of hanging.
+        scene.object_mut(gp_id).unwrap().parent = Some(child_id);
+        let child_cyclic = scene.object(child_id).unwrap().clone();
+        assert!(scene_world_matrix(&scene, &child_cyclic).is_none());
     }
 }

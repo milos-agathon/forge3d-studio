@@ -26,6 +26,7 @@ import {
   clearFinishedJobs as dropFinishedJobs,
   enqueueJob,
   evaluateRenderAdmission,
+  mergeJobReceipt,
   newRenderJob,
   nextQueuedJob,
   patchJob,
@@ -1168,6 +1169,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
         updateJob(job.id, { status: "running" });
         const published: string[] = [];
+        let lastReceipt = job.receipt ?? null;
         try {
           if (job.kind === "still") {
             const spec = jobSpecs.current.get(job.id);
@@ -1203,7 +1205,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             const width = spec?.width ?? 1920;
             const height = spec?.height ?? 1080;
             let index = 0;
-            let lastReceipt = job.receipt ?? null;
             let lastMeshReport = job.meshReport ?? null;
             for (; index < job.total; index += 1) {
               if (cancelledJobs.current.has(job.id)) break;
@@ -1224,7 +1225,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
                 totalFrames: job.total,
               });
               published.push(...(written.outputFiles ?? [written.path]));
-              if (written.receipt) lastReceipt = written.receipt;
+              if (written.receipt || lastReceipt) {
+                lastReceipt = mergeJobReceipt(
+                  written.receipt ?? lastReceipt,
+                  [...published],
+                  "ok",
+                );
+              }
               if (written.meshReport) lastMeshReport = written.meshReport;
               updateJob(job.id, {
                 done: index + 1,
@@ -1234,18 +1241,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               });
             }
             if (index < job.total) {
+              const staleProject = job.sessionId !== sessionIdRef.current;
+              const cancelledReceipt = mergeJobReceipt(
+                lastReceipt,
+                [...published],
+                published.length > 0 ? "partial" : staleProject ? "stale" : "cancelled",
+                {
+                  code: staleProject ? "stale_session_or_engine" : "cancelled",
+                  message: staleProject
+                    ? "Project changed before render"
+                    : `Export stopped at frame ${index} of ${job.total}`,
+                  retryable: true,
+                },
+              );
               updateJob(job.id, {
                 status: "cancelled",
-                outputFiles: published,
-                receipt: lastReceipt,
+                errorCode: staleProject ? "stale_session_or_engine" : "cancelled",
+                outputFiles: [...published],
+                receipt: cancelledReceipt,
                 meshReport: lastMeshReport,
               });
               flash(`Export stopped at frame ${index} of ${job.total}`);
             } else {
               updateJob(job.id, {
                 status: "done",
-                outputFiles: published,
-                receipt: lastReceipt,
+                outputFiles: [...published],
+                receipt: mergeJobReceipt(lastReceipt, [...published], "ok"),
                 meshReport: lastMeshReport,
               });
               flash(`Exported ${job.total} frames to ${job.output}`);
@@ -1255,7 +1276,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           // A frame that fails because the job was cancelled (or its project
           // closed under it) is a cancellation, not an error to shout about.
           const failure = renderJobFailure(
-            { ...job, outputFiles: published },
+            { ...job, outputFiles: [...published], receipt: lastReceipt },
             sessionIdRef.current,
             cancelledJobs.current.has(job.id),
             cause,
