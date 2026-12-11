@@ -435,6 +435,31 @@ test("Solid emission preserves the three Field bulb colours at default exposure"
   assert.deepEqual(pixels, [[238,227,123], [231,235,136], [232,229,123]]);
 });
 
+test("Orbit keeps opaque light bulb geometry stable until the near plane clips it", () => {
+  const light = {
+    id: "sun", translation: [0, 0, 0], scale: [1, 1, 1], rotationDeg: [0, 0, 0],
+    kind: { type: "light", kind: "directional", intensity: 1, color: [1, .75, .02] },
+  };
+  const scene = buildObjects(forge, [light], new Map([[light.id, light]]),
+    { translation: [0, 0, 0], scale: 1 }, new Color(), { mode: "material", exposure: 1.35 });
+  const bulb = scene.records.get(light.id).draws[0];
+  const camera = position => new forge.Camera({ position, target: [0, 0, 0], near: .05, far: 100 });
+  const original = camera([0, 0, 5]);
+  assert.equal(updateFaces(scene, original.position, original), true);
+  const geometry = bulb.surface.geometry.index;
+  assert.equal(geometry.count, bulb.scatter.local.index.count);
+  const orbited = camera([3, 0, 4]);
+  assert.equal(updateFaces(scene, orbited.position, orbited), false);
+  assert.equal(bulb.surface.geometry.index, geometry);
+  const narrowed = new forge.Camera({ position: orbited.position, target: [0, 0, 0], near: 4.97, far: 100 });
+  assert.equal(updateFaces(scene, narrowed.position, narrowed, false), true);
+  assert.ok(bulb.surface.geometry.index.count < geometry.count);
+  const clipped = camera([0, 0, .12]);
+  assert.equal(updateFaces(scene, clipped.position, clipped), true);
+  assert.ok(bulb.surface.geometry.index.count > 0);
+  assert.ok(bulb.surface.geometry.index.count < geometry.count);
+});
+
 test("material samples preserve low linear channels through atlas resizing and reordering", () => {
   const cube = {id:"dim",translation:[0,0,0],scale:[1,1,1],rotationDeg:[0,0,0],
     kind:{...meshObject.kind,material:{baseColor:[.0018,.0008,.123456],roughness:.1234,metallic:.9876}}};

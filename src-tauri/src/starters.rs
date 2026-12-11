@@ -190,16 +190,33 @@ fn install(
     if valid(&target, asset) {
         return Ok(());
     }
-    fs::rename(&part.0, &target).map_err(|e| format!("Cannot install starter data: {e}"))
+    if let Err(err) = fs::rename(&part.0, &target) {
+        if valid(&target, asset) {
+            return Ok(());
+        }
+        return Err(format!("Cannot install starter data: {err}"));
+    }
+    Ok(())
 }
 
-fn transfer(asset: Asset, file: &mut fs::File) -> Result<(), String> {
+fn curl_args(asset: Asset) -> Vec<String> {
+    vec![
+        "--disable".into(),
+        "--fail".into(),
+        "--silent".into(),
+        "--proto".into(),
+        "=https".into(),
+        "--connect-timeout".into(),
+        "20".into(),
+        "--max-time".into(),
+        "900".into(),
+        "--url".into(),
+        url(asset),
+    ]
+}
+
+fn transfer_with_tool(tool: &Path, asset: Asset, file: &mut fs::File) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    #[cfg(windows)]
-    let tool = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Cannot locate Windows")?)
-        .join("System32/curl.exe");
-    #[cfg(not(windows))]
-    let tool = PathBuf::from("/usr/bin/curl");
     let mut command = Command::new(tool);
     #[cfg(windows)]
     {
@@ -207,19 +224,7 @@ fn transfer(asset: Asset, file: &mut fs::File) -> Result<(), String> {
         command.creation_flags(0x08000000);
     }
     let mut child = command
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "900",
-            "--url",
-        ])
-        .arg(url(asset))
+        .args(curl_args(asset))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -244,6 +249,15 @@ fn transfer(asset: Asset, file: &mut fs::File) -> Result<(), String> {
         ));
     }
     file.sync_all().map_err(|e| e.to_string())
+}
+
+fn transfer(asset: Asset, file: &mut fs::File) -> Result<(), String> {
+    #[cfg(windows)]
+    let tool = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Cannot locate Windows")?)
+        .join("System32/curl.exe");
+    #[cfg(not(windows))]
+    let tool = PathBuf::from("/usr/bin/curl");
+    transfer_with_tool(&tool, asset, file)
 }
 
 fn download(id: &str) -> Result<(), String> {
@@ -315,6 +329,86 @@ mod tests {
         .unwrap();
         install(&root, asset, |_| panic!("downloaded twice")).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"abc");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn e02_pinned_manifest_totals_exact_dataset_revision_bytes() {
+        assert_eq!(FILES.len(), 8);
+        let total_bytes: u64 = FILES.iter().map(|a| a.bytes).sum();
+        assert_eq!(total_bytes, 316_003_299);
+        let swiss_dem = lookup("assets/tif/switzerland_dem.tif").unwrap();
+        let swiss_lc = lookup("assets/tif/switzerland_land_cover.tif").unwrap();
+        assert_eq!(swiss_dem.bytes, 29_156_558);
+        assert_eq!(swiss_lc.bytes, 234_276_875);
+    }
+
+    #[test]
+    fn e04_missing_curl_and_credential_hygiene_and_disk_full_and_concurrency() {
+        let root = std::env::temp_dir().join(studio_core::ids::new_id().to_string());
+        let asset = Asset {
+            relative: "assets/tif/sample.tif",
+            bytes: 3,
+            sha: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        // Credential hygiene: --disable ignores .curlrc, --proto =https blocks plain HTTP/file, no auth flags
+        let args = curl_args(asset);
+        assert!(args.contains(&"--disable".to_string()));
+        assert!(args.contains(&"=https".to_string()));
+        assert!(!args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            lower.contains("authorization")
+                || lower.contains("token")
+                || lower.contains("--user")
+                || lower.contains("--netrc")
+        }));
+
+        // Missing system curl fails cleanly with explicit message and leaves zero temp files
+        let missing_curl = root.join("nonexistent-curl-binary.exe");
+        let target = destination(&root, asset);
+        let err = install(&root, asset, |f| {
+            transfer_with_tool(&missing_curl, asset, f)
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("System curl is unavailable"),
+            "unexpected error: {err}"
+        );
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 0);
+
+        // Simulated disk-full write error leaves zero published target and zero .part leftovers
+        let disk_full = install(&root, asset, |_f| {
+            Err("Cannot save starter data: There is not enough space on the disk.".into())
+        })
+        .unwrap_err();
+        assert!(disk_full.contains("not enough space"));
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 0);
+
+        // Concurrent writers racing to publish the same verified asset leave valid content and zero leftovers
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let r = root.clone();
+                std::thread::spawn(move || {
+                    install(&r, asset, |f| {
+                        f.write_all(b"abc").map_err(|e| e.to_string())
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert!(valid(&target, asset));
+        assert_eq!(fs::read(&target).unwrap(), b"abc");
+        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), target);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

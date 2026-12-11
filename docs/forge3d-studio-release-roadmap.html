@@ -304,7 +304,7 @@ article.task:target{outline:2px solid var(--orange)}
 <div class="info"><span class="meta">Requires</span><a class="dep" href="#E03">E03</a> <a class="dep" href="#E04">E04</a></div>
 <h4 class="eyebrow">Definition of done</h4><ol><li>On the RTX reference and each claimed device record driver, available RAM, power, scale and thermal state. Test actual 4 GB and 8 GB shared-memory hosts and Intel-only telemetry before expanding support. Warm up, then collect five 30-second runs per scene, mode and motion plus ten cold and ten warm starts.</li>
 <li>Calculate nearest-rank p95 for warm in-memory acknowledgements ≤50 ms and designated active Eco frame intervals ≤33.3 ms. Report counts, median, worst, drops, idle wakes, process private bytes and GPU allocations. Compare measured peaks to predeclared ceilings. Withhold each failed or unmeasured claim.</li>
-<li>Test DPR 1, 1.25, 1.5 and 2, monitor changes, keyboard, screen reader, zoom, recovery and large text at 1024 × 640, 1440 × 900 and 1920 × 1080. Require zero lost actions, inaccessible errors or incorrect picks. Check contrast at 4.5:1 text and 3:1 essential indicators.</li></ol>
+<li>Test transitions between DPR 1, 1.25, 1.5 and 2 in the same Studio window at 1024 × 640, 1440 × 900 and 1920 × 1080. Exercise keyboard navigation, screen reader, zoom, recovery and large text. Require zero lost actions, inaccessible errors or incorrect picks. Check contrast at 4.5:1 text and 3:1 essential indicators.</li></ol>
 <div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">raw traces · statistics script · host inventory · reader transcript · support exceptions</span></div></div>
 </article>
 </section>
@@ -553,7 +553,7 @@ article.task:target{outline:2px solid var(--orange)}
 </article>
 <article class="task" id="3.4" data-owner="Studio" data-status="Partial">
 <header class="taskHeader"><span class="id">3.4</span><h3>Displayed-frame mapping</h3><span class="tag">Partial</span></header>
-<div class="body"><div class="location">Rev 3   /   3.4</div><h4 class="eyebrow">Recorded position</h4><p>zero-size or invalid surfaces now suspend both physical dimensions and invalid display DPR falls back to one. Targeted viewport tests pass. Cross-monitor freshness remains open. Replay</p>
+<div class="body"><div class="location">Rev 3   /   3.4</div><h4 class="eyebrow">Recorded position</h4><p>Zero-size or invalid surfaces now suspend both physical dimensions and invalid display DPR falls back to one. Targeted viewport tests pass. Check frame freshness during DPR changes in the same window.</p>
 <div class="info"><span class="meta">Related work</span><a class="dep" href="#3.2">3.2</a></div>
 <h4 class="eyebrow">Definition of done</h4><ol><li>Exercise proportional rounding, minimum device limits, zero-size suspension, constant-size tier invalidation, hidden/focus events and DPR watchdog. Check every projection, readback, label, hover, pick and gizmo against the exact displayed frame and owner.</li>
 <li>At DPR 1, 1.25, 1.5 and 2 compare stored CSS rect, raster dimensions, generation and axis scaling with the displayed frame. Suspend at zero size and reject clicks from retired owners.</li></ol>
@@ -710,11 +710,11 @@ article.task:target{outline:2px solid var(--orange)}
 <div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.4/. Separate historical evidence from new runs.</span></div></div>
 </article>
 <article class="task" id="6.5" data-owner="Studio" data-status="Partial">
-<header class="taskHeader"><span class="id">6.5</span><h3>Device and monitor coverage</h3><span class="tag">Partial</span></header>
-<div class="body"><div class="location">Rev 3   /   6.5</div><h4 class="eyebrow">Recorded position</h4><p>the rebuilt WebView2 layout passed width checks at 512, 1,024, 1,440 and 1,920 CSS px. Fractional scale logs include transitional frames. Physical monitor moves and shared-memory hosts remain open. Emulated layout measurements · Reference host</p>
+<header class="taskHeader"><span class="id">6.5</span><h3>Device and viewport scaling coverage</h3><span class="tag">Partial</span></header>
+<div class="body"><div class="location">Rev 3   /   6.5</div><h4 class="eyebrow">Recorded position</h4><p>the rebuilt WebView2 layout passed width checks at 512, 1,024, 1,440 and 1,920 CSS px. Fractional scale logs include transitional frames. Shared-memory host measurements remain open. Emulated layout measurements · Reference host</p>
 <div class="info"><span class="meta">Related work</span><a class="dep" href="#E05">E05</a></div>
-<h4 class="eyebrow">Definition of done</h4><ol><li>Run DPR 1/1.25/1.5/2, monitor transitions, resize, hover, drag, loss and retry in each supported mode. Verify object identity and mesh elevation tolerances. Test actual 4 GB and 8 GB shared-memory hosts separately before expanding support. Document unavailable combinations.</li>
-<li>Move a live scene across monitors at each required scale. Force loss during resize and replay after retry. Require zero incorrect object commits and the displayed mesh elevation tolerance on every supported host.</li></ol>
+<h4 class="eyebrow">Definition of done</h4><ol><li>Test viewport transitions between DPR 1, 1.25, 1.5 and 2, along with resize, hover, drag, loss and retry in each supported mode. Verify object identity and mesh elevation tolerances. Test actual 4 GB and 8 GB shared-memory hosts separately before expanding support. Document unavailable combinations.</li>
+<li>Keep a live scene open during DPR changes. Force loss during resize and replay after retry. Require zero incorrect object commits and the displayed mesh elevation tolerance on every supported host.</li></ol>
 <div class="proof"><span class="meta">Evidence to retain</span><span class="proofText">Record the build, fixture, expected and observed results, raw output and reviewer under rev3/6.5/. Separate historical evidence from new runs.</span></div></div>
 </article>
 <article class="task" id="6.6" data-owner="Studio" data-status="Partial">

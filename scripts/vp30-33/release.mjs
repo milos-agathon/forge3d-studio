@@ -28,16 +28,16 @@ export async function releaseSource(root) {
 }
 
 export async function desktopRelease({ root, field, out, report, values, role, blockWebgl = role !== "field", rejectWebGpu = false,
-  beforeReload }, run) {
+  beforeReload, env, traceAssets }, run) {
   const option = role === "field" ? "field-shell" : "shell";
   assert.ok(values[option], `Pass the packaged release executable with --${option}`);
   const shell = resolve(values[option]);
   const app = await launchStudio({ shell, root: dirname(shell), endpoint: new URL("http://127.0.0.1:0"),
-    dir: join(out, role), blocked: blockWebgl, packaged: true });
+    dir: join(out, role), blocked: blockWebgl, packaged: true, env });
   const { cdp } = app;
   let trace;
   try {
-    trace = await attachTrace(cdp, { blockWebgl, rejectWebGpu, packaged: true });
+    trace = await attachTrace(cdp, { blockWebgl, rejectWebGpu, packaged: true, traceAssets });
     await beforeReload?.(cdp);
     await cdp.send("Page.bringToFront");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });

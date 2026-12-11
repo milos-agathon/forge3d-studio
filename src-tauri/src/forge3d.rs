@@ -1098,13 +1098,16 @@ const PREVIEW_SCRIPT: &str = concat!(
     include_str!("studio_cog.py"),
     "\n",
     r#"
-import json, sys
+import json, os, sys
+
+# The sampler uses reductions and partitioning. Extra BLAS workers only reserve memory here.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 path = sys.argv[1]
 resolution = max(8, min(256, int(sys.argv[2])))
 try:
-    grid, _, source = read_dem_overview(path, resolution)
-    print(json.dumps({**source, **sample_dem(grid, resolution, "the DEM contains no valid elevation samples")}))
+    preview, _, source = read_dem_overview(path, resolution, preview_error="the DEM contains no valid elevation samples")
+    print(json.dumps({**source, **preview}))
 except Exception as exc:
     print(json.dumps({"ok": False, "detail": "the DEM could not be read: %s" % (exc,)}))
 "#
@@ -1428,6 +1431,9 @@ fn default_remediation_for(readiness: EngineReadiness, detail: &str) -> Option<S
 
 pub struct Forge3dState {
     engine: std::sync::Mutex<Option<EngineStatus>>,
+    /// Coalesces concurrent `probe()` calls so startup and viewport preview
+    /// never stampede multiple cold GPU+OIDN probe subprocesses at once.
+    probe_lock: std::sync::Mutex<()>,
     /// Resolved default DEM plus its measured metadata (sampling is not free).
     terrain_cache: std::sync::Mutex<Option<(String, studio_core::TerrainSeed)>>,
 }
@@ -1442,6 +1448,7 @@ impl Forge3dState {
     pub fn new() -> Self {
         Self {
             engine: std::sync::Mutex::new(None),
+            probe_lock: std::sync::Mutex::new(()),
             terrain_cache: std::sync::Mutex::new(None),
         }
     }
@@ -1598,9 +1605,68 @@ impl Forge3dState {
             .unwrap_or_else(|| "no Python interpreter was found".to_owned()))
     }
 
+    /// Fast interpreter resolution for pure data-reading helpers (DEM previews,
+    /// orthophoto drapes, vector/polygon/graticule geometry) that only need
+    /// `rasterio` / `PIL` / `pyproj` and must not block viewport readiness on a
+    /// cold GPU + OIDN render capability probe.
+    pub fn data_engine(&self) -> EngineStatus {
+        if let Some(cached) = self.engine.lock().ok().and_then(|guard| guard.clone()) {
+            if Self::is_status_fresh(&cached) {
+                return cached;
+            }
+        }
+        let python_path = python_path_candidates().into_iter().flatten().next();
+        let candidates = interpreter_candidates();
+        let chosen = candidates
+            .iter()
+            .find(|cand| {
+                let p = Path::new(cand.as_str());
+                p.is_absolute() && p.is_file()
+            })
+            .cloned()
+            .or_else(|| candidates.into_iter().next());
+        if let Some(python) = chosen {
+            let (probed_env_python, probed_env_python_path) = current_probed_env_vars();
+            return EngineStatus {
+                available: true,
+                readiness: EngineReadiness::Limited,
+                adapter_profile: EngineAdapterProfile::Unrecognized,
+                adapter_version: ENGINE_ADAPTER_VERSION.to_owned(),
+                contract_version: studio_core::renderer_contract::CONTRACT_VERSION.to_owned(),
+                python,
+                python_path,
+                package_version: None,
+                adapter: None,
+                backend: None,
+                viewer_binary: None,
+                detail: "fast data helper interpreter".to_owned(),
+                remediation: None,
+                denoise: None,
+                software: None,
+                features: None,
+                capabilities: BTreeMap::new(),
+                identity: None,
+                probed_env_python,
+                probed_env_python_path,
+                probed_wheel: configured_wheel(),
+                probed_search_path: std::env::var_os("PATH"),
+            };
+        }
+        self.probe(false)
+    }
+
     /// Probe the engine once and cache the result. Automatically invalidates
     /// cached results if the interpreter or native extension bytes changed.
     pub fn probe(&self, force: bool) -> EngineStatus {
+        if !force {
+            if let Some(cached) = self.engine.lock().ok().and_then(|guard| guard.clone()) {
+                if Self::is_status_fresh(&cached) {
+                    return cached;
+                }
+            }
+        }
+
+        let _single_flight = self.probe_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !force {
             if let Some(cached) = self.engine.lock().ok().and_then(|guard| guard.clone()) {
                 if Self::is_status_fresh(&cached) {
@@ -1898,7 +1964,7 @@ pub(crate) fn resolve_bundled(relative: &str) -> Option<PathBuf> {
         .or_else(|| crate::starters::cached(relative))
 }
 
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Start one one-shot action script.
 ///
@@ -3031,6 +3097,11 @@ fn probe_interpreter_with_args(
         .spawn()
         .map_err(|error| format!("could not run {python}: {error}"))?;
 
+    // Both pipes can fill before the interpreter exits, including when a native adapter writes diagnostics.
+    let stdout = child.stdout.take().ok_or("the probe has no stdout")?;
+    let stderr = child.stderr.take().ok_or("the probe has no stderr")?;
+    let out_reader = std::thread::spawn(move || read_all(stdout));
+    let err_reader = std::thread::spawn(move || read_all(stderr));
     let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -3054,15 +3125,10 @@ fn probe_interpreter_with_args(
         }
     }
 
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout)
-            .map_err(|error| format!("could not read the probe output: {error}"))?;
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
+    let stdout = out_reader
+        .join()
+        .map_err(|_| "could not read the probe output")?;
+    let stderr = err_reader.join().unwrap_or_default();
 
     let line = stdout
         .lines()
@@ -3929,6 +3995,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn probe_drains_stdout_and_stderr_while_the_engine_runs() {
+        let probe = super::probe_interpreter_with_args(
+            &studio_python(),
+            None,
+            r#"
+import json
+import sys
+print('stdout ' * 20000)
+print('stderr ' * 20000, file=sys.stderr)
+print(json.dumps({'ok': False, 'detail': 'probe completed after writing diagnostics'}))
+"#,
+            &["-S"],
+        )
+        .expect("a verbose engine probe should complete within its existing deadline");
+        assert!(probe
+            .detail
+            .contains("probe completed after writing diagnostics"));
+    }
+
     /// An action must import the package the probe validated, even when Studio
     /// was launched inside an unbuilt engine checkout.
     ///
@@ -4634,4 +4720,38 @@ fn d01_mismatched_wheel_and_native_digest_are_strictly_rejected() {
         );
         assert!(c07_status.verified_capabilities().is_empty());
     }
+}
+
+#[test]
+fn e03_data_engine_reuses_fresh_cache_and_never_spoofs_verified_render_status() {
+    let state = Forge3dState::new();
+    // Uncached: resolves fast without populating the strict render probe cache and never claims Verified.
+    let uncached = state.data_engine();
+    assert!(uncached.available);
+    assert_ne!(uncached.readiness, EngineReadiness::Verified);
+    assert!(
+        state.engine.lock().unwrap().is_none(),
+        "data_engine() must not populate the strict render probe cache"
+    );
+
+    // Cached & fresh: returns the cached verified status directly.
+    let mut cached = engine_status_from_probe(
+        "C:/cached/python.exe",
+        None,
+        &serde_json::json!({
+            "ok": true,
+            "version": "1.53.1",
+            "adapterProfile": "forge3d.adapter.v1/candidate-mapscene-frame",
+            "frameResultVersion": EXPECTED_FRAME_RESULT_VERSION,
+            "nativeContracts": REQUIRED_NATIVE_CONTRACTS,
+            "nativeExtensionPath": "C:/cached/_forge3d.pyd",
+            "nativeExtensionSha256": C07_CANDIDATE_NATIVE_SHA256,
+            "detail": "cached"
+        }),
+    );
+    cached.identity = None; // No on-disk file check needed for synthetic unit test.
+    state.set_cached_engine_for_test(cached.clone());
+    let reused = state.data_engine();
+    assert_eq!(reused.python, "C:/cached/python.exe");
+    assert_eq!(reused.adapter_profile, cached.adapter_profile);
 }

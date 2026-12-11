@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { decodePng } from "../../node_modules/@forge3d/web/dist/png-decode.js";
-import { until } from "../viewport-desktop.mjs";
+import { invoke, until } from "../vp01/cdp.mjs";
 import { beginWorldXDrag, instrument } from "../vp07-page.mjs";
 import { sha256 } from "../vp03/identity.mjs";
 import { structure } from "./fixtures.mjs";
@@ -13,16 +13,27 @@ export const backend = 'document.querySelector("[data-viewport-backend]")?.textC
 export const state = cdp => invoke(cdp, "project_state");
 export const frame = cdp => cdp.evaluate(submitted);
 export const raf = "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))";
-export const invoke = (cdp, name, args = {}) => cdp.evaluate(`__TAURI_INTERNALS__.invoke(${JSON.stringify(name)}, ${JSON.stringify(args)})
-  .catch(error => { throw Error(String(error)) })`);
+export { invoke };
 
-function observeViewport(blockWebgl, rejectWebGpu, packaged) {
+function observeViewport(blockWebgl, rejectWebGpu, packaged, traceAssets) {
   performance.setResourceTimingBufferSize(4000);
   const glNames = ["webgl", "webgl2", "experimental-webgl"];
   const owners = new Map(), contexts = [], rendererTransitions = [];
   const requests = [], uncaught = [];
   const opened = window.releaseOpenResults = [];
   const native = window.releaseRenderCalls = [];
+  const assetLoads = [];
+  const assetCommands = new Set(["terrain_preview", "raster_preview", "vector_geometry", "read_mesh_file", "read_hdr"]);
+  const startAsset = (command, args = {}) => {
+    if (!traceAssets || !assetCommands.has(command)) return;
+    const load = { command, path: args.path ?? args.vectorPath, resolution: args.resolution,
+      labelField: args.labelField, legendField: args.legendField, started: performance.now() };
+    assetLoads.push(load);
+    return load;
+  };
+  const finishAsset = (load, success) => {
+    if (load) Object.assign(load, { success, completed: performance.now() });
+  };
   const rendering = ["render_frame", "render_still", "render_animation_frame"];
   const renderReply = value => value && ({ path: value.path, width: value.width, height: value.height,
     renderPath: value.renderPath, evaluatedFrame: value.evaluatedFrame });
@@ -32,8 +43,11 @@ function observeViewport(blockWebgl, rejectWebGpu, packaged) {
     const command = url.pathname.slice(1);
     const call = url.hostname === "ipc.localhost" && rendering.includes(command)
       ? { command, args: JSON.parse(args[0].body) } : null;
+    const load = traceAssets && url.hostname === "ipc.localhost" && assetCommands.has(command)
+      ? startAsset(command, JSON.parse(args[0].body)) : null;
     if (call) native.push(call);
     const response = await fetch.call(this, resource, ...args);
+    finishAsset(load, response.headers.get("Tauri-Response") === "ok");
     if (url.hostname === "ipc.localhost" && url.pathname === "/open_project") {
       const ok = response.headers.get("Tauri-Response") === "ok";
       opened.push({ ok, error: ok ? null : await response.clone().text() });
@@ -59,13 +73,15 @@ function observeViewport(blockWebgl, rejectWebGpu, packaged) {
         queueMicrotask(() => tauri.runCallback(ipc.callback, window.probe.path));
         return;
       }
-      if (ipc?.cmd === "open_project" || rendering.includes(ipc?.cmd)) {
-        const call = ipc.cmd === "open_project" ? null : { command: ipc.cmd, args: ipc.payload };
+      const load = startAsset(ipc?.cmd, ipc?.payload);
+      if (ipc?.cmd === "open_project" || rendering.includes(ipc?.cmd) || load) {
+        const call = rendering.includes(ipc.cmd) ? { command: ipc.cmd, args: ipc.payload } : null;
         if (call) native.push(call);
         const watch = (id, ok) => {
           const callback = tauri.callbacks.get(id);
           if (callback) tauri.callbacks.set(id, value => {
-            if (!call) opened.push({ ok, error: ok ? null : String(value), transport: "WebView2" });
+            if (load) finishAsset(load, ok);
+            else if (!call) opened.push({ ok, error: ok ? null : String(value), transport: "WebView2" });
             else if (ok) call.response = renderReply(value);
             else call.error = String(value);
             return callback(value);
@@ -133,11 +149,12 @@ function observeViewport(blockWebgl, rejectWebGpu, packaged) {
   });
   window.addEventListener("unhandledrejection", event => { uncaught.push(String(event.reason?.stack ?? event.reason)); });
   window.releaseViewport = () => ({ contexts, requests, uncaught, native, rendererTransitions, live: live(), canvases: canvases(),
+    ...(traceAssets && { assetLoads }),
     imports: performance.getEntriesByType("resource").map(entry => entry.name).filter(url => /\.(?:[cm]?js|tsx?|wasm)(?:\?|$)/.test(url)),
   });
 }
 
-export function attachTrace(cdp, { blockWebgl = false, rejectWebGpu = false, packaged = false } = {}) {
+export function attachTrace(cdp, { blockWebgl = false, rejectWebGpu = false, packaged = false, traceAssets = false } = {}) {
   const network = [], errors = [];
   cdp.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
     errors.push(exceptionDetails.exception?.description ?? exceptionDetails.text);
@@ -151,7 +168,7 @@ export function attachTrace(cdp, { blockWebgl = false, rejectWebGpu = false, pac
     await cdp.send("Network.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { runImmediately: true,
-      source: `(${observeViewport})(${blockWebgl}, ${rejectWebGpu}, ${packaged}); (${instrument})();` });
+      source: `(${observeViewport})(${blockWebgl}, ${rejectWebGpu}, ${packaged}, ${traceAssets}); (${instrument})();` });
     return async () => ({ ...(await cdp.evaluate("releaseViewport()")), network, errors });
   })();
 }
@@ -191,7 +208,13 @@ export async function open(cdp, path) {
   await cdp.evaluate(`document.querySelector('.recovery button[aria-label="Dismiss"]')?.click(); probe.path = ${JSON.stringify(path)}`);
   const previous = await cdp.evaluate("releaseOpenResults.length");
   await menu(cdp, "File", "Open…");
-  await until(cdp, `!!releaseOpenResults[${previous}]`);
+  await until(cdp, `(() => {
+    if (releaseOpenResults[${previous}]) return true;
+    const discard = [...document.querySelectorAll('dialog button, [role="alertdialog"] button, [role="dialog"] button')]
+      .find(b => b.textContent.trim() === "Discard");
+    if (discard) discard.click();
+    return false;
+  })()`);
   const reply = await cdp.evaluate(`releaseOpenResults[${previous}]`);
   assert.ok(reply.ok, reply.error);
   await until(cdp, `__TAURI_INTERNALS__.invoke("project_state").then(s => s?.project?.name === ${JSON.stringify(project.name)} &&

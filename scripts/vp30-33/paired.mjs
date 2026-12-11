@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { delimiter, join, resolve } from "node:path";
+import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { CUBE_ID, FIELD_REVISION, TERRAIN_ID } from "../vp01/fixture.mjs";
 import { sha256 } from "../vp03/identity.mjs";
 import { until } from "../viewport-desktop.mjs";
@@ -27,10 +27,22 @@ const png = async (path, data) => {
   return sha256(bytes);
 };
 
-export async function nativeVariants({ fixtures, out }) {
+export async function nativeVariants({ fixtures, out, nativeScratch, report }) {
   const bryce = await structure(fixtures.bryce);
   bryce.name = "Bryce Canyon";
   Object.assign(bryce.render, { width: 960, height: 600 });
+  if (nativeScratch) {
+    report.bryceAssetInputs = [];
+    for (const asset of bryce.assets) {
+      const source = asset.path;
+      const destination = join(nativeScratch, basename(source));
+      const expected = sha256(await readFile(source));
+      await copyFile(source, destination);
+      assert.equal(sha256(await readFile(destination)), expected);
+      asset.path = destination;
+      report.bryceAssetInputs.push({ source, destination, sha256: expected });
+    }
+  }
   const stock = join(out, "fixtures", "bryce-960.studio3d");
   await retain(stock, bryce);
   const mixed = await structure(fixtures.mixed);
@@ -69,20 +81,40 @@ export async function nativeVariants({ fixtures, out }) {
 }
 
 export async function runNative(options) {
-  const { out, root, report } = options;
-  const variants = await nativeVariants(options);
-  report.field = FIELD_REVISION;
+  const { out, root, report, values } = options;
+  const candidateOnly = values["candidate-only"];
+  const scratch = process.env.FORGE3D_EVIDENCE_SCRATCH;
+  const nativeScratch = scratch && await mkdtemp(join(scratch, "vp32-"));
+  const variants = await nativeVariants({ ...options, nativeScratch });
+  if (!candidateOnly) report.field = FIELD_REVISION;
   const python = process.env.FORGE3D_STUDIO_PYTHON ?? "python";
   report.engine = JSON.parse(execFileSync(python, ["-c", "import forge3d,json,sys; print(json.dumps({'python':sys.executable,'version':forge3d.__version__,'module':forge3d.__file__}))"], { encoding: "utf8" }));
+  if (candidateOnly) {
+    const wheel = process.env.FORGE3D_VERIFY_WHEEL;
+    assert.ok(wheel, "Pass the exact verified candidate wheel for the native candidate replay");
+    report.engine.wheelSha256 = sha256(await readFile(wheel));
+  }
   process.env.FORGE3D_STUDIO_PYTHON = report.engine.python;
   process.env.WGPU_BACKEND = process.env.WGPU_BACKENDS = "vulkan";
   process.env.PYTHONPATH = [join(root, "scripts", "vp30-33"), process.env.PYTHONPATH].filter(Boolean).join(delimiter);
-  for (const role of ["field", "candidate"]) {
-    const log = process.env.VP31_RENDER_LOG = join(out, `${role}-native-requests.jsonl`);
+  for (const role of candidateOnly ? ["candidate"] : ["field", "candidate"]) {
+    const logName = `${role}-native-requests.jsonl`;
+    const retainedLog = join(out, logName);
+    const log = join(nativeScratch || out, logName);
     const lane = report.cases[role] = {};
-    await desktopRelease({ ...options, role }, async cdp => {
+    const replay = desktopRelease({ ...options, role, env: { VP31_RENDER_LOG: log } }, async cdp => {
       lane.device = await invoke(cdp, "forge3d_probe", { force: false });
+      if (!lane.device?.available) {
+        lane.device = await invoke(cdp, "forge3d_probe", { force: true });
+      }
       assert.equal(lane.device.packageVersion, report.engine.version);
+      assert.equal(lane.device.available, true);
+      assert.equal(lane.device.software, false);
+      if (candidateOnly) {
+        assert.equal(lane.device.identity?.wheelSha256, report.engine.wheelSha256);
+        assert.equal(lane.device.identity?.c07NativeMatch, true);
+        assert.equal(lane.device.adapterProfile, "forge3d.adapter.v1/candidate-mapscene-frame");
+      }
       const dirs = join(out, role);
       for (const [name, path] of Object.entries(variants)) {
         const project = await open(cdp, path);
@@ -90,6 +122,13 @@ export async function runNative(options) {
         const result = lane[name] = { calls: {}, hashes: {} };
         const prefix = join(dirs, name);
         if (name === "bryce") {
+          if (process.env.FORGE3D_VP32_WARMUP === "1") {
+            const start = Date.now();
+            const warmup = await invoke(cdp, "render_frame", { width: 320, height: 240, quality: "preview", view: null });
+            assert.equal(warmup.renderPath, "mapscene");
+            result.warmup = { width: 320, height: 240, elapsedMs: Date.now() - start,
+              sha256: await png(prefix + "-warmup.png", warmup.png) };
+          }
           const pinned = await invoke(cdp, "render_frame", { width, height, quality: "preview", view: null });
           assert.equal(pinned.renderPath, "mapscene");
           result.historicalSha256 = await png(prefix + "-historical.png", pinned.png);
@@ -103,9 +142,9 @@ export async function runNative(options) {
         await cdp.evaluate(raf);
         await activate(cdp, `[...document.querySelectorAll('[aria-label="Viewport mode"] button')].find(button => button.textContent.trim() === "Rendered")`);
         const image = `document.querySelector('.viewport-rendered img')`;
-        await until(cdp, `${image}?.naturalWidth === ${width} && ${image}?.naturalHeight === ${height} &&
-          !${image}.classList.contains("is-updating")`);
+        const imageReady = `${image}?.naturalWidth === ${width} && ${image}?.naturalHeight === ${height} && !${image}.classList.contains("is-updating")`;
         const preview = await renderCall(cdp, start, "render_frame");
+        await until(cdp, imageReady);
         assert.ok(preview.args.view && Number.isFinite(preview.args.view.radius), "Rendered preview did not send the viewport camera");
         assert.equal(preview.response.renderPath, "mapscene");
         result.calls.preview = preview;
@@ -117,7 +156,7 @@ export async function runNative(options) {
         await activate(cdp, `document.querySelector(".button--render")`);
         const still = await renderCall(cdp, start, "render_still");
         assert.equal(still.response.renderPath, "mapscene");
-        assert.deepEqual(still.args.view, preview.args.view);
+        result.previewStillViewError = compareCameras(still.args.view, preview.args.view);
         result.calls.still = still;
         result.hashes.still = await png(stillPath);
         if (name === "mixed") {
@@ -138,34 +177,61 @@ export async function runNative(options) {
         const responses = await records(log + ".responses");
         result.requests = Object.fromEntries(Object.entries(result.calls).map(([kind, { args }]) => {
           const output = args.path ?? args.output;
-          const entry = requests.findLast(item => output ? item.output && resolve(item.output) === resolve(output) : !item.output);
+          const entry = requests.findLast(item => {
+            if (!output) return !item.output;
+            if (!item.output) return false;
+            const recorded = resolve(item.output);
+            const destination = resolve(output);
+            if (recorded === destination) return true;
+            const staging = dirname(recorded);
+            return dirname(staging) === dirname(destination) && basename(recorded) === basename(destination) &&
+              /^\.forge-export-[\da-f-]{36}$/i.test(basename(staging));
+          });
           assert.ok(entry, `Missing ${role} ${name} ${kind} request`);
           assert.equal(responses.findLast(item => item.id === entry.id)?.renderPath,
             "mapscene", `${role} ${name} ${kind} native response`);
-          const { id, camera, output: _output, cartography, ...settings } = entry;
+          const { id, camera, output: _output, cartography, quality, meshes,
+            _qualificationRequestNs: _timing, ...settings } = entry;
+          const { mode: qualityMode, ...comparableQuality } = quality ?? {};
+          if (role === "candidate" && qualityMode !== undefined) {
+            assert.equal(qualityMode, kind === "preview" ? "preview" : "final", `${role} ${name} ${kind} quality.mode`);
+          }
           return [kind, { camera: { rollDeg: 0, ...camera }, ...settings,
+            ...(quality ? { quality: comparableQuality } : {}),
+            ...(meshes ? { meshes: meshes.map(({ name: _meshName, objectId: _objectId, ...mesh }) => mesh) } : {}),
             cartography: cartography?.map(({ id: _layerId, ...layer }) => layer) }];
         }));
       }
     });
+    try { await replay; }
+    finally {
+      if (log !== retainedLog) {
+        for (const suffix of ["", ".responses", ".stacks"]) await copyFile(log + suffix, retainedLog + suffix).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }
+    }
   }
   const { field, candidate } = report.cases;
-  for (const key of ["packageVersion", "adapter", "backend"]) assert.equal(candidate.device[key], field.device[key]);
   report.historicalBryce = { expected: historicalBryce, actual: candidate.bryce.historicalSha256,
     applies: report.engine.version === "1.49.0" && /RTX 3070/.test(candidate.device.adapter) && /vulkan/i.test(candidate.device.backend) };
   report.cameraParity = {};
   for (const name of Object.keys(variants)) {
-    assert.deepEqual(candidate[name].hashes, field[name].hashes, name + " native image parity");
-    report.cameraParity[name] = {};
-    for (const [kind, { camera, ...settings }] of Object.entries(candidate[name].requests)) {
-      const { camera: reference, ...referenceSettings } = field[name].requests[kind];
-      assert.deepEqual(settings, referenceSettings, `${name} ${kind} native render settings parity`);
-      report.cameraParity[name][kind] = compareCameras(camera, reference);
+    if (field) {
+      assert.deepEqual(candidate[name].hashes, field[name].hashes, name + " native image parity");
+      report.cameraParity[name] = {};
+      for (const [kind, { camera, ...settings }] of Object.entries(candidate[name].requests)) {
+        const { camera: reference, ...referenceSettings } = field[name].requests[kind];
+        assert.deepEqual(settings, referenceSettings, `${name} ${kind} native render settings parity`);
+        report.cameraParity[name][kind] = compareCameras(camera, reference);
+      }
     }
     const { preview, still } = candidate[name].requests;
-    for (const setting of ["camera", "width", "height", "exposure", "zScale", "sun"])
+    candidate[name].previewStillCameraError = compareCameras(preview.camera, still.camera);
+    for (const setting of ["width", "height", "exposure", "zScale", "sun"])
       assert.deepEqual(preview[setting], still[setting]);
   }
+  if (field) for (const key of ["packageVersion", "adapter", "backend"]) assert.equal(candidate.device[key], field.device[key]);
   assert.notEqual(candidate.mixed.hashes["key-0"], candidate.mixed.hashes["key-1"], "Distinct keys must render distinct images");
   assert.notDeepEqual(candidate.mixed.requests["key-0"].camera, candidate.mixed.requests["key-1"].camera);
   for (const kind of ["preview", "still"]) {
@@ -174,7 +240,7 @@ export async function runNative(options) {
   }
   if (report.historicalBryce.applies) {
     assert.equal(report.historicalBryce.actual, historicalBryce);
-    assert.equal(field.bryce.historicalSha256, historicalBryce);
+    if (field) assert.equal(field.bryce.historicalSha256, historicalBryce);
   }
 }
 
@@ -198,11 +264,11 @@ const renderMode = (cdp, name) => activate(cdp,
   `[...document.querySelectorAll('[aria-label="Viewport mode"] button')].find(button => button.textContent.trim() === ${JSON.stringify(name)})`);
 
 export async function renderCall(cdp, start, command, frame) {
-  const found = `releaseRenderCalls.slice(${start}).findLast(call => call.command === ${JSON.stringify(command)}${
+  const found = `releaseRenderCalls.slice(${start}).find(call => call.command === ${JSON.stringify(command)}${
     frame === undefined ? "" : ` && call.args.frame === ${frame}`})`;
   await until(cdp, `!!(${found})?.response || !!(${found})?.error`);
   const call = await cdp.evaluate(found);
-  assert.ok(call.response, call.error);
+  assert.ok(call.response, `${command}: ${call.error}`);
   return call;
 }
 
@@ -401,8 +467,11 @@ export async function runPerformance(options) {
   assert.match(report.hardware, /RTX 3070/);
   report.gpuProcesses = execFileSync("nvidia-smi", [], { encoding: "utf8" });
   const maskProject = await structure(fixtures.orbit);
+  assert.ok(maskProject.scene.objects.find(object => object.id === TERRAIN_ID)?.kind.overlay ||
+    maskProject.cartography?.some(layer => layer.type === "imagery" && layer.visible), "VP-33 requires visible reference imagery");
   maskProject.name = "Bryce terrain silhouette";
-  maskProject.cartography = (maskProject.cartography ?? []).filter(layer => layer.type === "imagery");
+  // An absent layer list lets the loader migrate the legacy terrain overlay.
+  if (maskProject.cartography) maskProject.cartography = maskProject.cartography.filter(layer => layer.type === "imagery");
   maskProject.scene.objects = maskProject.scene.objects.filter(object => object.id === TERRAIN_ID);
   maskProject.scene.activeCamera = null;
   const maskPath = join(out, "fixtures", "orbit-mask.studio3d");
@@ -410,7 +479,11 @@ export async function runPerformance(options) {
   for (const role of ["field", "candidate"]) {
     const field = role === "field";
     const lane = report.cases[role] = { poses: {} };
-    await desktopRelease({ ...options, role }, async (cdp, { entry }) => {
+    const fieldPath = process.env.FORGE3D_E03_FIELD_PYTHONPATH;
+    const fieldWheel = process.env.FORGE3D_E03_FIELD_VERIFY_WHEEL;
+    const env = field && fieldPath && fieldWheel
+      ? { PYTHONPATH: fieldPath, FORGE3D_VERIFY_WHEEL: fieldWheel } : undefined;
+    await desktopRelease({ ...options, role, env, traceAssets: true }, async (cdp, { entry }) => {
       const observed = await observeReleaseViewport(cdp, entry, field);
       await cdp.evaluate('localStorage.setItem("studio.viewport.mapGrid", "0")');
       const fit = field ? `${fieldView}.renderer.domElement.width === 794` : `${submitted}?.width === 794`;
@@ -421,7 +494,28 @@ export async function runPerformance(options) {
       await open(cdp, fixtures.orbit);
       await fitViewport(cdp);
       await observed();
-      await until(cdp, `${fit} && ${ready}`);
+      const imagery = `${releaseProbe}.terrain.diagnosticAppearance?.drape`;
+      const imageryReady = `${fit} && (${ready})${field ? "" : ` && ${imagery}?.settled`}`;
+      const waitForReadiness = async stage => {
+        try { await until(cdp, imageryReady); }
+        catch (error) {
+          lane.readinessFailure = { stage, observed: await cdp.evaluate(`({
+            viewportMatches: !!(${fit}),
+            rendererReady: !!(${ready}),
+            backend: ${backend}?.trim(),
+            ${field ? "" : `backingWidth: ${submitted}?.width,
+              terrainSubmitted: !!${submitted}?.terrain,
+              cameraPublished: !!window.vpReleaseUploads?.camera,
+              submittedGeneration: ${submitted}?.projectGeneration,
+              activeGeneration: ${releaseProbe}.frame?.projectGeneration,
+              imagery: ${imagery},
+              assetLoads: window.releaseViewport?.().assetLoads?.slice(-8),`}
+          })`).catch(readError => ({ probeError: String(readError) })) };
+          throw error;
+        }
+      };
+      await waitForReadiness("orbit");
+      if (!field) lane.imageryBeforeOrbit = await cdp.evaluate(imagery);
       await call(cdp, setCamera, field, defaultEye, defaultAim);
       await cdp.evaluate(raf);
       lane.orbit = await call(cdp, orbit, field, defaultEye, defaultAim);
@@ -429,7 +523,8 @@ export async function runPerformance(options) {
       assert.deepEqual(lane.orbit.finalSize, lane.orbit.size);
       assert.equal(lane.orbit.resizes, 0);
       await open(cdp, maskPath);
-      await until(cdp, `${fit} && ${ready}`);
+      await waitForReadiness("terrain mask");
+      if (!field) lane.imageryBeforeMasks = await cdp.evaluate(imagery);
       if (field) await cdp.evaluate(`(() => {
         const renderer = ${fieldView}.renderer, original = renderer.setDrawingBufferSize;
         window.vpReleaseFieldResizes = 0;

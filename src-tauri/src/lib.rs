@@ -10,8 +10,9 @@ mod render;
 mod session;
 mod starters;
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
 use forge3d::Forge3dState;
@@ -30,6 +31,26 @@ fn qualification_profile(
     Err("FORGE3D_STUDIO_PROFILE_DIR must be an existing absolute directory".into())
 }
 
+fn print_embedded_frontend(context: &tauri::Context<tauri::Wry>) -> Result<(), String> {
+    let assets = context.assets();
+    let mut files = BTreeMap::new();
+    for (name, _) in assets.iter() {
+        let bytes = assets
+            .get(&name.as_ref().into())
+            .ok_or_else(|| format!("Unable to read embedded asset {name}"))?;
+        files.insert(
+            name.trim_start_matches('/').to_owned(),
+            format!("{:x}", Sha256::digest(&bytes)),
+        );
+    }
+    let index = assets
+        .get(&"index.html".into())
+        .ok_or("Missing embedded index.html")?;
+    let index = std::str::from_utf8(&index).map_err(|error| error.to_string())?;
+    let manifest = serde_json::json!({"files": files, "index": index});
+    serde_json::to_writer(std::io::stdout().lock(), &manifest).map_err(|error| error.to_string())
+}
+
 pub fn run() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
@@ -38,6 +59,15 @@ pub fn run() {
     // headless stranger or CI lane has: can this machine run Forge3D Studio?
     if std::env::args().any(|arg| arg == "--engine-check" || arg == "--engine-check-json") {
         std::process::exit(forge3d::engine_check());
+    }
+
+    let context = tauri::generate_context!();
+    if std::env::args().any(|arg| arg == "--embedded-frontend-manifest") {
+        if let Err(error) = print_embedded_frontend(&context) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     tauri::Builder::default()
@@ -136,7 +166,7 @@ pub fn run() {
             commands::shell_info,
             commands::capability_table,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("failed to start Forge3D Studio");
 }
 

@@ -143,11 +143,13 @@ def read_cog_overview(url, resolution):
     return read_dem_overview(cog_path(url), resolution, remote=True)
 
 
-def read_dem_overview(source, resolution=None, *, remote=False):
+def read_dem_overview(source, resolution=None, *, remote=False, preview_error=None):
     """Decode physical elevations from the base raster or a suitable overview."""
     rasterio = cog_rasterio()
     # HTTP sources use internal IFDs and must not probe for sibling files.
-    options = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"} if remote else {}
+    # Local previews read each block once. Keep GDAL's local block cache
+    # bounded so it does not retain a second copy of a national DEM.
+    options = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"} if remote else {"GDAL_CACHEMAX": 32 * 1024 * 1024}
     with rasterio.Env(**options):
         with rasterio.open(source) as base:
             band = elevation_band(base) if remote else 1
@@ -160,9 +162,22 @@ def read_dem_overview(source, resolution=None, *, remote=False):
                 raise RuntimeError("The GeoTIFF DEM elevation band has an invalid scale or offset")
 
             def read_grid(image):
-                # The full-resolution band's encoding also applies to its overview IFDs.
-                raw = image.read(band, masked=True, out_dtype="float64").filled(float("nan"))
-                return (raw * scale + offset) * metres_per_unit
+                def read_pixels(window=None):
+                    # The full-resolution band's encoding also applies to its overview IFDs.
+                    masked = image.read(band, masked=True, out_dtype="float64", window=window)
+                    raw = masked.data
+                    raw[masked.mask] = float("nan")
+                    raw *= scale
+                    raw += offset
+                    raw *= metres_per_unit
+                    return raw
+
+                if preview_error is None:
+                    return read_pixels()
+                if min(image.height, image.width) < resolution:
+                    return sample_dem(read_pixels(), resolution, preview_error)
+                return _sample_dem_windows(image.height, image.width, resolution, preview_error,
+                    lambda first, last: read_pixels(rasterio.windows.Window(0, first, image.width, last - first)))
 
             metadata = {
                 "width": base.width, "height": base.height, "bounds": list(base.bounds),
@@ -181,22 +196,93 @@ def read_dem_overview(source, resolution=None, *, remote=False):
             return read_grid(base), 0, metadata
 
 
-def sample_dem(grid, resolution, empty_message):
+def _sample_dem_blocks(grid, out, empty_blocks, ys, xs):
     import numpy as np
 
-    height, width = grid.shape
-    values = grid[np.isfinite(grid)]
-    if not values.size:
-        raise RuntimeError(empty_message)
-    low, high = np.percentile(values, [0.01, 99.99])
+    for j in range(out.shape[0]):
+        for i in range(out.shape[1]):
+            block = grid[ys[j]:max(ys[j] + 1, ys[j + 1]), xs[i]:max(xs[i] + 1, xs[i + 1])]
+            good = block[np.isfinite(block)]
+            empty_blocks[j, i] = not good.size
+            if good.size:
+                out[j, i] = good.mean()
+
+
+def _sample_dem_windows(height, width, resolution, empty_message, read_rows):
+    """Read a local viewport DEM in strips and retain its exact percentile ranks."""
+    import numpy as np
+
     ys = np.linspace(0, height, resolution + 1).astype(int)
     xs = np.linspace(0, width, resolution + 1).astype(int)
     out = np.empty((resolution, resolution), dtype="float64")
-    for j in range(resolution):
-        for i in range(resolution):
-            block = grid[ys[j]:max(ys[j] + 1, ys[j + 1]), xs[i]:max(xs[i] + 1, xs[i + 1])]
-            good = block[np.isfinite(block)]
-            out[j, i] = float(np.clip(good.mean(), low, high)) if good.size else float(low)
+    empty_blocks = np.empty(out.shape, dtype=bool)
+    # Even an entirely finite image needs only this many values at each end for
+    # the 0.01 and 99.99 percentiles and their neighboring interpolation ranks.
+    keep = math.ceil((height * width - 1) * 0.0001) + 2
+    low_tail = np.empty(0, dtype="float64")
+    high_tail = np.empty(0, dtype="float64")
+    count = 0
+    rows_per_read = max(1, (4 * 1024 * 1024) // (width * 8))
+    row = 0
+    while row < resolution:
+        start = ys[row]
+        next_row = max(row + 1, np.searchsorted(ys, start + rows_per_read, side="right") - 1)
+        grid = read_rows(start, ys[next_row])
+        _sample_dem_blocks(grid, out[row:next_row], empty_blocks[row:next_row], ys[row:next_row + 1] - start, xs)
+        row = next_row
+        values = grid[np.isfinite(grid)]
+        count += values.size
+        if values.size > 2 * keep:
+            values.partition((keep - 1, values.size - keep))
+        low_values = values[:keep] if values.size > 2 * keep else values
+        high_values = values[-keep:] if values.size > 2 * keep else values
+        low_tail = np.sort(np.concatenate((low_tail, low_values)))[:keep].copy()
+        high_tail = np.sort(np.concatenate((high_tail, high_values)))[-keep:].copy()
+
+    if not count:
+        raise RuntimeError(empty_message)
+    low_rank, high_rank = (count - 1) * (np.asarray([0.01, 99.99]) / 100.0)
+    low_index = math.floor(low_rank)
+    high_index = math.floor(high_rank) - (count - high_tail.size)
+    low = np.quantile(low_tail[low_index:low_index + 2], low_rank - low_index)
+    high = np.quantile(high_tail[high_index:high_index + 2], high_rank - math.floor(high_rank))
+    outliers = int(np.count_nonzero(low_tail < low) + np.count_nonzero(high_tail > high))
+    return _finish_dem_sample(out, empty_blocks, low, high, outliers)
+
+
+def sample_dem(grid, resolution, empty_message):
+    """Sample a newly decoded DEM, reusing its storage after computing block means."""
+    import numpy as np
+
+    height, width = grid.shape
+    ys = np.linspace(0, height, resolution + 1).astype(int)
+    xs = np.linspace(0, width, resolution + 1).astype(int)
+    out = np.empty((resolution, resolution), dtype="float64")
+    empty_blocks = np.empty(out.shape, dtype=bool)
+    _sample_dem_blocks(grid, out, empty_blocks, ys, xs)
+    # Percentiles need the same finite elevations, but they no longer need
+    # their original positions. Compact them with a bounded temporary buffer.
+    values = grid.reshape(-1)
+    chunk_size = 262_144
+    count = 0
+    for start in range(0, values.size, chunk_size):
+        chunk = values[start:start + chunk_size]
+        finite = chunk[np.isfinite(chunk)]
+        values[count:count + finite.size] = finite
+        count += finite.size
+    if not count:
+        raise RuntimeError(empty_message)
+    values = values[:count]
+    low, high = np.percentile(values, [0.01, 99.99], overwrite_input=True)
+    outliers = int(np.count_nonzero(values < low) + np.count_nonzero(values > high))
+    return _finish_dem_sample(out, empty_blocks, low, high, outliers)
+
+
+def _finish_dem_sample(out, empty_blocks, low, high, outliers):
+    import numpy as np
+
+    out[empty_blocks] = low
+    np.clip(out, low, high, out=out)
     if np.float32(low) == np.float32(high):
         # A single centimetre bin represents a datum plane. Across a rounding
         # boundary, retain the clipped metre samples so local relief survives.
@@ -205,8 +291,8 @@ def sample_dem(grid, resolution, empty_message):
     else:
         heights = [round(float(value), 2) for value in out.ravel()]
     return {
-        "ok": True, "resolution": resolution,
+        "ok": True, "resolution": out.shape[0],
         "minElevation": float(low), "maxElevation": float(high),
         "heights": heights,
-        "outliers": int(np.count_nonzero((values < low) | (values > high))),
+        "outliers": outliers,
     }

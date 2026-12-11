@@ -1,4 +1,4 @@
-//! Hardware acceptance tests run by scripts/phase-d/run_d_evidence.py in isolated processes.
+//! Hardware acceptance tests run by the Phase D and E evidence collectors.
 use super::*;
 use serde_json::{json, Value};
 use std::fs;
@@ -14,36 +14,48 @@ fn record(path: &Path, value: &impl Serialize) {
 }
 
 fn fixture() -> studio_core::Project {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = repo_path("assets/tif/Bryce_Canyon_1024.tif");
+    let mut seed = terrain_seed("Bryce.tif", &path);
+    seed.dimensions = Some([1024, 1024]);
+    seed.elevation_range = Some([1800., 2800.]);
+    let mut project = studio_core::Project::starter("Boundary", Some(seed));
+    project.render.width = 128;
+    project.render.height = 96;
+    project.render.shadows = false;
+    project.render.still_aov.depth = true;
+    project
+}
+
+fn repo_path(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("assets/tif/Bryce_Canyon_1024.tif");
-    let mut p = studio_core::Project::starter(
-        "Boundary",
-        Some(studio_core::TerrainSeed {
-            name: "Bryce.tif".into(),
-            title: None,
-            path: path.display().to_string(),
-            byte_size: path.metadata().unwrap().len(),
-            dimensions: Some([1024, 1024]),
-            elevation_range: Some([1800., 2800.]),
-            world_origin_xz: None,
-            world_span_xz: Some([4000., 4000.]),
-            span_metres_per_unit: None,
-            overlay: None,
-        }),
-    );
-    p.render.width = 128;
-    p.render.height = 96;
-    p.render.shadows = false;
-    p.render.still_aov.depth = true;
-    p
+        .join(relative)
+}
+
+fn terrain_seed(name: &str, path: &Path) -> studio_core::TerrainSeed {
+    studio_core::TerrainSeed {
+        name: name.into(),
+        title: None,
+        path: path.display().to_string(),
+        byte_size: path.metadata().unwrap().len(),
+        dimensions: None,
+        elevation_range: None,
+        world_origin_xz: None,
+        world_span_xz: Some([4000., 4000.]),
+        span_metres_per_unit: None,
+        overlay: None,
+    }
 }
 
 #[test]
 #[ignore = "requires an isolated wheel, profile and GPU"]
 fn live_profile_roundtrip() {
     let dir = env_path("STUDIO_D_PROFILE");
+    if std::env::var_os("STUDIO_E01_PUBLIC_NATIVE_SHA256").is_some() {
+        verify_public_exports(&dir);
+        return;
+    }
     let path = dir.parent().unwrap().join("upgrade-rollback-project.f3d");
     let state = AppState::new(dir.join("autosave"));
     let mut session = lock(&state).unwrap();
@@ -130,6 +142,201 @@ fn live_profile_roundtrip() {
             "engine":engine.contract_engine_identity_json(), "assets":active.project.assets,
             "quality": active.project.render, "undo":active.undo_label, "redo":active.redo_label,
             "admitted":admission.admitted, "receipt":admission.receipt
+        }),
+    );
+}
+
+fn verify_public_exports(dir: &Path) {
+    use studio_core::{Asset, CartographyLayer, CartographyLayerKind, MeshObject, MeshSource};
+
+    let forge = Forge3dState::new();
+    let engine = forge.ready_render_engine().unwrap();
+    assert_eq!(
+        engine.adapter_profile.as_str(),
+        std::env::var("STUDIO_D_EXPECTED_PROFILE").unwrap()
+    );
+    assert_eq!(
+        engine.identity.as_ref().unwrap().native_extension_sha256,
+        std::env::var("STUDIO_E01_PUBLIC_NATIVE_SHA256").unwrap()
+    );
+    assert_eq!(engine.readiness, crate::forge3d::EngineReadiness::Limited);
+    assert_eq!(engine.software, Some(false));
+    assert!(engine.is_capability_verified("render.terrain_still"));
+    let fingerprint = engine.fingerprint().unwrap().to_owned();
+
+    let state = AppState::new(dir.join("autosave"));
+    let render = RenderState::new();
+    let export = |project, target: &Path| {
+        let snapshot = {
+            let mut session = lock(&state).unwrap();
+            session.publish_project(studio_core::Editor::new(project));
+            session.state().unwrap()
+        };
+        render_still_inner(
+            &render,
+            &forge,
+            &state,
+            Some(target.display().to_string()),
+            None,
+            snapshot.session_id,
+            Some(true),
+            Some(snapshot.project_sequence),
+            Some(fingerprint.clone()),
+            None,
+            None,
+        )
+    };
+    let mut bryce = fixture();
+    bryce.render.width = 320;
+    bryce.render.height = 240;
+    bryce.render.still_aov.depth = false;
+    let output = dir.join("exports");
+    fs::create_dir(&output).unwrap();
+
+    let mut mesh = bryce.clone();
+    let asset_id = studio_core::ids::new_id();
+    let mesh_path = repo_path("scripts/vp06/mip-cutout.glb");
+    mesh.assets.push(Asset {
+        id: asset_id,
+        name: "mip-cutout.glb".into(),
+        path: mesh_path.display().to_string(),
+        kind: AssetKind::Glb,
+        byte_size: mesh_path.metadata().unwrap().len(),
+    });
+    mesh.scene.objects.push(studio_core::SceneObject {
+        id: studio_core::ids::new_id(),
+        name: "Qualification mesh".into(),
+        parent: None,
+        transform: Default::default(),
+        visible: true,
+        locked: false,
+        kind: studio_core::ObjectKind::Mesh(MeshObject {
+            source: MeshSource::Gltf {
+                asset: asset_id,
+                node: None,
+            },
+            material: Default::default(),
+        }),
+    });
+
+    let mut hdri = bryce.clone();
+    let hdr_path = repo_path("samples/media/studio-sky.hdr");
+    let hdr_id = studio_core::ids::new_id();
+    hdri.assets.push(Asset {
+        id: hdr_id,
+        name: "studio-sky.hdr".into(),
+        path: hdr_path.display().to_string(),
+        kind: AssetKind::Hdr,
+        byte_size: hdr_path.metadata().unwrap().len(),
+    });
+    hdri.render.environment = Some(hdr_id);
+    hdri.render.sky = true;
+
+    let mut ibl = bryce.clone();
+    ibl.render.ibl_intensity = 0.0;
+    let mut depth = bryce.clone();
+    depth.render.still_aov.depth = true;
+    let mut denoise = bryce.clone();
+    denoise.render.still_denoise = true;
+    let mut plate = bryce.clone();
+    plate
+        .cartography
+        .push(CartographyLayer::new(CartographyLayerKind::Plate {
+            title: "Qualification map".into(),
+            caption: String::new(),
+            north_arrow: true,
+            scale_bar: true,
+            legend: true,
+        }));
+
+    let mut refusals = serde_json::Map::new();
+    for (name, project, code, missing) in [
+        (
+            "mesh",
+            mesh,
+            "capability_unsupported",
+            "mesh.camera_projection",
+        ),
+        ("hdri", hdri, "capability_unsupported", "sky.hdri_backdrop"),
+        (
+            "ibl_off",
+            ibl,
+            "capability_unsupported",
+            "lighting.ibl_intensity",
+        ),
+        ("depth", depth, "aov_unavailable", "aov.depth"),
+        (
+            "denoise",
+            denoise,
+            if engine.is_capability_verified("denoise.oidn_runtime") {
+                "capability_unsupported"
+            } else {
+                "denoise_unavailable"
+            },
+            "frame.in_memory_aov",
+        ),
+        ("plate", plate, "plate_depth_unavailable", "aov.depth"),
+    ] {
+        let failure = export(project, &output.join(format!("{name}.png"))).unwrap_err();
+        let OutputFailure::Structured(failure) = failure else {
+            panic!("{name} did not return a typed capability refusal: {failure:?}");
+        };
+        assert_eq!(failure.status, "unsupported", "{name}: {failure:?}");
+        assert_eq!(failure.code, code, "{name}: {failure:?}");
+        assert!(failure
+            .missing_capabilities
+            .iter()
+            .any(|key| key == missing));
+        assert!(failure.output_files.is_empty());
+        assert!(failure.receipt.as_ref().unwrap().published_files.is_empty());
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0, "{name}");
+        assert!(
+            render.active_child_pid().is_none(),
+            "{name} reached the renderer"
+        );
+        refusals.insert(name.into(), json!(failure));
+    }
+
+    let seed = forge
+        .terrain_seed(Some("swiss"))
+        .unwrap()
+        .expect("the Swiss starter must be available");
+    let mut swiss = studio_core::Project::starter("Swiss", Some(seed));
+    swiss.render = bryce.render.clone();
+    let mut stills = serde_json::Map::new();
+    for (name, project) in [("swiss", swiss), ("bryce", bryce)] {
+        let png_path = output.join(format!("{name}.png"));
+        let sidecar = png_path.with_extension("json");
+        let frame = export(project.clone(), &png_path).unwrap();
+        assert_eq!((frame.width, frame.height), (320, 240));
+        let sha = |file: &Path| crate::forge3d::sha256_file(file).unwrap();
+        let png_sha = sha(&png_path);
+        let json_sha = sha(&sidecar);
+        let collision = export(project, &png_path).unwrap_err();
+        assert!(
+            matches!(&collision, OutputFailure::Message(message) if message.contains("already exists")),
+            "unexpected collision error: {collision:?}"
+        );
+        assert_eq!(sha(&png_path), png_sha);
+        assert_eq!(sha(&sidecar), json_sha);
+        stills.insert(
+            name.into(),
+            json!({
+                "dimensions": [frame.width, frame.height],
+                "pngSha256": png_sha,
+                "sidecarSha256": json_sha,
+                "receipt": frame.receipt,
+                "collision": collision
+            }),
+        );
+    }
+    render.stop();
+    record(
+        &dir.join("public-exports.json"),
+        &json!({
+            "engine": engine.contract_engine_identity_json(),
+            "refusals": refusals,
+            "stills": stills,
         }),
     );
 }
@@ -279,7 +486,7 @@ impl QueuedJob {
 macro_rules! boundary_group {
     ($name:ident, $kind:literal, $boundary:literal) => {
         #[test]
-        #[ignore = "requires an isolated C07 wheel and GPU"]
+        #[ignore = "requires an isolated qualified wheel and GPU"]
         fn $name() {
             run_boundary_group($kind, $boundary);
         }
@@ -331,7 +538,19 @@ fn run_boundary_group(kind: &'static str, boundary: &'static str) {
     let render = Arc::new(RenderState::new_for_test(service, scratch.clone()));
     let forge = Arc::new(Forge3dState::new());
     let engine = forge.ready_render_engine().unwrap();
-    assert!(engine.identity.as_ref().unwrap().c07_native_match);
+    let profile = std::env::var("STUDIO_D_EXPECTED_PROFILE")
+        .unwrap_or_else(|_| "forge3d.adapter.v1/candidate-mapscene-frame".to_owned());
+    assert!(matches!(
+        profile.as_str(),
+        "forge3d.adapter.v1/candidate-mapscene-frame" | "forge3d.adapter.v1/pinned-control"
+    ));
+    assert_eq!(engine.adapter_profile.as_str(), profile);
+    let identity = engine.identity.as_ref().unwrap();
+    assert!(identity.wheel_sha256.is_some());
+    assert_eq!(
+        identity.c07_native_match,
+        profile == "forge3d.adapter.v1/candidate-mapscene-frame"
+    );
     let mut events = Vec::new();
     let mut low_ram = true;
     let kinds = ["preview", "still", "keyed-frame"];

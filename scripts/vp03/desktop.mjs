@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -176,21 +176,29 @@ export async function gateStudio(origin, upstream) {
   };
 }
 
-export async function launchStudio({ shell, origin, endpoint, dir, root, blocked, packaged = false }) {
+export async function launchStudio({
+  shell, origin, endpoint, dir, root, blocked, packaged = false,
+  webviewProfile = join(dir, "webview"), deviceScaleFactor = 1, autoDebugPort = false, env = {},
+}) {
+  const startupTimeoutMs = Number(process.env.FORGE3D_STUDIO_QA_STARTUP_TIMEOUT_MS ?? 120_000);
+  assert.ok(Number.isSafeInteger(startupTimeoutMs) && startupTimeoutMs > 0, "Invalid Studio startup watchdog");
   await mkdir(dir);
-  const nativeTemp = join(dir, "native-temp");
-  await mkdir(nativeTemp);
+  const scratch = env.FORGE3D_EVIDENCE_SCRATCH ?? process.env.FORGE3D_EVIDENCE_SCRATCH;
+  const nativeTemp = scratch ? await mkdtemp(join(scratch, "studio-native-")) : join(dir, "native-temp");
+  if (!scratch) await mkdir(nativeTemp);
   const address = endpoint.hostname === "localhost" ? "127.0.0.1" : endpoint.hostname.replace(/^\[|\]$/g, "");
-  const port = await reserveDebugPort(Number(endpoint.port), address);
   const debugEndpoint = new URL(endpoint);
-  debugEndpoint.port = String(port);
-  const flags = [`--remote-debugging-address=${address}`, `--remote-debugging-port=${port}`, "--force-device-scale-factor=1"];
+  const port = autoDebugPort ? 0 : await reserveDebugPort(Number(endpoint.port), address);
+  if (!autoDebugPort) debugEndpoint.port = String(port);
+  const portFile = join(webviewProfile, "EBWebView", "DevToolsActivePort");
+  const flags = [`--remote-debugging-address=${address}`, `--remote-debugging-port=${port}`];
+  if (deviceScaleFactor != null) flags.push(`--force-device-scale-factor=${deviceScaleFactor}`);
   if (blocked) flags.push("--disable-webgl");
   if (packaged) flags.push("--disable-background-networking", "--proxy-server=127.0.0.1:9",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows");
   const child = spawn(shell, [], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
-    ...process.env, TEMP: nativeTemp, TMP: nativeTemp,
-    WEBVIEW2_USER_DATA_FOLDER: join(dir, "webview"),
+    ...process.env, ...env, TEMP: nativeTemp, TMP: nativeTemp,
+    WEBVIEW2_USER_DATA_FOLDER: webviewProfile,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: flags.join(" "),
   } });
   child.stdout.pipe(createWriteStream(join(dir, "shell.log")));
@@ -208,16 +216,32 @@ export async function launchStudio({ shell, origin, endpoint, dir, root, blocked
   }
   try {
     // Wait for the first navigation on this lane's fresh WebView2 profile.
-    const deadline = Date.now() + 120_000;
+    const deadline = Date.now() + startupTimeoutMs;
     let connectionError;
     while (!cdp && Date.now() < deadline) {
       if (spawnError || child.exitCode !== null) throw spawnError ?? Error(`Studio exited ${child.exitCode}`);
+      if (autoDebugPort && debugEndpoint.port === "0") {
+        const reported = await readFile(portFile, "utf8").catch(error => {
+          if (error.code !== "ENOENT" && error.code !== "EBUSY") throw error;
+          if (error.code === "EBUSY") connectionError = error;
+          return "";
+        });
+        const selected = /^\d{1,5}(?:\r?\n|$)/.exec(reported)?.[0].trim();
+        if (!selected || Number(selected) < 1 || Number(selected) > 65535) {
+          await delay(100);
+          continue;
+        }
+        debugEndpoint.port = selected;
+      }
       cdp = await connectStudio(debugEndpoint.href, { packaged }).catch(error => { connectionError = error; return null; });
       if (!cdp) await delay(100);
     }
-    if (!cdp) throw Error(`Timed out discovering Studio on ${debugEndpoint.origin}`, { cause: connectionError });
+    if (!cdp) {
+      const target = autoDebugPort && debugEndpoint.port === "0" ? `WebView2 port file ${portFile}` : debugEndpoint.origin;
+      throw Error(`Timed out discovering Studio on ${target}`, { cause: connectionError });
+    }
     if (!packaged) assert.equal(new URL(cdp.page.url).origin, origin.origin, "Studio must start on the gated development origin");
-    return { cdp, flags, pid: child.pid, close };
+    return { cdp, flags, pid: child.pid, debugPort: Number(debugEndpoint.port), close };
   } catch (error) {
     await close();
     throw error;

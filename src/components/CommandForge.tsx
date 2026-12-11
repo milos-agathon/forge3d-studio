@@ -48,6 +48,7 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
     };
   }, []);
   const displayedReceipt = reconcileCommandReceiptWithJobs(receipt, session.renderJobs);
+  const commandFailed = !pending && displayedReceipt?.status === "failed";
   const start = completionStart(text);
   const term = text.slice(start).trim().toLowerCase().split(/\s/)[0];
   const matches = registry.filter(r => r.syntax.includes(term));
@@ -261,6 +262,8 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
     }}>
       <input autoComplete="off" spellCheck={false} ref={input} readOnly={pending} aria-label="Command" role="combobox"
         aria-controls="command-options" aria-expanded={!!matches.length} aria-autocomplete="list"
+        aria-describedby={commandFailed ? "command-result" : undefined}
+        aria-invalid={commandFailed && displayedReceipt?.code === "invalid" ? true : undefined}
         aria-activedescendant={matches[index] ? "option-"+matches[index].id : undefined}
         data-agent-id="command-forge-input" placeholder="new bryce; sun 315 22; zscale 1.8"
         value={text} onChange={e=>{setText(e.target.value);setIndex(-1);setReceipt(undefined);}}
@@ -284,7 +287,8 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
       <button className="button button--primary" disabled={pending || !text.trim()} onClick={()=>setIndex(-1)}>Run</button>
     </form>
     <label><input type="checkbox" checked={atomic} disabled={pending} onChange={e=>setAtomic(e.target.checked)} /> Atomic · edits only</label>
-    <div aria-live="polite" role="status" data-agent-id="command-result" data-error={displayedReceipt?.code}
+    <div id="command-result" aria-live="polite" aria-atomic="true" role="status"
+      data-agent-id="command-result" data-error={displayedReceipt?.code}
       data-failed-index={displayedReceipt?.failedIndex} data-status={pending
         ? (session.awaitingReplacementDecision ? "awaiting_confirmation" : "running")
         : displayedReceipt?.status}

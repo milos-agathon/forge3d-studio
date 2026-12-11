@@ -2196,7 +2196,7 @@ pub struct ScratchReclaimReport {
 }
 
 /// Remove a directory tree safely without traversing symlinks or Windows junctions.
-fn remove_owned_tree_safely(dir: &Path) -> Result<(), String> {
+fn remove_owned_tree_safely(dir: &Path, owner: Option<(&Path, &str)>) -> Result<(), String> {
     if is_reparse_or_symlink(dir) {
         return Err(format!("refusing redirected path {}", dir.display()));
     }
@@ -2208,17 +2208,51 @@ fn remove_owned_tree_safely(dir: &Path) -> Result<(), String> {
         if is_reparse_or_symlink(&path) {
             return Err(format!("refusing redirected child {}", path.display()));
         }
+        if owner.is_some_and(|(marker, _)| path == marker) {
+            continue;
+        }
         let ft = entry
             .file_type()
             .map_err(|err| format!("cannot inspect {}: {err}", path.display()))?;
         if ft.is_dir() {
-            remove_owned_tree_safely(&path)?;
+            remove_owned_tree_safely(&path, None)?;
         } else {
             std::fs::remove_file(&path)
                 .map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
         }
     }
-    std::fs::remove_dir(dir).map_err(|err| format!("cannot remove dir {}: {err}", dir.display()))
+    // Keep ownership recoverable if Windows blocks removal of a request file.
+    if let Some((marker, _)) = owner {
+        std::fs::remove_file(marker)
+            .map_err(|err| format!("cannot remove {}: {err}", marker.display()))?;
+    }
+    if let Err(err) = std::fs::remove_dir(dir) {
+        if let Some((marker, contents)) = owner {
+            if dir.is_dir() && !is_reparse_or_symlink(dir) {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(marker)
+                {
+                    Ok(mut file) => file.write_all(contents.as_bytes()).map_err(|restore| {
+                        format!(
+                            "cannot remove dir {}: {err}; cannot restore ownership: {restore}",
+                            dir.display()
+                        )
+                    })?,
+                    Err(existing) if existing.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(restore) => {
+                        return Err(format!(
+                            "cannot remove dir {}: {err}; cannot restore ownership: {restore}",
+                            dir.display()
+                        ))
+                    }
+                }
+            }
+        }
+        return Err(format!("cannot remove dir {}: {err}", dir.display()));
+    }
+    Ok(())
 }
 
 /// Reclaim only proven abandoned owned scratch directories (B04 DoD #3).
@@ -2291,7 +2325,7 @@ pub fn reclaim_abandoned_scratch_dirs(scratch_root: &Path) -> ScratchReclaimRepo
             report.skipped_active.push(path);
             continue;
         }
-        match remove_owned_tree_safely(&path) {
+        match remove_owned_tree_safely(&path, Some((&owner_marker, &raw))) {
             Ok(()) => report.reclaimed.push(path),
             Err(err) => report.warnings.push(err),
         }

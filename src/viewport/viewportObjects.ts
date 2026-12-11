@@ -29,7 +29,7 @@ export interface DisplayedDraw {
   modelViewSource?: { positions: ReturnType<THREE.BufferGeometry["getAttribute"]>; world: THREE.Matrix4; placement: UniformTransform };
   surface: { id: string; geometry: THREE.BufferGeometry; kind: "cube" | "mesh" | "light" };
   scatter: { local: THREE.BufferGeometry; transforms: Float32Array; inverse: THREE.Matrix4;
-    doubleSided: boolean; backFacing?: boolean; material: MaterialInput; tint: [number,number,number,number] };
+    doubleSided: boolean; backFacing?: boolean; fullBulb?: boolean; material: MaterialInput; tint: [number,number,number,number] };
 }
 
 // The pinned scatter pipeline draws both windings. Test outward faces against
@@ -194,17 +194,26 @@ function addDraw(record: DisplayedObject, geometry: THREE.BufferGeometry, materi
 }
 
 /** Refresh coverage and order from the canonical indices at the current camera. */
-export function updateFaces(scene: ReturnType<typeof buildObjects>, eye: Triple) {
+export function updateFaces(scene: ReturnType<typeof buildObjects>, eye: Triple,
+  camera?: Pick<Camera, "forward" | "near">, eyeChanged = true) {
   let changed = false;
   for (const draw of [...scene.records.values()].flatMap(record => record.draws)) {
     if (draw.imported?.thin) continue;
     const { scatter, surface } = draw;
+    const bulb = surface.kind === "light";
+    if (!bulb && !eyeChanged) continue;
     const { local, inverse } = scatter;
     // Field submits back-facing triangles before front-facing triangles in
     // a two-sided BLEND draw. Each pass keeps the authored index order.
     const back = scatter.doubleSided && scatter.material.alphaMode === "blend" ? [] as number[] : undefined;
-    const front = frontIndices(local, new THREE.Vector3(...eye).applyMatrix4(inverse), back);
-    const indices = back ? back.concat(front) : scatter.doubleSided ? local.index!.array : front;
+    // The closed, opaque bulb hides its back faces behind its front faces.
+    // Keep its indices stable during orbit while the near plane clears the bulb.
+    const stableBulb = bulb && camera !== undefined && camera.forward.reduce((distance, direction, axis) =>
+      distance + direction * ((direction >= 0 ? draw.bounds.min : draw.bounds.max).getComponent(axis) - eye[axis]), 0) > camera.near;
+    if (bulb && scatter.fullBulb === stableBulb && (stableBulb || !eyeChanged)) continue;
+    if (bulb) scatter.fullBulb = stableBulb;
+    const front = stableBulb ? [] : frontIndices(local, new THREE.Vector3(...eye).applyMatrix4(inverse), back);
+    const indices = back ? back.concat(front) : scatter.doubleSided || stableBulb ? local.index!.array : front;
     // Three's DoubleSide lights the reverse side with reversed normals.
     const backFacing = !draw.imported && scatter.doubleSided && !front.length;
     const previous = surface.geometry.index!;
