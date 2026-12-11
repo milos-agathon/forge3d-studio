@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFile
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256File as digest, snapshotPackagingSources, verifyEmbeddedFrontend } from "./package-windows-inputs.mjs";
-import { guardWebView2Install } from "./package-windows-nsis.mjs";
+import { guardWebView2Install, verifyStarterUninstall } from "./package-windows-nsis.mjs";
 
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const mode = process.argv[2] ?? "both";
@@ -165,6 +165,7 @@ for (const variant of mode === "both" ? ["Offline","Standard"] : [mode === "offl
       await digest(shell) !== unbundledShellSha256 || await digest(nsisShell) !== shellSha256) {
     throw new Error("Installer shell identity changed for " + variant);
   }
+  verifyStarterUninstall(script, readFileSync("src-tauri/windows/hooks.nsh", "utf8"), Object.values(offline.bundle.resources));
   for (const name of Object.values(offline.bundle.resources)) {
     if (script.includes('/oname=' + name.replaceAll("/", "\\")) !== isOffline) {
       throw new Error("Unexpected resource layout for " + name);
