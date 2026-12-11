@@ -11,6 +11,26 @@ const triangle = (positions, colour) => ({ geometry: { positions: Float64Array.f
   material: { colour, unlit: true, doubleSided: true } });
 const buffer = () => ({ ...size, data: new Uint8ClampedArray(amount * 4) });
 
+test("HDRI longitude and seam match the native and WebGPU viewports", () => {
+  const data = new Float32Array(8 * 4);
+  data.set([4, 0, 0, 1], 0 * 4);
+  data.set([0, 4, 0, 1], 2 * 4);
+  data.set([0, 0, 4, 1], 4 * 4);
+  data.set([4, 4, 4, 1], 6 * 4);
+  const environment = { ...lighting, backdrop: { width: 8, height: 1, data }, backdropIntensity: 1 };
+  const cases = [
+    { forward: [-1, 0, 0], lit: [true, false, false] },
+    { forward: [0, 0, -1], lit: [false, true, false] },
+    { forward: [1, 0, 0], lit: [false, false, true] },
+    { forward: [0, 0, 1], lit: [true, true, true] },
+  ];
+  for (const { forward, lit } of cases) {
+    const image = { width: 2, height: 2, data: new Uint8ClampedArray(16) };
+    drawCompatibilityFrame(image, new Float32Array(4), { ...camera, aim: { forward } }, [], environment);
+    assert.deepEqual(Array.from(image.data.subarray(0, 3), channel => channel > 160), lit, `sky ray ${forward}`);
+  }
+});
+
 test("the nearer face occludes the farther face in either submission order", () => {
   const front = triangle([-1, -1, 1, 1, -1, 1, 0, 1, 1], [1, 0, 1, 1]);
   const back = triangle([-1, -1, 0, 1, -1, 0, 0, 1, 0], [1, 1, 0, 1]);

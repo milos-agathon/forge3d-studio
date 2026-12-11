@@ -495,6 +495,9 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     let dirty = true;
     let mounted = true;
     let animation: number | undefined;
+    // Qualification enables these marks before this viewport mounts. Each frame
+    // mark follows a successful renderer presentation on the visible surface.
+    const traceFrames = (window as Window & { forge3dTraceViewportFrames?: boolean }).forge3dTraceViewportFrames === true;
     const scheduleFrame = () => {
       if (mounted && animation === undefined) animation = requestAnimationFrame(tick);
     };
@@ -1141,6 +1144,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         settleTimer = window.setTimeout(() => { settleTimer = undefined; invalidate(); }, 120);
       }
       if (navigationChanged) {
+        if (traceFrames) performance.mark("forge3d:viewport:navigation");
         navigationChanged = false;
         cameraMoved(flyModeRef.current ? FREE_VIEW_FOCUS_DISTANCE : camera.position.distanceTo(target));
       }
@@ -1173,6 +1177,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           camera.updateMatrix();
         }
         terrainViewport.draw(view(), problem);
+        if (traceFrames && size && !compatibility?.canvas.hidden) performance.mark("forge3d:viewport:frame:compatibility");
         recordDisplay(compatibility?.canvas, size);
         return;
       }
@@ -1186,6 +1191,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       // Keep the camera matrix in step with the submitted pose for input.
       if (presented?.submitted) camera.updateMatrix();
       const size = presented?.submitted ? { width: presented.width, height: presented.height } : undefined;
+      if (traceFrames && size && !terrainCanvas.hidden) performance.mark("forge3d:viewport:frame:webgpu");
       recordDisplay(presented?.submitted ? terrainCanvas : undefined, size, presented);
     };
     const stopOrbit = () => {
@@ -1416,6 +1422,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     let lastTick = performance.now();
     const tick = (now: number) => {
       animation = undefined;
+      if (traceFrames) performance.mark("forge3d:viewport:wake");
       const dt = THREE.MathUtils.clamp((now - lastTick) / 1000, 0, 0.1);
       lastTick = now;
       if (hostNavigates() && freeCamera.update()) navigationChanged = true;
@@ -1974,7 +1981,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         .map((object) => object.name);
 
   return (
-    <div className="viewport" ref={containerRef}>
+    <div className="viewport" ref={containerRef}
+      data-terrain-ready={firstVisibleTerrain(viewport.current) ? "true" : undefined}>
       <div ref={labelLayerRef} className="viewport-cartography" hidden={mode === "rendered"} aria-hidden="true" />
       <div className="world-x-handle" hidden>
         <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"

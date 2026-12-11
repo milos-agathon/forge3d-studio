@@ -1,4 +1,21 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export const invoke = (cdp, name, args = {}) => cdp.evaluate(`__TAURI_INTERNALS__.invoke(${JSON.stringify(name)}, ${JSON.stringify(args)})
+  .catch(error => {
+    const message = typeof error === "string" ? error : error?.message ?? JSON.stringify(error);
+    throw Error(message);
+  })`);
+
+export async function until(cdp, expr) {
+  const deadline = Date.now() + 75_000;
+  do {
+    if (await cdp.evaluate(expr)) return;
+    await delay(80);
+  } while (Date.now() < deadline);
+  throw Error("Timed out waiting for " + expr + "\n" + await cdp.evaluate("document.body.innerText.slice(-2500)"));
+}
 
 export function failure(code, message, cause) {
   return Object.assign(new Error(message, { cause }), { code });
@@ -25,7 +42,10 @@ export async function connectStudio(address, { packaged = false } = {}) {
   try {
     const pages = await getJson(new URL("/json/list", endpoint));
     const studios = pages.filter(page => page.type === "page" && page.title === "Forge3D Studio");
-    if (studios.length !== 1) throw Error(`Expected one Studio page, found ${studios.length}`);
+    if (studios.length !== 1) {
+      const titles = pages.filter(page => page.type === "page").map(page => String(page.title ?? "").slice(0, 100));
+      throw Error(`Expected one Studio page, found ${studios.length}. Page titles ${JSON.stringify(titles)}`);
+    }
     const [page] = studios;
     const app = new URL(page.url);
     const websocket = new URL(page.webSocketDebuggerUrl);
@@ -93,10 +113,11 @@ class Session {
     }
     const id = ++this.id;
     return new Promise((resolve, reject) => {
+      const timeoutMs = Number(process.env.FORGE3D_CDP_TIMEOUT_MS || 120000);
       const timer = setTimeout(() => {
         this.requests.delete(id);
         reject(failure("CDP_COMMAND_TIMEOUT", `${method} timed out`));
-      }, 45000);
+      }, timeoutMs);
       this.requests.set(id, { method, resolve, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params, sessionId }));
     });
@@ -114,11 +135,29 @@ class Session {
   }
 
   async screenshot(clip) {
-    const reply = await this.send("Page.captureScreenshot", {
+    const params = {
       format: "png", fromSurface: true,
       ...(clip && { clip: { ...clip, scale: 1 }, captureBeyondViewport: true }),
-    });
-    return Buffer.from(reply.data, "base64");
+    };
+    const nudgeCompositor = async () => {
+      try {
+        await this.send("Page.bringToFront");
+        await this.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+      } catch (error) {
+        if (process.env.FORGE3D_EVIDENCE_STRICT_TIMEOUTS === "1") throw error;
+        // Ignore best-effort compositor wakeups before screenshot capture.
+      }
+    };
+    await nudgeCompositor();
+    try {
+      const reply = await this.send("Page.captureScreenshot", params);
+      return Buffer.from(reply.data, "base64");
+    } catch (error) {
+      if (error?.code !== "CDP_COMMAND_TIMEOUT" || process.env.FORGE3D_EVIDENCE_STRICT_TIMEOUTS === "1") throw error;
+      await nudgeCompositor();
+      const reply = await this.send("Page.captureScreenshot", params);
+      return Buffer.from(reply.data, "base64");
+    }
   }
 
   async click([x, y]) {

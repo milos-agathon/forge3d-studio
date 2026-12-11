@@ -1096,7 +1096,7 @@ pub fn terrain_preview(
     path: String,
     resolution: Option<u32>,
 ) -> Result<serde_json::Value, String> {
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     crate::forge3d::sample_terrain(&engine, &path, resolution.unwrap_or(96))
 }
 
@@ -1173,7 +1173,7 @@ pub fn vector_geometry(
     label_field: Option<String>,
     legend_field: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     crate::forge3d::vector_geometry(
         &engine,
         &dem_path,
@@ -1192,7 +1192,7 @@ pub fn polygon_geometry(
     dem_path: String,
     vector_path: String,
 ) -> Result<serde_json::Value, String> {
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     crate::forge3d::polygon_geometry(&engine, &dem_path, &vector_path)
 }
 
@@ -1208,7 +1208,7 @@ pub fn graticule_geometry(
     if !interval_deg.is_finite() || interval_deg <= 0.0 {
         return Err("the graticule interval must be a positive number of degrees".to_owned());
     }
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     crate::forge3d::graticule_geometry(&engine, &dem_path, interval_deg, labels.unwrap_or(true))
 }
 
@@ -1219,7 +1219,7 @@ pub fn remote_cog_info(
     forge: State<'_, Forge3dState>,
     url: String,
 ) -> Result<crate::forge3d::RemoteCogInfo, String> {
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     crate::forge3d::remote_cog_info(&engine, &url)
 }
 
@@ -1231,7 +1231,7 @@ pub fn remote_cog_preview(
     url: String,
     resolution: Option<u32>,
 ) -> Result<serde_json::Value, String> {
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     crate::forge3d::remote_cog_preview(&engine, &url, resolution.unwrap_or(96))
 }
 
@@ -1355,7 +1355,7 @@ pub fn import_terrain_dem(
         terrain_generation,
         expected_sequence,
         |path| {
-            let engine = forge.probe(false);
+            let engine = forge.data_engine();
             crate::forge3d::sample_terrain(&engine, path, 48)
         },
     )
@@ -1690,7 +1690,7 @@ pub fn raster_preview(
     path: String,
     width: Option<u32>,
 ) -> Result<MeshFilePayload, String> {
-    let engine = forge.probe(false);
+    let engine = forge.data_engine();
     let width = width.unwrap_or(2048).clamp(64, 4096);
     let bytes = crate::forge3d::raster_preview_png(&engine, &path, width)?;
     Ok(payload(

@@ -343,6 +343,43 @@ def test_b04_20_cycles_zero_orphans_on_success_failure_throw_after_exr(tmp_path,
     assert sentinel.read_text(encoding="utf-8") == "do not delete"
 
 
+def test_b04_failed_cleanup_keeps_the_owner_marker(tmp_path, monkeypatch):
+    service = _load_service()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    session = scratch / "session-99999999-interrupted"
+    session.mkdir()
+    marker = session / service._SCRATCH_OWNER_MARKER
+    marker.write_text(json.dumps({"owner": service._SCRATCH_OWNER_TAG, "pid": 99999999}), encoding="utf-8")
+    request = session / "req-in-progress"
+    request.mkdir()
+    locked = request / "depth.exr"
+    locked.write_bytes(b"request workspace")
+
+    unlink = Path.unlink
+    iterdir = Path.iterdir
+
+    def deny_locked_file(path, *args, **kwargs):
+        if path == locked:
+            raise PermissionError("injected Windows sharing violation")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", deny_locked_file)
+        patch.setattr(Path, "iterdir", lambda path: iter(sorted(iterdir(path))))
+        patch.setattr(service, "_is_pid_alive", lambda _pid: False)
+        patch.setattr(service.time, "sleep", lambda _seconds: None)
+        first = service.reclaim_abandoned_scratch_dirs(scratch)
+        assert first["warnings"] and not first["reclaimed"]
+        assert marker.is_file()
+        assert locked.is_file()
+
+    monkeypatch.setattr(service, "_is_pid_alive", lambda _pid: False)
+    second = service.reclaim_abandoned_scratch_dirs(scratch)
+    assert second["reclaimed"] == [str(session)]
+    assert not session.exists()
+
+
 def test_b04_midwrite_kill_and_restart_reclamation(tmp_path):
     service = _load_service()
     scratch = tmp_path / "scratch"

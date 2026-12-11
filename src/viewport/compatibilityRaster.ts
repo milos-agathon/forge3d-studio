@@ -219,7 +219,8 @@ const pointAt = (positions: Float64Array, index: number): Point =>
 
 function skyOffset(sky: CompatibilitySky, x: number, y: number, z: number) {
   const length = Math.hypot(x, y, z) || 1;
-  const u = (Math.atan2(z, x) / tau + 1) % 1;
+  // Match the native and WebGPU equirectangular panorama seam at −X.
+  const u = (Math.atan2(z, x) / tau + 0.5) % 1;
   const v = Math.acos(Math.max(-1, Math.min(1, y / length))) / Math.PI;
   return 4 * (Math.min(sky.height - 1, Math.floor(v * sky.height)) * sky.width + Math.floor(u * sky.width));
 }

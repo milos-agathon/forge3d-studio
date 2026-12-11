@@ -217,7 +217,9 @@ async function settled(cdp, status, allowTimeout = status === healthy) {
     await until(cdp, ready);
   } catch (error) {
     // The first WebGPU frame can briefly block WebView2's debugger.
-    if (allowTimeout && error.code === "CDP_COMMAND_TIMEOUT") return settled(cdp, status, false);
+    if (allowTimeout && error.code === "CDP_COMMAND_TIMEOUT" && process.env.FORGE3D_EVIDENCE_STRICT_TIMEOUTS !== "1") {
+      return settled(cdp, status, false);
+    }
     throw error;
   }
 }

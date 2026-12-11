@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
+import { until } from "./vp01/cdp.mjs";
 import { FIELD_REVISION, isPinnedRuntimeInventory, verifyProvenance } from "./vp01/fixture.mjs";
 import { observeFieldRuntime, verifyRuntimeAssets } from "./vp01/startup.mjs";
 import { gateStudio, launchStudio } from "./vp03/desktop.mjs";
@@ -19,14 +20,7 @@ export function fieldCheckout(root, override) {
   return field;
 }
 
-export async function until(cdp, expr) {
-  const deadline = Date.now() + 75_000;
-  do {
-    if (await cdp.evaluate(expr)) return;
-    await delay(80);
-  } while (Date.now() < deadline);
-  throw Error("Timed out waiting for " + expr + "\n" + await cdp.evaluate("document.body.innerText.slice(-2500)"));
-}
+export { until };
 
 export function buildShell(source, role, origin) {
   const target = join(tmpdir(), "studio-vp04-target", role);

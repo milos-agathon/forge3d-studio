@@ -65,6 +65,29 @@ def decode_radiance_rgbe(data: bytes):
     return rgbe[..., :3] / 256.0 * np.exp2(exponent - 128.0)
 
 
+def test_windowed_dem_preview_matches_whole_raster_with_scaled_nodata(tmp_path):
+    import rasterio
+    from rasterio.transform import from_origin
+    from studio_cog import read_dem_overview, sample_dem
+
+    height, width = 997, 1099
+    values = (np.arange(height * width, dtype=np.int32).reshape(height, width) % 661 - 310).astype("int16")
+    values[::3, 5::4] = -32768
+    values[150:200, 150:250] = -32768
+    path = tmp_path / "scaled-nodata.tif"
+    with rasterio.open(path, "w", driver="GTiff", height=height, width=width,
+                       count=1, dtype="int16", nodata=-32768,
+                       transform=from_origin(249000, 5180000, 25, 25), crs="EPSG:32632") as dataset:
+        dataset.write(values, 1)
+        dataset.scales = (0.25,)
+        dataset.offsets = (100.0,)
+
+    grid, level, footprint = read_dem_overview(path, 53)
+    expected = sample_dem(grid, 53, "no valid elevations")
+    preview, preview_level, preview_footprint = read_dem_overview(path, 53, preview_error="no valid elevations")
+    assert (preview, preview_level, preview_footprint) == (expected, level, footprint)
+
+
 def test_studio_sky_hdr_is_a_valid_radiance_file(tmp_path):
     service = load_service()
     path = tmp_path / "sky.hdr"

@@ -249,14 +249,31 @@ def _remove_owned_tree_safely(root: Path) -> Optional[str]:
     def _delete_once(directory: Path) -> None:
         if _is_reparse_or_symlink(directory):
             raise OSError(f"refused redirected scratch directory: {directory}")
+        marker = None
         for entry in list(directory.iterdir()):
             if _is_reparse_or_symlink(entry):
                 raise OSError(f"refused redirected scratch entry: {entry}")
-            if entry.is_dir():
+            if directory == root and entry.name == _SCRATCH_OWNER_MARKER:
+                marker = entry
+            elif entry.is_dir():
                 _delete_once(entry)
             else:
                 entry.unlink()
-        directory.rmdir()
+        # A sharing violation during deletion must leave a provably owned
+        # directory for the next cleanup, even when the worker is killed.
+        if marker is not None:
+            ownership = marker.read_bytes()
+            marker.unlink()
+        try:
+            directory.rmdir()
+        except OSError:
+            if marker is not None and directory.is_dir() and not _is_reparse_or_symlink(directory):
+                try:
+                    with marker.open("xb") as file:
+                        file.write(ownership)
+                except FileExistsError:
+                    pass
+            raise
 
     last_err: Optional[Exception] = None
     for attempt in range(5):

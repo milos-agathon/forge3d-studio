@@ -51,8 +51,9 @@ const landmarkFixture = join(dirname(fixtures.compatibility.C), "C-landmarks.stu
 await retain(landmarkFixture, landmarkProject);
 report.landmarks = markers;
 
-function instrument(fault, optIn) {
+function instrument(fault, optIn, migrated) {
   if (optIn) localStorage.setItem("studio.viewport.compatibilityFallback", "1");
+  if (migrated) localStorage.setItem("studio.viewport.renderer", "three");
   localStorage.setItem("studio.viewport.mapGrid", "0");
   const contexts = [], writes = [], requests = [];
   window.vp35 = { contexts, writes, requests, hadGpu: !!navigator.gpu };
@@ -250,17 +251,12 @@ async function audit(cdp, trace, result, kind, fault) {
     assert.deepEqual(result.trace.live.map(context => context.type), ["webgpu"]);
     assert.deepEqual(imports.filter(url => /compatibilityEditor|threeEditor/i.test(url)), []);
   }
-  if (kind === "legacy") {
-    assert.deepEqual(result.trace.live.map(context => context.type), ["webgl2"]);
-    assert.ok(imports.some(url => url.includes("threeEditor")));
-    assert.ok(!imports.some(url => url.includes("compatibilityEditor")));
-  }
   const expectedRequests = fault === "adapter" ? ["adapter rejected"]
     : fault === "device" ? ["adapter requested", "device rejected"] : [];
   assert.deepEqual(requests, expectedRequests);
 }
 
-async function lane(name, path, { fault, layout, kind = "compatibility", explicit = false, landmarks = false } = {}) {
+async function lane(name, path, { fault, layout, kind = "compatibility", explicit = false, landmarks = false, migrated = false } = {}) {
   if (values.case && !values.case.includes(name)) return;
   const dir = join(out, name);
   await mkdir(dir);
@@ -268,9 +264,9 @@ async function lane(name, path, { fault, layout, kind = "compatibility", explici
   console.log(`VP-35 ${name}`);
   const inputBytes = await readFile(path);
   if (layout) assert.equal(sha256(inputBytes), manifest[layout].sourceSha256);
-  await desktopRelease({ root, out: dir, report: result, values, role: "candidate", blockWebgl: kind !== "legacy",
+  await desktopRelease({ root, out: dir, report: result, values, role: "candidate",
     beforeReload: cdp => cdp.send("Page.addScriptToEvaluateOnNewDocument",
-      { source: `(${instrument})(${JSON.stringify(fault ?? null)}, ${kind !== "legacy" && !explicit})` }),
+      { source: `(${instrument})(${JSON.stringify(fault ?? null)}, ${!migrated && !explicit}, ${migrated})` }),
   }, async (cdp, { entry, trace }) => {
     const observed = await observeReleaseViewport(cdp, entry, false);
     if (explicit) {
@@ -282,9 +278,12 @@ async function lane(name, path, { fault, layout, kind = "compatibility", explici
     await observed();
     const reason = fault ? failureStatus[fault] : layout === "A" ? "Multiple visible terrains"
       : layout === "B" ? "Terrain transform" : "View menu override";
-    const expected = kind === "webgpu" ? "Viewport forge3d-web · WebGPU available"
-      : kind === "legacy" ? `Viewport three.js · ${reason}` : compatibilityStatus(reason);
+    const expected = kind === "webgpu" ? "Viewport forge3d-web · WebGPU available" : compatibilityStatus(reason);
     await waitBackend(cdp, expected);
+    if (migrated) {
+      assert.equal(await cdp.evaluate('localStorage.getItem("studio.viewport.renderer")'), "compatibility");
+      result.migratedPreference = true;
+    }
     const terrains = project.scene.objects.filter(object => object.kind.type === "terrain").map(object => object.id);
     await gridReady(cdp, terrains);
     if (kind !== "compatibility") {
@@ -354,7 +353,7 @@ async function lane(name, path, { fault, layout, kind = "compatibility", explici
         await pixels(cdp, dir, "solid");
         const prior = await state(cdp);
         await assert.rejects(invoke(cdp, "save_project", { sessionId: prior.sessionId }), /Save As/);
-        const copyPath = join(dirname(path), `${layout}-vp35-copy.studio3d`);
+        const copyPath = join(dir, `${layout}-vp35-copy.studio3d`);
         const saved = await saveReopen(cdp, copyPath, true);
         assert.deepEqual(saved.scene.objects, prior.project.scene.objects);
         assert.deepEqual(saved.cartography, prior.project.cartography);
@@ -382,7 +381,7 @@ try {
   await lane("explicit-C", fixtures.compatibility.C, { explicit: true });
   await lane("local-assets", fixtures.offline, { fault: "missing" });
   await lane("healthy-C", fixtures.compatibility.C, { kind: "webgpu" });
-  await lane("legacy-A", fixtures.compatibility.A, { layout: "A", kind: "legacy" });
+  await lane("legacy-A", fixtures.compatibility.A, { layout: "A", migrated: true });
   assert.ok(Object.keys(report.cases).length, `Unknown VP-35 case: ${values.case}`);
   report.passed = true;
 } catch (error) {

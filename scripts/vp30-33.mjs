@@ -19,6 +19,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const { values, positionals: [gate] } = parseArgs({ allowPositionals: true, options: {
   out: { type: "string" }, shell: { type: "string" }, "field-shell": { type: "string" }, field: { type: "string" },
   installer: { type: "string" }, installed: { type: "string" }, "install-receipt": { type: "string" },
+  "candidate-only": { type: "boolean", default: false },
 } });
 assert.ok(values.out && ["cutover", "offline", "offline-app", "native", "perf"].includes(gate),
   "Usage: node scripts/vp30-33.mjs <cutover|offline|offline-app|native|perf> --out <new evidence directory>");
@@ -363,7 +364,7 @@ try {
   else if (gate === "offline" || gate === "offline-app") await offline();
   else {
     const { runNative, runPerformance } = await import("./vp30-33/paired.mjs");
-    const field = fieldCheckout(root, values.field);
+    const field = gate === "native" && values["candidate-only"] ? undefined : fieldCheckout(root, values.field);
     const options = { root, out, field, fixtures, values, report };
     if (gate === "native") await runNative(options);
     else await runPerformance(options);

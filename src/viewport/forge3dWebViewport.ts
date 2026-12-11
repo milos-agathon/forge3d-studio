@@ -1066,9 +1066,11 @@ export class ForgeTerrainViewport {
     this.lastEye = eye;
     const projection = camera.viewProjectionMatrix(web.width/web.height);
     const projectionKey = [web.width, web.height, ...projection, ...sun].join(",");
-    const facesChanged = (changed || moved) && updateFaces(scene, eye);
-    if (changed || facesChanged || this.batchProjection !== projectionKey) {
-      const rasterChanged = (changed || this.batchProjection !== projectionKey) && updateRasterPrimitives(scene, camera, web);
+    const projectionChanged = this.batchProjection !== projectionKey;
+    const eyeChanged = changed || moved;
+    const facesChanged = (eyeChanged || projectionChanged) && updateFaces(scene, eye, camera, eyeChanged);
+    if (changed || facesChanged || projectionChanged) {
+      const rasterChanged = (changed || projectionChanged) && updateRasterPrimitives(scene, camera, web);
       const frustum = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().fromArray(projection),THREE.WebGPUCoordinateSystem);
       const records = [...scene.records.values()].flatMap(record => record.draws)
         .filter(draw => draw.surface.geometry.index?.count && (draw.imported?.thin || frustum.intersectsBox(draw.bounds)));

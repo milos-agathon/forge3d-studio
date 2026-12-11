@@ -28,7 +28,7 @@ function pad(buffer, byte = 0) {
   return Buffer.concat([buffer, Buffer.alloc((4 - buffer.length % 4) % 4, byte)]);
 }
 
-export function gltfFixture({ surface = "assembly", container = "glb", external } = {}) {
+export function gltfFixture({ surface = "assembly", container = "glb", external, rearColor = [.03, .75, .08, 1] } = {}) {
   const document = { asset: { version: "2.0", generator: "Forge3D Studio VP-13" },
     scene: 0, scenes: [{ nodes: [0] }], nodes: [], meshes: [], materials: [],
     buffers: [], bufferViews: [], accessors: [] };
@@ -79,7 +79,7 @@ export function gltfFixture({ surface = "assembly", container = "glb", external 
       mask: ["Mask", [1, 1, 1, 1], { map: true, alphaMode: "MASK", alphaCutoff: .7 }],
       red: ["Translucent red", [.9, .02, .04, .52], { alphaMode: "BLEND" }],
       blue: ["Translucent blue", [.02, .05, .9, .62], { alphaMode: "BLEND" }],
-      rear: ["Opaque green", [.03, .75, .08, 1]],
+      rear: ["Opaque green", rearColor],
     }[surface];
     document.meshes.push({ primitives: [plane(0, material(...properties))] });
   }
