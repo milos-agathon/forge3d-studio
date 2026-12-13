@@ -466,6 +466,8 @@ function buildMockInitScript(scenario) {
           case "forge3d_probe":
           case "engine_status":
             return S.engine;
+          case "initial_session":
+            return [S.session?.sessionId ?? 0, S.session ?? null];
           case "project_state":
             return S.session;
           case "scene_presets":
@@ -798,6 +800,11 @@ async function main() {
 
     const summaryPath = path.join(outDir, "dom-assertions.json");
     fs.writeFileSync(summaryPath, JSON.stringify(results, null, 2), "utf8");
+    for (const [name, result] of Object.entries(results)) {
+      if (!result.dom?.invokeLog.includes("initial_session") || result.dom.pageErrors.length) {
+        throw new Error(`Invalid Studio startup for ${name}: ${JSON.stringify(result.dom)}`);
+      }
+    }
     if (!results.b02_rejected_job.dom?.alerts?.some((a) => /Render rejected/i.test(a))) {
       throw new Error(`b02_rejected_job did not render rejection alert: ${JSON.stringify(results.b02_rejected_job.dom)}`);
     }

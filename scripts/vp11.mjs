@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { Camera } from "@forge3d/web";
 import { DoubleSide, Mesh, MeshBasicMaterial, PlaneGeometry, Raycaster } from "three";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import "./prepare-viewport-runtime.mjs";
+import { openFixture, releaseCursor } from "./phase-f/vp11_release.mjs";
+import { sha256 } from "./vp03/identity.mjs";
 import { createFixture, CUBE_ID, FIELD_REVISION, TERRAIN_ID, verifyProvenance } from "./vp01/fixture.mjs";
 import { fixtures } from "./vp04/fixtures.mjs";
 import { checkHover } from "./vp04/hover.mjs";
@@ -17,7 +19,16 @@ import { checkTiming, checkWheel } from "./vp11-timing.mjs";
 import { checkSidebar } from "./vp11-sidebar.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const out = await mkdtemp(join(tmpdir(), "studio-vp11-"));
+const { values } = parseArgs({ options: {
+  packaged: { type:"boolean", default:false }, out: {type:"string"}, field: {type:"string"},
+  shell:{type:"string"}, "field-shell":{type:"string"},
+} });
+if (!values.packaged) await import("./prepare-viewport-runtime.mjs");
+const out = values.out ? resolve(values.out) : await mkdtemp(join(tmpdir(), "studio-vp11-"));
+if (values.out) {
+  await mkdir(dirname(out), {recursive:true});
+  await mkdir(out);
+}
 console.log("VP-11 evidence", out);
 process.env.PYTHONDONTWRITEBYTECODE = "1";
 process.env.FORGE3D_STUDIO_PYTHON ??= execFileSync("python", ["-c", "import sys;print(sys.executable)"], {encoding:"utf8"}).trim();
@@ -120,16 +131,21 @@ function observeSamples(field) {
   }
 }
 
-async function replay(cdp, field) {
+async function replay(cdp, field, entry) {
   const ev = expr=>cdp.evaluate(expr), wait = expr=>until(cdp,expr);
   const role = field ? "field" : "candidate";
   const results = report.readings[role] = {};
   const canvas = field ? "__vp01FieldDiagnostics().runtime.renderer.domElement" : 'document.querySelector(".viewport-canvas--terrain")';
   let viewportHeight = 794;
   async function open(name) {
-    await ev(`localStorage.setItem("studio.viewport.mapGrid","0");__TAURI_INTERNALS__.invoke("open_project",{path:${json(projects[name].path)}})`);
-    await ev("window.leaving=true");
-    await cdp.send("Page.reload",{ignoreCache:true});
+    if (entry) {
+      report.currentFixture = {role, name};
+      await openFixture(cdp,entry,field,projects[name].path);
+    } else {
+      await ev(`localStorage.setItem("studio.viewport.mapGrid","0");__TAURI_INTERNALS__.invoke("open_project",{path:${json(projects[name].path)}})`);
+      await ev("window.leaving=true");
+      await cdp.send("Page.reload",{ignoreCache:true});
+    }
     await wait("!window.leaving && "+(field
       ? '!!window.__vp01FieldDiagnostics?.().runtime.objects.values().find(g=>g.children.some(c=>c.userData.elevation))'
       : '!!window.forge3dViewportDiagnostics?.().terrainViewport.diagnosticSubmission?.terrain'));
@@ -137,8 +153,11 @@ async function replay(cdp, field) {
       Object.assign(document.querySelector(".viewport").style, {boxSizing:"content-box",flex:"none",width:"794px",height:"${viewportHeight}px"})`);
     await wait(`${canvas}.width === Math.floor(794 * devicePixelRatio) &&
       ${canvas}.height === Math.floor(${viewportHeight} * devicePixelRatio)`);
-    await ev(`(${instrument})(); (${observeSamples})(${field})`);
-    if (!field) assert.equal(await ev(D+".runtime === null"),true);
+    if (!entry) await ev(`(${instrument})()`);
+    await ev(`(${observeSamples})(${field})`);
+    if (entry && !field) {
+      assert.deepEqual(await ev("releaseViewport().live.map(owner=>owner.type)"),["webgpu"]);
+    } else if (!field) assert.equal(await ev(D+".runtime === null"),true);
   }
   async function record(name, expected) {
     await ev(raf);
@@ -149,7 +168,7 @@ async function replay(cdp, field) {
         bufferPoint:[(x-rect.left)*c.width/rect.width,(y-rect.top)*c.height/rect.height], text:${dd},size:[c.width,c.height],dpr:devicePixelRatio,
         camera:${field ? "{eye:frame.camera.position.toArray(),aim:frame.orbit.target.toArray()}" : "{eye:frame.camera.eye,aim:frame.camera.aim.orbitTarget}"},
         backend:${field ? "frame.renderer.getContext().constructor.name" : 'document.querySelector("[data-viewport-backend]").textContent'},
-        selections:probe.calls.filter(c=>c.cmd==="set_selection").length};
+        selections:(window.vp11SelectionCalls?.() ?? probe.calls.filter(c=>c.cmd==="set_selection")).length};
     })()`);
     results[name]=r;
     assert.ok(r.client && r.submission && r.at >= 0,name+" missing terrain sample");
@@ -218,7 +237,7 @@ async function replay(cdp, field) {
     if (!field) assert.equal(results[label].metres,report.readings.field[label].metres,label);
   }
   await open("edgeWide");
-  await ev(`document.querySelector('[role="tab"][aria-label="Animation"]').click()`);
+  await ev(`document.querySelector('[data-agent-id="tab-animation"],[role="tab"][aria-label="Animation"]').click()`);
   const far = await ev(field ? "__vp01FieldDiagnostics().runtime.camera.far" : D+".frame.camera.far");
   for (const [label,x,y,expected] of [
     ["exact east edge",6,5,"10 m"], ["east exterior",6.000001,5,"—"],
@@ -441,19 +460,19 @@ async function replay(cdp, field) {
   await wait(field ? `!__vp01FieldDiagnostics().runtime.objects.get("${CUBE_ID}").visible` : `!${S}.visibleIds.includes("${CUBE_ID}")`);
   await move("Bryce hidden cube",pixel,results["Bryce visible cube"].text);
   assert.deepEqual(results["Bryce hidden cube"].size,[794,727]);
-  await ev(`document.querySelector('button[title^="Material preview"]').click()`);
+  await ev(`document.querySelector('[data-agent-id="mode.material"],button[title^="Material preview"]').click()`);
   await wait(field ? `document.querySelector('button[title^="Material preview"]').classList.contains("is-active")` : D+'.frame.settings.mode==="material" && !!'+S+'?.terrain');
   await ev(raf);
   await move("Bryce Material",pixel,results["Bryce visible cube"].text);
   if (!field) {
-    await ev(`document.querySelector('button[title^="Solid mode"]').click()`);
+    await ev(`document.querySelector('[data-agent-id="mode.solid"],button[title^="Solid mode"]').click()`);
     await wait(D+'.frame.settings.mode==="solid" && !!'+S+'?.terrain');
     await toggle(CUBE_ID); await wait(`${S}.visibleIds.includes("${CUBE_ID}")`);
     await cdp.click(pixel);
     await wait(`${D}.lastPick?.hit?.id === "${CUBE_ID}"`);
     await wait(`(async()=>(await __TAURI_INTERNALS__.invoke("project_state")).project.selection[0]==="${CUBE_ID}")()`);
     report.selection = await ev(`(async()=>({pixel:${D}.lastPick.pixel, uuid:(await __TAURI_INTERNALS__.invoke("project_state")).project.selection,
-      calls:probe.calls.filter(c=>c.cmd==="set_selection").map(c=>c.args.ids)}))()`);
+      calls:(window.vp11SelectionCalls?.() ?? probe.calls.filter(c=>c.cmd==="set_selection")).map(c=>c.args.ids)}))()`);
     assert.deepEqual(report.selection.uuid,[CUBE_ID]);
     assert.deepEqual(report.selection.calls,[[CUBE_ID]]);
     assert.deepEqual(report.selection.pixel,[398,346]);
@@ -461,20 +480,29 @@ async function replay(cdp, field) {
     await open("identity");
     report.stationaryWheel = {webgpu: await checkWheel(cdp,until,true)};
     report.sidebar = {webgpu: await checkSidebar(cdp,true)};
+    if (entry) {
+      await cdp.send("Emulation.setDeviceMetricsOverride",{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+      viewportHeight = 794;
+      await open("identity");
+      await checkHybridOrbit(cdp, true);
+    }
   }
 }
 
-async function checkHybridOrbit(cdp) {
+async function checkHybridOrbit(cdp, packaged = false) {
   const ev = expr=>cdp.evaluate(expr);
-  await ev(`__TAURI_INTERNALS__.invoke("open_project",{path:${json(projects.identity.path)}})`);
-  await cdp.send("Page.reload",{ignoreCache:true});
-  await until(cdp,'!!window.forge3dViewportDiagnostics?.().runtime?.orbit.enabled && !!'+S+'?.terrain');
-  await ev(`document.querySelector('.recovery button[aria-label="Dismiss"]')?.click(); (${observeSamples})(false);(${instrument})();`);
-  const [x,y] = await ev(`(r=>[r.x+r.width/2,r.y+r.height/2])(${D}.runtime.renderer.domElement.getBoundingClientRect())`);
+  if (!packaged) {
+    await ev(`__TAURI_INTERNALS__.invoke("open_project",{path:${json(projects.identity.path)}})`);
+    await cdp.send("Page.reload",{ignoreCache:true});
+    await until(cdp,'!!window.forge3dViewportDiagnostics?.().runtime?.orbit.enabled && !!'+S+'?.terrain');
+    await ev(`document.querySelector('.recovery button[aria-label="Dismiss"]')?.click(); (${observeSamples})(false);(${instrument})();`);
+  }
+  const host=packaged ? 'document.querySelector(".viewport")' : D+".runtime.renderer.domElement";
+  const [x,y] = await ev(`(r=>[r.x+r.width/2,r.y+r.height/2])(${host}.getBoundingClientRect())`);
   await cdp.send("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:2});
   await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x,y,id:1}]});
   await cdp.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:x+8,y,id:1}]});
-  const captured = await ev(D+".runtime.renderer.domElement.hasPointerCapture(probe.pointer)");
+  const captured = await ev(host+".hasPointerCapture(probe.pointer)");
   assert.equal(captured,true);
   const pen = ()=>cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",x,y,pointerType:"pen"});
   const before = await ev("hoverSamples.length");
@@ -487,6 +515,16 @@ async function checkHybridOrbit(cdp) {
   report.hybridOrbit = {captured,held,resumed:await ev("hoverSamples.at(-1)"),events:await ev("probe.trace")};
   await cdp.send("Emulation.setTouchEmulationEnabled",{enabled:false});
   await ev(`[...document.querySelectorAll(".menu__button")].find(b=>b.textContent.trim()==="View").click()`);
+  if (packaged) {
+    const item=`[...document.querySelectorAll('[role="menuitemradio"]')].find(b=>b.textContent.trim()==="Compatibility editor")`;
+    await until(cdp,`!!(${item})`);
+    await ev(`(${item}).click()`);
+    await until(cdp,`document.querySelector("[data-viewport-backend]").textContent.includes("compatibility editor") &&
+      JSON.stringify(releaseViewport().live.map(owner=>owner.type)) === '["2d"]'`);
+    report.stationaryWheel.compatibility = await checkWheel(cdp,until,false);
+    report.sidebar.compatibility = await checkSidebar(cdp,false);
+    return;
+  }
   const threeItem=`[...document.querySelectorAll('[role="menuitemradio"]')].find(b=>b.textContent.includes("three.js"))`;
   await until(cdp,`!!(${threeItem})`);
   await ev(`(${threeItem}).click()`);
@@ -496,9 +534,18 @@ async function checkHybridOrbit(cdp) {
 }
 
 try {
-  const field = fieldCheckout(root);
+  const field = fieldCheckout(root,values.field);
+  const fixtureHashes = async () => Object.fromEntries(await Promise.all(Object.entries(projects).map(async ([name,p]) =>
+    [name,sha256(await readFile(p.path))])));
+  report.protectedBefore = await fixtureHashes();
+  report.packaged = values.packaged;
   for (const role of ["field","candidate"]) {
     const isField = role === "field";
+    if (values.packaged) {
+      await releaseCursor({root,field,out,values,report,role}, replay);
+      assert.equal(Object.keys(report.readings[role]).length,67);
+      continue;
+    }
     const port = process.env[isField ? "FORGE3D_STUDIO_REPLAY_FIELD_PORT" : "FORGE3D_STUDIO_REPLAY_PORT"] ?? (isField ? 1432 : 1436);
     const shell = process.env[isField ? "FORGE3D_STUDIO_REPLAY_FIELD_SHELL" : "FORGE3D_STUDIO_REPLAY_SHELL"] ??
       buildShell(isField ? field : root, "vp11-"+role, new URL("http://localhost:"+port));
@@ -506,6 +553,9 @@ try {
     await desktop(config,cdp=>replay(cdp,isField));
     if (!isField) await desktop({...config,role:"editor"},checkHybridOrbit);
   }
+  report.protectedAfter = await fixtureHashes();
+  assert.deepEqual(report.protectedAfter,report.protectedBefore);
+  delete report.currentFixture;
   report.passed=true;
   console.log("VP-11 passed");
 } finally { await writeFile(join(out,"results.json"),json(report,null,2)+"\n"); }

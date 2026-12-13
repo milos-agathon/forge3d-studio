@@ -93,8 +93,8 @@ near("progress never exceeds one", jobProgress(patchJob([sequence], sequence.id,
 check("a queued job can be cancelled", canCancelJob(still));
 check("a running sequence can be cancelled", canCancelJob({ ...sequence, status: "running" }));
 check(
-  "a running still cannot be cancelled mid-frame",
-  !canCancelJob({ ...still, status: "running" }),
+  "a running still accepts scoped cancellation until final publication",
+  canCancelJob({ ...still, status: "running" }),
 );
 check("a done job has nothing to cancel", !canCancelJob({ ...sequence, status: "done" }));
 check("a failed job has nothing to cancel", !canCancelJob({ ...sequence, status: "failed" }));

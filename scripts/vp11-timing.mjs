@@ -77,7 +77,12 @@ export async function checkTiming({cdp,ev,wait,raf,report,file,pixel,toggle}) {
       const gen=await ev(D+".frame.projectGeneration");
       await ev(`probe.path=${JSON.stringify(file)};[...document.querySelectorAll(".menu__button")].find(b=>b.textContent==="File").click()`);
       await ev('[...document.querySelectorAll(\'[role="menuitem"]\')].find(b=>b.textContent.includes("Open…")).click()');
-      await wait(D+".frame.projectGeneration > "+gen);
+      await wait(`(() => {
+        const discard = [...document.querySelectorAll('dialog button, [role="alertdialog"] button, [role="dialog"] button')]
+          .find(button => button.textContent.trim() === "Discard");
+        if (discard) discard.click();
+        return ${D}.frame.projectGeneration > ${gen};
+      })()`);
     } else if (kind==="capture") {
       const handle=await ev('((r)=>[r.x+r.width/2,r.y+r.height/2])(document.querySelector(".world-x-grip").getBoundingClientRect())');
       await cdp.send("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",buttons:1,x:handle[0],y:handle[1],clickCount:1});
@@ -115,7 +120,7 @@ export async function checkTiming({cdp,ev,wait,raf,report,file,pixel,toggle}) {
     await toggle(CUBE_ID); await wait(`${S}.visibleIds.includes("${CUBE_ID}")`);
     await sequence("leave"); await sequence("hide");
     await toggle(TERRAIN_ID); await wait(`!!${S}?.terrain`);
-    await ev(`document.querySelector('button[title^="Move (G)"]').click();document.querySelector('button[title^="World-aligned"]').click()`);
+    await ev(`document.querySelector('[data-agent-id="tool.move"],button[title^="Move (G)"]').click();document.querySelector('[data-agent-id="axes.world"],button[title^="World-aligned"]').click()`);
     await wait(`!!${D}.terrainViewport.displayedObject(${D}.frame,"${CUBE_ID}") && document.querySelector(".world-x-grip").getBoundingClientRect().width>0`);
     await ev(raf); await sequence("capture");
     await sequence("project");

@@ -16,7 +16,7 @@ export function RecoveryBanner({
   dismissed: boolean;
   onDismiss: () => void;
 }) {
-  const { recovery, actions } = useSession();
+  const { recovery, actions, busy } = useSession();
 
   if (recovery.length === 0 || dismissed) return null;
 
@@ -27,7 +27,8 @@ export function RecoveryBanner({
   return (
     <div className="recovery" role="status">
       <RestoreIcon size={16} />
-      <div className="recovery__text">
+      <div className="recovery__text" tabIndex={0} data-agent-id="recovery.details"
+        role="region" aria-label="Recovery details">
         <strong>Unsaved work found</strong>
         <span>
           {origin} · {newest.projectName} · {newest.objectCount} objects · {when}
@@ -35,23 +36,27 @@ export function RecoveryBanner({
       </div>
       <div className="recovery__actions">
         <button
+          data-agent-id={`recovery.${newest.id}.restore`}
           type="button"
           className="button button--primary button--small"
-          onClick={() => {
-            onDismiss();
-            void actions.restoreRecovery(newest.id);
+          disabled={busy}
+          onClick={async () => {
+            if (await actions.restoreRecovery(newest.id)) onDismiss();
           }}
         >
           Restore
         </button>
         <button
+          data-agent-id={`recovery.${newest.id}.discard`}
           type="button"
           className="button button--small"
+          disabled={busy}
           onClick={() => void actions.discardRecovery(newest.id)}
         >
           Discard
         </button>
         <button
+          data-agent-id={`recovery.${newest.id}.dismiss`}
           type="button"
           className="icon-button"
           aria-label="Dismiss"

@@ -89,7 +89,7 @@ export function createCommandHarness(runtime, permittedCommands) {
     help() {
       return {
         version: VERSION,
-        commands: registry.filter(item => allowed.has(item.id)).map(({ id, syntax, effect }) => ({ id, syntax, effect })),
+        commands: registry.filter(item => allowed.has(item.capability)).map(({ parse, ...spec }) => spec),
       };
     },
     async exec(request) {
@@ -99,6 +99,14 @@ export function createCommandHarness(runtime, permittedCommands) {
       }
       const atomic = request.atomic ?? false;
       const steps = parsePipeline(request.text, atomic, allowed);
+      // This in-process harness has no file-grant broker. A verb allowlist
+      // must never double as authority to read or write a caller's paths.
+      for (const [index, step] of steps.entries()) {
+        if (["open","save","render","import","relink","dataset"].includes(step.id) ||
+            (step.id === "layer" && "path" in step.value)) {
+          throw new CommandFailure("permission_denied", "This operation requires a scoped file grant in Studio.", index);
+        }
+      }
       const { session } = await runtime.read();
       let dirty = !!session?.dirty;
       for (const [index, step] of steps.entries()) {

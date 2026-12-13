@@ -20,7 +20,8 @@ param(
   [string]$FaultVolume,
   [string]$EnginePython,
   [string]$WheelRoot,
-  [string]$MissingCurlReceipt
+  [string]$MissingCurlReceipt,
+  [switch]$ConnectForBootstrap
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +35,7 @@ if ("$($machine.Manufacturer) $($machine.Model)" -notmatch 'Virtual|VMware|Virtu
 $identity = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator rights are required in the guest.' }
 if ([string]::IsNullOrWhiteSpace($SnapshotId)) { throw 'Identify the restored guest snapshot.' }
+if ($ConnectForBootstrap -and $Scenario -ne 'online-standard') { throw 'Connect at setup is only for online Standard.' }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 # An expired evaluation guest shuts itself down after an hour of uptime. The
 # lifecycle lane checkpoints each completed step and resumes after a restart.
@@ -186,6 +188,32 @@ public static class PhaseEInstallerDialog {
   }
   throw 'The Standard installer WebView2 error was never observed in its window.'
 }
+function Wait-EdgeMaintenance {
+  # On a newly networked VM the existing browser can start an update at logon.
+  # Starting WebView2 while Edge owns the installer causes 0x80040712. Never
+  # stop Microsoft's services or mask a failed installer with an implicit retry.
+  $log = Join-Path $OutDir 'online-maintenance.jsonl'
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $edgeLog = Join-Path $env:ProgramData 'Microsoft\EdgeUpdate\Log\MicrosoftEdgeUpdate.log'
+  $quiet = 0
+  $stamp = $null
+  do {
+    $running = @(Get-CimInstance Win32_Process -Filter "Name='MicrosoftEdgeUpdate.exe' OR Name='setup.exe' OR Name='msedge_installer.exe'" |
+      Where-Object { $_.Name -ne 'MicrosoftEdgeUpdate.exe' -or
+        $_.CommandLine -match '(?i)\s/(install|update|ua|handoff|uninstall|update3web|recover)(?:\s|$)' })
+    $current = if (Test-Path -LiteralPath $edgeLog) { (Get-Item -LiteralPath $edgeLog).LastWriteTimeUtc.Ticks } else { 0 }
+    if ($running.Count -or $current -ne $stamp) { $quiet = $clock.Elapsed.TotalSeconds }
+    $stamp = $current
+    $idle = $clock.Elapsed.TotalSeconds - $quiet
+    $ready = $clock.Elapsed.TotalSeconds -ge 90 -and $idle -ge 30 -and !$running.Count
+    [ordered]@{utc=[DateTime]::UtcNow.ToString('o'); elapsed=$clock.Elapsed.TotalSeconds; idle=$idle
+      installers=@($running | ForEach-Object { $_.Name }); logStamp=$stamp; ready=$ready} |
+      ConvertTo-Json -Compress | Add-Content -LiteralPath $log -Encoding UTF8
+    if ($ready) { return }
+    Start-Sleep -Seconds 5
+  } while ($clock.Elapsed.TotalMinutes -lt 12)
+  throw 'Existing Microsoft maintenance did not finish in time for a clean bootstrap.'
+}
 function Start-Setup([string]$Installer, [string]$Label, [switch]$ExpectFailure, [switch]$Previous) {
   $started = Get-Date
   $message = $null
@@ -299,6 +327,14 @@ try {
       $receipts.isolatedRoute = $canaryRoute | Select-Object InterfaceIndex, DestinationPrefix, NextHop
     }
   }
+  if ($Scenario -eq 'online-standard') {
+    if ($ConnectForBootstrap) {
+      # On some fresh Windows images maintenance installs WebView2 on the first networked boot.
+      # Start with the VM cable unplugged. A separate controller connects it inside the trace.
+      if (@(Get-NetAdapter | Where-Object Status -eq 'Up').Count) { throw 'Start with the virtual cable disconnected.' }
+      if (Get-WebView2) { throw 'WebView2 already present before connecting the network.' }
+    } else { Wait-EdgeMaintenance }
+  }
   & auditpol /set '/subcategory:Filtering Platform Connection' /success:enable /failure:enable *> (Join-Path $OutDir 'network-audit.log')
   if ($LASTEXITCODE) { throw 'Could not enable guest connection auditing.' }
   $captureExit = Invoke-LoggedNative 'pktmon' (Join-Path $OutDir 'network-start.log') @(
@@ -308,6 +344,25 @@ try {
   $trace = $true
   # Connection auditing spans every boot of a resumed lane.
   $start = if ($resume) { [DateTime]::Parse([string]$state.startUtc, $null, [Globalization.DateTimeStyles]::RoundtripKind) } else { Get-Date }
+  if ($ConnectForBootstrap) {
+    $connection = [ordered]@{ readyUtc = [DateTime]::UtcNow.ToString('o'); webView2 = Get-WebView2 }
+    if ($connection.webView2) { throw 'WebView2 was installed before network activation.' }
+    $connection | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir 'online-connect.json') -Encoding UTF8
+    $connectionWait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      Start-Sleep -Seconds 1
+      $connected = @(Get-NetAdapter | Where-Object Status -eq 'Up')
+      if ($connected.Count) {
+        $resolved = @(Resolve-DnsName 'go.microsoft.com' -Type A -DnsOnly -QuickTimeout -ErrorAction SilentlyContinue |
+          Where-Object Type -eq A | Select-Object -ExpandProperty IPAddress)
+        if ($resolved.Count) { break }
+      }
+      if ($connectionWait.Elapsed.TotalMinutes -ge 5) { throw 'The clean guest never connected for bootstrap.' }
+    } while ($true)
+    $connection.connectedUtc = [DateTime]::UtcNow.ToString('o')
+    $connection.addresses = $resolved
+    $receipts.onlineConnection = $connection
+  }
   if ($isolated) {
     # Keep both the actual bootstrap endpoint check and the independent
     # documentation-address canary inside the audited capture.

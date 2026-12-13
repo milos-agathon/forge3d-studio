@@ -1,0 +1,1196 @@
+{
+  "schema": 1,
+  "description": "F01 disposition register. Every inherited roadmap ID except F01 itself. Evidence paths are relative to named roots supplied with --root. Hashes bind each file to its registered bytes.",
+  "candidate": {
+    "sourceFingerprint": "3682fc8c2db77389406130e966bd8088bb984a70d6e3f46f2ec419e6aabe6ec7",
+    "shellSha256": "ef3ebf148cbef1f8a7f416814af83b2fb29a92f1f0e158709ba38ca59cd96e01",
+    "installers": {
+      "Standard": "95eb3f69394bff50d2093c86d9f085629ad9b14a6a8cd9bf62c5da7bfabe9aea",
+      "Offline": "ad2a58e62ef127c6da6f7dac60f8b83c6869115379d55c4f36f050060547461f"
+    },
+    "engineWheelSha256": "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b",
+    "engineWheel": "forge3d-1.53.1-cp310-abi3-win_amd64.whl (C07 candidate, upstream 3990b31613bfdfa582ec42f2208931b2f141e7c8)",
+    "runtime": "935016795f3e6908e75acbc2040a01e2e4cdb494a57c42f63a0d6eedb2372256",
+    "runtimeDescription": "Qualification desktop interpreter (SHA-256 of the archived interpreter set)",
+    "host": "NVIDIA GeForce RTX 3070",
+    "hostDescription": "RTX reference host; clean-guest lanes ran on Windows 10 LTSC x64 snapshots"
+  },
+  "evidenceCandidates": {
+    "phase-e-current": {
+      "sourceFingerprint": "3682fc8c2db77389406130e966bd8088bb984a70d6e3f46f2ec419e6aabe6ec7",
+      "shellSha256": "ef3ebf148cbef1f8a7f416814af83b2fb29a92f1f0e158709ba38ca59cd96e01",
+      "engineWheelSha256": "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b",
+      "runtime": "935016795f3e6908e75acbc2040a01e2e4cdb494a57c42f63a0d6eedb2372256",
+      "host": "NVIDIA GeForce RTX 3070",
+      "attestedBy": [
+        {
+          "root": "phase-e",
+          "path": "PHASE_E_CURRENT_LEDGER.json",
+          "sha256": "9ba5ed4b9628ace74a95dcfe44d34d27c6665d83717a7bb81d3337d9fd2ee125",
+          "fields": {
+            "sourceFingerprint": "/sourceFingerprint",
+            "shellSha256": "/shellSha256",
+            "passed": "/passed"
+          },
+          "expect": {
+            "passed": true
+          }
+        },
+        {
+          "root": "phase-e",
+          "path": "E03-final-revalidation.json",
+          "sha256": "c05a2fcaec24a5604484c80787e84d7514c11f0f5bb08cf23a4fa775c8c365fc",
+          "fields": {
+            "engineWheelSha256": "/candidateWheelSha256",
+            "shellSha256": "/packagedShellSha256"
+          }
+        },
+        {
+          "root": "phase-e",
+          "path": "ssd-desktop-python.json",
+          "sha256": "4f634f0f0275bafd2b6fdefa46bf332d3677b2408a51f1532f699b80aeb88157",
+          "fields": {
+            "runtime": "/sha256"
+          }
+        },
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "fields": {
+            "host": "/capturedNativeAdapter",
+            "shellSha256": "/shellSha256"
+          }
+        }
+      ]
+    },
+    "phase-b-20261208": {
+      "historical": true,
+      "shellSha256": "c17b79973830c72a15b06d7590e1a688efc1dfdfe11a5fb4fa57528ed91a1525",
+      "attestedBy": [
+        {
+          "root": "phase-b",
+          "path": "execution-ledger.json",
+          "sha256": "43d7498e55a7afd1c561cef401f5f5a42cd0d0eb8b3c72e899db4bc112f40490",
+          "fields": {
+            "shellSha256": "/shellExeSha256"
+          }
+        }
+      ]
+    },
+    "phase-d-20261208": {
+      "historical": true,
+      "shellSha256": "eabaf988355f05ed65217b9228ca7178147fe0c00065eff7843ef62269801fe1",
+      "attestedBy": [
+        {
+          "root": "phase-d",
+          "path": "summary.json",
+          "sha256": "f0a62f62d127873ca0ab3769061007e172358230ea5cae3572dc4056e184365a",
+          "fields": {
+            "shellSha256": "/finalShellSha256"
+          }
+        }
+      ]
+    }
+  },
+  "rows": {
+    "A01": {
+      "scope": "joint",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "missing-evidence",
+          "detail": "The Phase A run run-20261208-v3 named in PR #36 is not retained on this host. Restore its archive and register evidence-ledger.json before promotion."
+        }
+      ],
+      "note": "Frozen baseline. Its evidence describes the control, not the candidate, once restored."
+    },
+    "A02": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "missing-evidence",
+          "detail": "The Phase A run run-20261208-v3 named in PR #36 is not retained on this host. Restore its archive and register evidence-ledger.json before promotion."
+        }
+      ],
+      "note": "Frozen baseline. Its evidence describes the control, not the candidate, once restored."
+    },
+    "A03": {
+      "scope": "joint",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "missing-evidence",
+          "detail": "The Phase A run run-20261208-v3 named in PR #36 is not retained on this host. Restore its archive and register evidence-ledger.json before promotion."
+        }
+      ],
+      "note": "Frozen baseline. Its evidence describes the control, not the candidate, once restored."
+    },
+    "A04": {
+      "scope": "joint",
+      "disposition": "satisfied",
+      "probes": ["a04-contract-readers"],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Rust and Python renderer-contract conformance suites passed on the candidate source"
+        }
+      ]
+    },
+    "B01": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_b_safeguards.py, and the shell matrix passed under both supported wheels"
+        },
+        {
+          "root": "phase-b",
+          "path": "execution-ledger.json",
+          "sha256": "43d7498e55a7afd1c561cef401f5f5a42cd0d0eb8b3c72e899db4bc112f40490",
+          "candidate": "phase-b-20261208",
+          "claim": "Original B01 live lanes on the Phase B debug shell"
+        }
+      ]
+    },
+    "B02": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_b_safeguards.py, and the shell matrix passed under both supported wheels"
+        },
+        {
+          "root": "phase-b",
+          "path": "execution-ledger.json",
+          "sha256": "43d7498e55a7afd1c561cef401f5f5a42cd0d0eb8b3c72e899db4bc112f40490",
+          "candidate": "phase-b-20261208",
+          "claim": "Original B02 live lanes on the Phase B debug shell"
+        }
+      ]
+    },
+    "B03": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_b_safeguards.py, and the shell matrix passed under both supported wheels"
+        },
+        {
+          "root": "phase-b",
+          "path": "execution-ledger.json",
+          "sha256": "43d7498e55a7afd1c561cef401f5f5a42cd0d0eb8b3c72e899db4bc112f40490",
+          "candidate": "phase-b-20261208",
+          "claim": "Original B03 live lanes on the Phase B debug shell"
+        }
+      ]
+    },
+    "B04": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_b_safeguards.py, and the shell matrix passed under both supported wheels"
+        },
+        {
+          "root": "phase-b",
+          "path": "execution-ledger.json",
+          "sha256": "43d7498e55a7afd1c561cef401f5f5a42cd0d0eb8b3c72e899db4bc112f40490",
+          "candidate": "phase-b-20261208",
+          "claim": "Original B04 live lanes on the Phase B debug shell"
+        }
+      ]
+    },
+    "B05": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_b_safeguards.py, and the shell matrix passed under both supported wheels"
+        },
+        {
+          "root": "phase-b",
+          "path": "execution-ledger.json",
+          "sha256": "43d7498e55a7afd1c561cef401f5f5a42cd0d0eb8b3c72e899db4bc112f40490",
+          "candidate": "phase-b-20261208",
+          "claim": "Original B05 live lanes on the Phase B debug shell"
+        }
+      ]
+    },
+    "C01": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Recorded upstream revision 3990b316 isolated and its native extension identified"
+        }
+      ]
+    },
+    "C02": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Upstream contracts and the seven named cases passed under C07"
+        }
+      ]
+    },
+    "C03": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Upstream deterministic suite and the shared HDR writer case passed under C07"
+        }
+      ]
+    },
+    "C04": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Upstream contracts and the HDRI sky case passed under C07"
+        }
+      ]
+    },
+    "C05": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Upstream contracts and the IBL-off pixel case passed under C07"
+        }
+      ]
+    },
+    "C06": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "10,000 native frame mutations passed their independent comparisons"
+        }
+      ]
+    },
+    "C07": {
+      "scope": "engine",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "C07 wheel digest verified with the complete Studio suite, shell matrix and upstream regression"
+        },
+        {
+          "root": "phase-e",
+          "path": "E03-final-revalidation.json",
+          "sha256": "c05a2fcaec24a5604484c80787e84d7514c11f0f5bb08cf23a4fa775c8c365fc",
+          "candidate": "phase-e-current",
+          "claim": "Packaged parity ran against the same C07 wheel digest"
+        }
+      ],
+      "note": "Promotion of the upstream wheel is a separate F02 decision."
+    },
+    "D01": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_d_integration.py, and live shell cases passed"
+        },
+        {
+          "root": "phase-d",
+          "path": "summary.json",
+          "sha256": "f0a62f62d127873ca0ab3769061007e172358230ea5cae3572dc4056e184365a",
+          "candidate": "phase-d-20261208",
+          "claim": "Original D01 verification on the Phase D shell"
+        }
+      ]
+    },
+    "D02": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_d_integration.py, and live shell cases passed"
+        },
+        {
+          "root": "phase-d",
+          "path": "summary.json",
+          "sha256": "f0a62f62d127873ca0ab3769061007e172358230ea5cae3572dc4056e184365a",
+          "candidate": "phase-d-20261208",
+          "claim": "Original D02 verification on the Phase D shell"
+        }
+      ]
+    },
+    "D03": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_d_integration.py, and live shell cases passed"
+        },
+        {
+          "root": "phase-d",
+          "path": "summary.json",
+          "sha256": "f0a62f62d127873ca0ab3769061007e172358230ea5cae3572dc4056e184365a",
+          "candidate": "phase-d-20261208",
+          "claim": "Original D03 verification on the Phase D shell"
+        }
+      ]
+    },
+    "D04": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Complete Studio Python suite, including tests/test_phase_d_integration.py, and live shell cases passed"
+        },
+        {
+          "root": "phase-d",
+          "path": "summary.json",
+          "sha256": "f0a62f62d127873ca0ab3769061007e172358230ea5cae3572dc4056e184365a",
+          "candidate": "phase-d-20261208",
+          "claim": "Original D04 verification on the Phase D shell"
+        }
+      ]
+    },
+    "E01": {
+      "scope": "joint",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Combined E01 receipt"
+        },
+        {
+          "root": "phase-e",
+          "path": "e01-current-shell-accepted.json",
+          "sha256": "049f4e8a9f65c4a894fd4e6458d61722402e68297cdcaabb54f78cdde05c0e26",
+          "candidate": "phase-e-current",
+          "claim": "Shell matrix per wheel"
+        }
+      ]
+    },
+    "E02": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/revalidated-summary.json",
+          "sha256": "225c2711b665382099d5354a64b6cbb11901dab54b5730dff236bd23d90dc9f7",
+          "candidate": "phase-e-current",
+          "claim": "Current E02 receipt"
+        },
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/payload-verification.json",
+          "sha256": "1edda101755a259a0a9b06e2f3bd2b113d5547276315e28571f9944f63be82f9",
+          "candidate": "phase-e-current",
+          "claim": "Extracted payloads of both installers"
+        }
+      ]
+    },
+    "E03": {
+      "scope": "joint",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E03-final-revalidation.json",
+          "sha256": "c05a2fcaec24a5604484c80787e84d7514c11f0f5bb08cf23a4fa775c8c365fc",
+          "candidate": "phase-e-current",
+          "claim": "Final E03 receipt with 64 viewport pairs and VP procedures"
+        }
+      ]
+    },
+    "E04": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E04-final/e04-summary.json",
+          "sha256": "de02fa81fee1e6ac621d263f1f1125df7c6d5ed68d58e73ea73086c35fa4db8a",
+          "candidate": "phase-e-current",
+          "claim": "All six clean-guest scenarios on the exact shell"
+        }
+      ]
+    },
+    "E05": {
+      "scope": "joint",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "candidate": "phase-e-current",
+          "claim": "Reference-host performance and accessibility"
+        },
+        {
+          "root": "phase-e",
+          "path": "reader-installer-webview-guard-after-restart/narrator-receipt.json",
+          "sha256": "163b1ebfe2d20e529a0745e6269febecf21c237fdde2d4c20f03ebaaf91c4698",
+          "candidate": "phase-e-current",
+          "claim": "NVDA transcript on the exact shell"
+        }
+      ],
+      "withheldClaims": [
+        {
+          "id": "other-hardware",
+          "reason": "Release qualification is limited to the reference configuration"
+        },
+        {
+          "id": "improvement",
+          "reason": "Historical performance baseline required"
+        }
+      ]
+    },
+    "F02": {
+      "scope": "joint",
+      "disposition": "deferred-f02",
+      "deferred": [
+        "rollback-rehearsal",
+        "final-signatures",
+        "checksum-regeneration",
+        "artifact-identity",
+        "release-authority"
+      ]
+    },
+    "0.1": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "missing-evidence",
+          "detail": "The Phase A run run-20261208-v3 named in PR #36 is not retained on this host. Restore its archive and register evidence-ledger.json before promotion. Original pre-Rev 3 inputs and matched traces are irrecoverable."
+        }
+      ]
+    },
+    "0.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Complete history coverage remains."
+        }
+      ]
+    },
+    "0.3": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "probes": [
+        "rev3-0.3-session-sequencing"
+      ]
+    },
+    "0.4": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Full UI route matrix and recovery races remain."
+        }
+      ]
+    },
+    "1.1": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Full registry metadata remains."
+        }
+      ]
+    },
+    "1.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'new, open, save, close, five terrain IDs and Empty' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "1.3": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'preset, sun, zscale, mode, exposure, size, shadows, fog, water, clouds' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "1.4": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'cam, tab, perf, undo, redo, render and hibernate' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "1.5": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Confirmation and packaged replay coverage remain."
+        }
+      ]
+    },
+    "1.6": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Terminal and race matrix remain."
+        }
+      ]
+    },
+    "1.7": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Packaged Save As replay and the parent-swap and volume matrix remain."
+        }
+      ]
+    },
+    "1.8": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Full disk, volume and cancellation matrix remains."
+        }
+      ]
+    },
+    "1.9": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Packaged format and undo cases remain."
+        }
+      ]
+    },
+    "1.10": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Packaged stale, malformed and persisted-reference matrix remains."
+        }
+      ]
+    },
+    "1.11": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Render parity and round trips per layer remain."
+        }
+      ]
+    },
+    "1.12": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Full operation matrix remains."
+        }
+      ]
+    },
+    "1.13": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Packaged equivalence and undo cases remain."
+        }
+      ]
+    },
+    "1.14": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Running-still cancellation and the full ownership matrix remain."
+        }
+      ]
+    },
+    "2.1": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Installed and real IME checks remain."
+        }
+      ]
+    },
+    "2.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "The complete selection persistence and Map fallback cases remain."
+        }
+      ]
+    },
+    "2.3": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'semantic identifiers and hints exist on some controls' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "2.4": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'shared orbit, snap, fit and zoom and a Swiss smoke test' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "2.5": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "probes": [
+        "rev3-2.5-bounded-adapter"
+      ]
+    },
+    "2.6": {
+      "scope": "studio",
+      "disposition": "conditional-off",
+      "probes": [
+        "rev3-2.6-external-execution-off"
+      ],
+      "note": "Enabling external execution needs its own secure-transport gate and tests."
+    },
+    "3.1": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "probes": [
+        "rev3-3.1-profile-persistence"
+      ]
+    },
+    "3.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'budgets and tier controls' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "3.3": {
+      "scope": "studio",
+      "disposition": "conditional-off",
+      "probes": [
+        "rev3-3.3-auto-tier-held"
+      ],
+      "note": "Auto stays at High until real-hardware approval."
+    },
+    "3.4": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'Zero-size or invalid surfaces now suspend both physical dimensions and invalid display DPR falls back to one. Targeted viewport tests pass. Check frame freshness during DPR changes in the same window.' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "candidate": "phase-e-current",
+          "claim": "Picking checked at all 12 size and scale combinations in one window"
+        }
+      ]
+    },
+    "3.5": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position '384 MiB estimate with 64 MiB fixed reserve, four mipmapped drapes and two generations at 124 bytes/pixel' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "3.6": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'lower grid ladder and drape limits' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "3.7": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'compatibility motion sizing and settling' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "3.8": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'UI timer, native epoch, reservations and leases' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "3.9": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'bridge and Python cache policy' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "3.10": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Equivalent-interval idle wakeups and recovery replay remain."
+        }
+      ]
+    },
+    "4.1": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'synchronous Canvas 2D presentation' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "4.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'reusable scratch and synthetic parity tests' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "4.3": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E03-final-revalidation.json",
+          "sha256": "c05a2fcaec24a5604484c80787e84d7514c11f0f5bb08cf23a4fa775c8c365fc",
+          "candidate": "phase-e-current",
+          "claim": "VP-35 and VP-36 passed on the exact packaged shell"
+        },
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/payload-verification.json",
+          "sha256": "1edda101755a259a0a9b06e2f3bd2b113d5547276315e28571f9944f63be82f9",
+          "candidate": "phase-e-current",
+          "claim": "Embedded frontend matches the 265 tested files"
+        }
+      ]
+    },
+    "4.4": {
+      "scope": "studio",
+      "disposition": "conditional-off",
+      "probes": [
+        "rev3-4.4-presentation-synchronous"
+      ],
+      "note": "Presentation stays synchronous; the drape mip worker never presents."
+    },
+    "5.1": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Installed taskbar and other native placements still need inspection."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/revalidated-summary.json",
+          "sha256": "225c2711b665382099d5354a64b6cbb11901dab54b5730dff236bd23d90dc9f7",
+          "candidate": "phase-e-current",
+          "claim": "PE icon resources verified in the current installers"
+        }
+      ]
+    },
+    "5.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Full hover, disabled, warning, viewport and installed checks remain."
+        }
+      ]
+    },
+    "5.3": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Windows display, large text and all mounted states still need coverage."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "candidate": "phase-e-current",
+          "claim": "Layout passed all 12 size and scale combinations"
+        }
+      ]
+    },
+    "5.4": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Recorded position 'launch screen, six choices, guarded dialog and runtime status' covers part of the definition of done; the rest has no evidence on this candidate"
+        }
+      ]
+    },
+    "6.1": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "e01-current-accepted.json",
+          "sha256": "668c16279fb7fdb000a87223b112e4b7b26fc838262a91a3ef677a3193e9c3cf",
+          "candidate": "phase-e-current",
+          "claim": "Full registered inventory: frontend, Rust core, Python per wheel, shell unit and live, upstream with recorded skips and 10,000-mutation stress"
+        }
+      ]
+    },
+    "6.2": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "The complete failure and supported-route matrix remains."
+        }
+      ]
+    },
+    "6.3": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Reader and keyboard-only runs cover the extracted Offline shell only. Both installed editions and the save, export and reopen tasks remain."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "candidate": "phase-e-current",
+          "claim": "Keyboard recovery, UI Automation and sizes on the exact Offline shell"
+        },
+        {
+          "root": "phase-e",
+          "path": "reader-installer-webview-guard-after-restart/narrator-receipt.json",
+          "sha256": "163b1ebfe2d20e529a0745e6269febecf21c237fdde2d4c20f03ebaaf91c4698",
+          "candidate": "phase-e-current",
+          "claim": "NVDA transcript"
+        }
+      ]
+    },
+    "6.4": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "No current verdicts for VP-11 and VP-34."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E03-final-revalidation.json",
+          "sha256": "c05a2fcaec24a5604484c80787e84d7514c11f0f5bb08cf23a4fa775c8c365fc",
+          "candidate": "phase-e-current",
+          "claim": "VP-18, 29, 30, 31, 32, 33, 35 and 36 passed on the exact shell"
+        }
+      ]
+    },
+    "6.5": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Forced loss during resize with replay after retry in each supported mode."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "candidate": "phase-e-current",
+          "claim": "DPR transitions in the same window"
+        }
+      ],
+      "withheldClaims": [
+        {
+          "id": "other-hardware",
+          "reason": "Release qualification is limited to the reference configuration"
+        }
+      ]
+    },
+    "6.6": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Low-sun banding comparison against the frozen control."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E03-final-revalidation.json",
+          "sha256": "c05a2fcaec24a5604484c80787e84d7514c11f0f5bb08cf23a4fa775c8c365fc",
+          "candidate": "phase-e-current",
+          "claim": "A/B/C, Swiss and Bryce compared across renderers and profiles"
+        }
+      ]
+    },
+    "6.7": {
+      "scope": "studio",
+      "disposition": "blocked",
+      "blockers": [
+        {
+          "kind": "open-work",
+          "detail": "Latency attribution by parsing, IPC, commit, visible frame, queue admission and export completion."
+        },
+        {
+          "kind": "missing-evidence",
+          "detail": "Matched historical baseline is unavailable, so improvement claims are withheld."
+        }
+      ],
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E05-installer-webview-guard/revalidated-summary.json",
+          "sha256": "c01e9ad7bdf2775ad4d8fbf63861f4adf0371b41c25915f3ecbb93d114a53793",
+          "candidate": "phase-e-current",
+          "claim": "Frame, command and memory measurements on the reference host"
+        }
+      ]
+    },
+    "6.8": {
+      "scope": "studio",
+      "disposition": "deferred-f02",
+      "deferred": [
+        "rollback-rehearsal",
+        "release-authority",
+        "artifact-identity"
+      ],
+      "note": "Only whole-app rollback is claimed. No independent UI rollback build exists."
+    },
+    "W.1": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/payload-verification.json",
+          "sha256": "1edda101755a259a0a9b06e2f3bd2b113d5547276315e28571f9944f63be82f9",
+          "candidate": "phase-e-current",
+          "claim": "Both installers carry the same shell byte for byte; Offline carries all eight pinned files"
+        }
+      ]
+    },
+    "W.2": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/desktop/e02-desktop-summary.json",
+          "sha256": "c03b77660c8c637fe1ad283cd96809460ee61bb627e02e7feaa83be7386c4f43",
+          "candidate": "phase-e-current",
+          "claim": "Extracted apps passed fresh starter download, corrupt-transfer rejection and cached restart"
+        },
+        {
+          "root": "phase-e",
+          "path": "E04-final/e04-summary.json",
+          "sha256": "de02fa81fee1e6ac621d263f1f1125df7c6d5ed68d58e73ea73086c35fa4db8a",
+          "candidate": "phase-e-current",
+          "claim": "Isolated Offline opened all five starters; missing-curl retry fetched exactly 15,096,542 bytes"
+        }
+      ]
+    },
+    "W.3": {
+      "scope": "studio",
+      "disposition": "satisfied",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E04-final/e04-summary.json",
+          "sha256": "de02fa81fee1e6ac621d263f1f1125df7c6d5ed68d58e73ea73086c35fa4db8a",
+          "candidate": "phase-e-current",
+          "claim": "Installed lifecycle, faults and edition switches on the exact shell"
+        },
+        {
+          "root": "phase-e",
+          "path": "E04-final/receipts/lifecycle/vm-receipt.json",
+          "sha256": "e9297338544d65617b68cca16fcf63306e7892264188f5100b7f91ef84d552d9",
+          "candidate": "phase-e-current",
+          "claim": "Lifecycle guest reopened the same autosave and fixture hashes after each transition"
+        }
+      ]
+    },
+    "W.4": {
+      "scope": "studio",
+      "disposition": "deferred-f02",
+      "evidence": [
+        {
+          "root": "phase-e",
+          "path": "E04-final/e04-summary.json",
+          "sha256": "de02fa81fee1e6ac621d263f1f1125df7c6d5ed68d58e73ea73086c35fa4db8a",
+          "candidate": "phase-e-current",
+          "claim": "Clean guests with and without WebView2, lifecycle incl. upgrade and rollback"
+        },
+        {
+          "root": "phase-e",
+          "path": "E02-installer-webview-guard/revalidated-summary.json",
+          "sha256": "225c2711b665382099d5354a64b6cbb11901dab54b5730dff236bd23d90dc9f7",
+          "candidate": "phase-e-current",
+          "claim": "Missing-engine guidance and engine checks in both editions"
+        }
+      ],
+      "deferred": [
+        "final-signatures",
+        "checksum-regeneration",
+        "release-authority"
+      ]
+    }
+  }
+}

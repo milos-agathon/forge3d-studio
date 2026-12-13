@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFile
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256File as digest, snapshotPackagingSources, verifyEmbeddedFrontend } from "./package-windows-inputs.mjs";
-import { guardWebView2Install } from "./package-windows-nsis.mjs";
+import { guardWebView2Install, useEnglishSetupChoice } from "./package-windows-nsis.mjs";
 
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const mode = process.argv[2] ?? "both";
@@ -156,6 +156,7 @@ for (const variant of mode === "both" ? ["Offline","Standard"] : [mode === "offl
   const mainSource = /^!define MAINBINARYSRCPATH (.*)$/m;
   if (mainSource.exec(script)?.[1] !== nsisPath(shell)) throw new Error("Unexpected NSIS main binary source");
   script = guardWebView2Install(script.replace(mainSource, () => "!define MAINBINARYSRCPATH " + nsisPath(nsisShell)));
+  script = useEnglishSetupChoice(script, readFileSync(join(target,"release/nsis/x64/English.nsh"),"utf8"));
   const strategy = isOffline ? "offlineInstaller" : "downloadBootstrapper";
   if (!script.includes('!define INSTALLWEBVIEW2MODE "' + strategy + '"') ||
       !script.includes('!define WEBVIEW2INSTALLERARGS "/silent"')) {

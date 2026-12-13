@@ -48,7 +48,7 @@ export function SceneTree() {
 
   if (!scene) return null;
 
-  const select = (event: React.MouseEvent, id: string) => {
+  const select = (event: React.MouseEvent | React.KeyboardEvent, id: string) => {
     const additive = event.metaKey || event.ctrlKey || event.shiftKey;
     void actions.select([id], additive);
   };
@@ -60,7 +60,7 @@ export function SceneTree() {
         <span className="panel__meta">{scene.objects.length} objects</span>
       </header>
 
-      <div className="tree" role="tree" aria-label="Scene hierarchy">
+      <div className="tree" role="tree" aria-label="Scene hierarchy" aria-multiselectable="true">
         {rows.map(({ object, depth }) => {
           const Icon = objectIcon(object.kind.type);
           const selected = selection.has(object.id);
@@ -68,15 +68,35 @@ export function SceneTree() {
             <div
               key={object.id}
               role="treeitem"
+              tabIndex={0}
+              aria-level={depth + 1}
+              aria-label={object.name}
               data-object-id={object.id}
               aria-selected={selected}
               data-agent-id={"object."+object.id}
               className={`tree-row ${selected ? "is-selected" : ""}`}
               style={{ paddingLeft: 8 + depth * 14 }}
               onClick={(event) => select(event, object.id)}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget || event.nativeEvent.isComposing) return;
+                if (event.key === " " || event.key === "Enter") {
+                  event.preventDefault();
+                  if (!event.repeat) select(event, object.id);
+                  return;
+                }
+                const row = event.currentTarget;
+                const next = event.key === "ArrowDown" ? row.nextElementSibling :
+                  event.key === "ArrowUp" ? row.previousElementSibling :
+                  event.key === "Home" ? row.parentElement?.firstElementChild :
+                  event.key === "End" ? row.parentElement?.lastElementChild : null;
+                if (next instanceof HTMLElement) {
+                  event.preventDefault();
+                  next.focus();
+                }
+              }}
             >
               <Icon size={14} className={`tree-icon tree-icon--${object.kind.type}`} />
-              <span className={`tree-name ${object.visible ? "" : "is-hidden"}`}>
+              <span id={"tree-name-" + object.id} className={`tree-name ${object.visible ? "" : "is-hidden"}`}>
                 {object.name}
               </span>
               <span className="tree-kind">{objectKindLabel(object.kind)}</span>
@@ -85,6 +105,7 @@ export function SceneTree() {
                 data-agent-id={"object."+object.id+".visibility"} className="tree-action"
                 title={object.visible ? "Hide object" : "Show object"}
                 aria-label={object.visible ? "Hide object" : "Show object"}
+                aria-describedby={"tree-name-" + object.id}
                 onClick={(event) => {
                   event.stopPropagation();
                   void actions.apply({
@@ -101,6 +122,7 @@ export function SceneTree() {
                 data-agent-id={"object."+object.id+".lock"} className={`tree-action ${object.locked ? "is-on" : ""}`}
                 title={object.locked ? "Unlock object" : "Lock object"}
                 aria-label={object.locked ? "Unlock object" : "Lock object"}
+                aria-describedby={"tree-name-" + object.id}
                 onClick={(event) => {
                   event.stopPropagation();
                   void actions.apply({

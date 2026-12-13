@@ -12,17 +12,26 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const SERVICE_SCRIPT: &str = include_str!("studio_render.py");
-const COG_SCRIPT: &str = include_str!("studio_cog.py");
+pub(crate) const SERVICE_SCRIPT: &str = include_str!("studio_render.py");
+pub(crate) const COG_SCRIPT: &str = include_str!("studio_cog.py");
 const READY_TIMEOUT: Duration = Duration::from_secs(240);
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub(crate) fn still_timeout(software: Option<bool>) -> Duration {
+    if software == Some(true) {
+        crate::forge3d::SOFTWARE_RENDER_TIMEOUT
+    } else {
+        FRAME_TIMEOUT
+    }
+}
+
 /// A viewport frame is a preview: a wedged one must not block the queue behind
 /// it for the still timeout.
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
@@ -356,7 +365,28 @@ impl Drop for RequestLease<'_> {
     }
 }
 
+/// A session-scoped still exists from admission through the last publication
+/// link. The worker polls only its own flag while holding the request lock.
+pub(crate) struct StillLease<'a> {
+    owner: &'a RenderState,
+    key: (u64, String),
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for StillLease<'_> {
+    fn drop(&mut self) {
+        let mut jobs = self.owner.stills.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs
+            .get(&self.key)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.cancelled))
+        {
+            jobs.remove(&self.key);
+        }
+    }
+}
+
 pub struct RenderState {
+    stills: Mutex<HashMap<(u64, String), Arc<AtomicBool>>>,
     activity: Mutex<Activity>,
     session: Mutex<Option<Session>>,
     shared: Arc<Shared>,
@@ -390,6 +420,7 @@ impl Default for RenderState {
 impl RenderState {
     pub fn new() -> Self {
         Self {
+            stills: Mutex::default(),
             session: Mutex::new(None),
             shared: Arc::new(Shared::new()),
             request: Mutex::new(()),
@@ -412,6 +443,7 @@ impl RenderState {
     #[cfg(test)]
     pub fn new_for_test(script_override: PathBuf, scratch_root_override: PathBuf) -> Self {
         Self {
+            stills: Mutex::default(),
             session: Mutex::new(None),
             shared: Arc::new(Shared::new()),
             request: Mutex::new(()),
@@ -424,6 +456,57 @@ impl RenderState {
             boundary: Mutex::default(),
             resume: Mutex::default(),
             scratch_root_override: Some(scratch_root_override),
+        }
+    }
+
+    pub(crate) fn begin_still(
+        &self,
+        session_id: u64,
+        job_id: &str,
+    ) -> Result<StillLease<'_>, String> {
+        let key = (session_id, job_id.to_owned());
+        let mut jobs = self.stills.lock().map_err(lock_error)?;
+        if job_id.is_empty() || jobs.contains_key(&key) {
+            return Err("Missing or already active still job ID".into());
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        jobs.insert(key.clone(), Arc::clone(&cancelled));
+        Ok(StillLease {
+            owner: self,
+            key,
+            cancelled,
+        })
+    }
+
+    pub(crate) fn cancel_still(&self, session_id: u64, job_id: &str) -> bool {
+        // The last link retires its key under this same barrier. A late
+        // cancel cannot change a completed export or stop the next request.
+        let _gate = self.lock_publish_gate();
+        let jobs = self.stills.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(flag) = jobs.get(&(session_id, job_id.to_owned())) else {
+            return false;
+        };
+        flag.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
+        true
+    }
+
+    pub(crate) fn still_cancelled(&self, ctx: &ReceiptContext) -> bool {
+        ctx.kind == "still"
+            && self
+                .stills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(ctx.session_id, ctx.job_id.clone()))
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn finish_still(&self, ctx: &ReceiptContext) {
+        if ctx.kind == "still" {
+            self.stills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(ctx.session_id, ctx.job_id.clone()));
         }
     }
 
@@ -648,7 +731,7 @@ impl RenderState {
             activity.low_ram
         };
         let _lease = RequestLease(&self.activity);
-        let result = self.render_locked(cancellation, engine, dem, payload, timeout, low_ram);
+        let result = self.render_locked(cancellation, engine, dem, payload, timeout, low_ram, None);
         drop(request_guard);
         result
     }
@@ -723,8 +806,8 @@ impl RenderState {
         self.cancellation.load(Ordering::SeqCst)
     }
 
-    fn check_cancel(&self, epoch: u64) -> Result<(), RenderCallError> {
-        if self.cancel_epoch() == epoch {
+    fn check_cancel(&self, epoch: u64, still: Option<&AtomicBool>) -> Result<(), RenderCallError> {
+        if self.cancel_epoch() == epoch && !still.is_some_and(|f| f.load(Ordering::SeqCst)) {
             return Ok(());
         }
         Err(RenderCallError {
@@ -742,6 +825,18 @@ impl RenderState {
         payload: &mut serde_json::Value,
         timeout: Duration,
     ) -> Result<RenderFrame, RenderCallError> {
+        self.render_admitted_job(cancellation, engine, dem, payload, timeout, None)
+    }
+
+    pub(crate) fn render_admitted_job(
+        &self,
+        cancellation: u64,
+        engine: &crate::forge3d::EngineStatus,
+        dem: &str,
+        payload: &mut serde_json::Value,
+        timeout: Duration,
+        lease: Option<&StillLease<'_>>,
+    ) -> Result<RenderFrame, RenderCallError> {
         // Serialise first, then start the clock: a viewport frame queued behind
         // a still must not spend the still's time against its own deadline.
         let low_ram = {
@@ -751,9 +846,18 @@ impl RenderState {
         };
         let _lease = RequestLease(&self.activity);
         let _request = self.request.lock().map_err(lock_error)?;
-        self.render_locked(cancellation, engine, dem, payload, timeout, low_ram)
+        self.render_locked(
+            cancellation,
+            engine,
+            dem,
+            payload,
+            timeout,
+            low_ram,
+            lease.map(|l| l.cancelled.as_ref()),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_locked(
         &self,
         cancellation: u64,
@@ -762,6 +866,7 @@ impl RenderState {
         payload: &mut serde_json::Value,
         timeout: Duration,
         low_ram: bool,
+        still: Option<&AtomicBool>,
     ) -> Result<RenderFrame, RenderCallError> {
         // The service configures itself from its header line; the render key is
         // (dem, zScale) and both can change without a session restart.
@@ -770,9 +875,9 @@ impl RenderState {
             .and_then(|value| value.as_f64())
             .unwrap_or(1.0)
             .clamp(0.1, 50.0);
-        self.check_cancel(cancellation)?;
-        if let Err(err) = self.ensure_session(engine, dem, z_scale, low_ram, cancellation) {
-            self.check_cancel(cancellation)?;
+        self.check_cancel(cancellation, still)?;
+        if let Err(err) = self.ensure_session(engine, dem, z_scale, low_ram, cancellation, still) {
+            self.check_cancel(cancellation, still)?;
             if err.contains("exited unexpectedly") || err.contains("could not configure") {
                 self.handle_child_crash(&err);
                 return Err(RenderCallError {
@@ -792,7 +897,7 @@ impl RenderState {
 
         {
             let mut guard = self.session.lock().map_err(lock_error)?;
-            self.check_cancel(cancellation)?;
+            self.check_cancel(cancellation, still)?;
             let session = guard
                 .as_mut()
                 .ok_or_else(|| "the renderer is not running".to_owned())?;
@@ -826,14 +931,28 @@ impl RenderState {
 
         #[cfg(test)]
         self.test_boundary("accepted");
-        let reply = match wait_for_reply(&self.shared, &self.generation, generation, id, timeout) {
+        let reply = match wait_for_job_reply(
+            &self.shared,
+            &self.generation,
+            generation,
+            id,
+            timeout,
+            still,
+        ) {
             WaitOutcome::Reply(reply) => reply,
             WaitOutcome::Stopped => {
+                if still.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    && self.current_generation() == generation
+                {
+                    // We still own the serialized request. Retire only this
+                    // worker and preserve the cancellation epoch of waiters.
+                    self.retire_with_timeout(Duration::from_millis(250));
+                }
                 return Err(RenderCallError {
                     message: "the render was stopped".to_owned(),
                     error_code: Some("cancelled".to_owned()),
                     mesh_report: None,
-                })
+                });
             }
             WaitOutcome::Crashed => {
                 self.handle_child_crash("renderer child exited mid-render");
@@ -959,6 +1078,7 @@ impl RenderState {
         z_scale: f64,
         low_ram: bool,
         cancellation: u64,
+        still: Option<&AtomicBool>,
     ) -> Result<(), String> {
         {
             let mut guard = self.session.lock().map_err(lock_error)?;
@@ -1057,7 +1177,9 @@ impl RenderState {
             .stderr(Stdio::piped());
         crate::forge3d::configure_python_command(&mut command, engine.python_path.as_deref());
         let spawn_guard = self.lock_publish_gate();
-        if self.cancel_epoch() != cancellation {
+        if self.cancel_epoch() != cancellation
+            || still.is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
             return Err("renderer stopped before startup".into());
         }
         let mut child = command
@@ -1122,6 +1244,11 @@ impl RenderState {
         let mut ready = self.shared.ready.lock().map_err(lock_error)?;
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
+            if still.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                drop(ready);
+                self.retire_with_timeout(Duration::from_millis(250));
+                return Err("the render was stopped during startup".to_owned());
+            }
             if let Some((tag, result)) = ready.take() {
                 if tag == generation {
                     let range = match result {
@@ -1153,7 +1280,7 @@ impl RenderState {
             let (guard, _) = self
                 .shared
                 .changed
-                .wait_timeout(ready, remaining)
+                .wait_timeout(ready, cancellation_interval(remaining, still))
                 .map_err(lock_error)?;
             ready = guard;
         }
@@ -1172,6 +1299,7 @@ enum WaitOutcome {
 /// Block until `id`'s reply arrives, the renderer is stopped/crashed, or `timeout`
 /// elapses. Split out so the wake/stop/crash/timeout behaviour is testable without a
 /// Python process.
+#[cfg(test)]
 fn wait_for_reply(
     shared: &Shared,
     generation: &AtomicU64,
@@ -1179,13 +1307,36 @@ fn wait_for_reply(
     id: u64,
     timeout: Duration,
 ) -> WaitOutcome {
+    wait_for_job_reply(shared, generation, expected, id, timeout, None)
+}
+
+// Bound a lost notification between the last token check and a condition
+// wait. Non-cancellable previews keep their original idle behavior.
+fn cancellation_interval(remaining: Duration, still: Option<&AtomicBool>) -> Duration {
+    if still.is_some() {
+        remaining.min(Duration::from_millis(100))
+    } else {
+        remaining
+    }
+}
+
+fn wait_for_job_reply(
+    shared: &Shared,
+    generation: &AtomicU64,
+    expected: u64,
+    id: u64,
+    timeout: Duration,
+    still: Option<&AtomicBool>,
+) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
     let mut replies = match shared.replies.lock() {
         Ok(replies) => replies,
         Err(poisoned) => poisoned.into_inner(),
     };
     loop {
-        if generation.load(Ordering::SeqCst) != expected {
+        if generation.load(Ordering::SeqCst) != expected
+            || still.is_some_and(|f| f.load(Ordering::SeqCst))
+        {
             replies.remove(&id);
             return WaitOutcome::Stopped;
         }
@@ -1198,7 +1349,10 @@ fn wait_for_reply(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return WaitOutcome::TimedOut;
         };
-        replies = match shared.changed.wait_timeout(replies, remaining) {
+        replies = match shared
+            .changed
+            .wait_timeout(replies, cancellation_interval(remaining, still))
+        {
             Ok((guard, _)) => guard,
             Err(poisoned) => poisoned.into_inner().0,
         };
@@ -1229,6 +1383,22 @@ fn spawn_reader(stdout: impl std::io::Read + Send + 'static, shared: Arc<Shared>
             match value.get("event").and_then(|event| event.as_str()) {
                 Some("ready") => {
                     push_log(&shared, "renderer ready".to_owned());
+                    // Report what the Python instance actually adopted. A policy
+                    // change can already be queued for the next child.
+                    if let Some(cache) = value.get("overlayCache") {
+                        if let (Some(low), Some(entries), Some(bytes)) = (
+                            cache.get("lowRam").and_then(|v| v.as_bool()),
+                            cache.get("maxEntries").and_then(|v| v.as_u64()),
+                            cache.get("maxBytes").and_then(|v| v.as_u64()),
+                        ) {
+                            push_log(
+                                &shared,
+                                format!(
+                                    "overlay cache generation={generation} low_ram={low} entries={entries} bytes={bytes}"
+                                ),
+                            );
+                        }
+                    }
                     if let Ok(mut state) = shared.ready.lock() {
                         let range = value
                             .get("range")
@@ -3075,6 +3245,44 @@ mod tests {
     }
 
     #[test]
+    fn scoped_still_cancel_wakes_only_its_request_and_retires_its_key() {
+        let render = RenderState::new();
+        let epoch = render.cancel_epoch();
+        let active = render.begin_still(1, "job-a").unwrap();
+        let same_id = render.begin_still(2, "job-a").unwrap();
+        let other = render.begin_still(1, "job-b").unwrap();
+        assert!(render.begin_still(1, "job-a").is_err());
+        assert!(!render.cancel_still(2, "job-b"));
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                wait_for_job_reply(
+                    &render.shared,
+                    &render.generation,
+                    render.current_generation(),
+                    7,
+                    Duration::from_secs(10),
+                    Some(&active.cancelled),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(render.cancel_still(1, "job-a"));
+            assert!(matches!(waiter.join().unwrap(), WaitOutcome::Stopped));
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(render.cancel_epoch(), epoch);
+        assert!(!other.cancelled.load(Ordering::SeqCst));
+        assert!(!same_id.cancelled.load(Ordering::SeqCst));
+        drop(active);
+        assert!(!render.cancel_still(1, "job-a"));
+        assert!(!render
+            .begin_still(1, "job-a")
+            .unwrap()
+            .cancelled
+            .load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn stopping_wakes_a_waiting_render_instead_of_waiting_for_the_timeout() {
         let state = Arc::new(RenderState::new());
         let started = Instant::now();
@@ -3929,7 +4137,8 @@ if mode_file is not None and mode_file.exists() and mode_file.read_text(encoding
     mode_file.unlink(missing_ok=True)
     os._exit(7)
 
-print(json.dumps({"event": "ready", "range": [0.0, 100.0]}), flush=True)
+print(json.dumps({"event": "ready", "range": [0.0, 100.0],
+                  "overlayCache": {"lowRam": cfg.get("lowRam"), "maxEntries": 3, "maxBytes": 987}}), flush=True)
 
 for line in sys.stdin:
     line = line.strip()
@@ -4067,6 +4276,10 @@ for line in sys.stdin:
             .active_child_pid()
             .expect("new child pid after tier switch");
         assert_ne!(pid_tier, pid1);
+        assert!(render.status().diagnostics.iter().any(|message| {
+            message.starts_with("overlay cache generation=")
+                && message.ends_with("low_ram=true entries=3 bytes=987")
+        }));
         assert!(render.current_generation() > gen_before_tier);
         assert_ne!(f_tier.render_path, worker_pid1);
 

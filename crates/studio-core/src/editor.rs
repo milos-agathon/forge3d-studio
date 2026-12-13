@@ -122,6 +122,7 @@ pub struct Editor {
     terrain_source_generation: u64,
     dirty: bool,
     path: Option<PathBuf>,
+    saved_identity: Option<Arc<same_file::Handle>>,
     protected_terrain_source: Option<ProtectedTerrainSource>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -144,6 +145,7 @@ impl Editor {
             terrain_source_generation: 0,
             dirty: true,
             path: None,
+            saved_identity: None,
             protected_terrain_source: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -155,6 +157,11 @@ impl Editor {
     pub fn opened(project: Project, path: impl Into<PathBuf>) -> Self {
         let mut editor = Self::new(project);
         editor.path = Some(path.into());
+        editor.saved_identity = editor
+            .path
+            .as_ref()
+            .and_then(|p| same_file::Handle::from_path(p).ok())
+            .map(Arc::new);
         if let Some(reason) = TerrainCompatibilityReason::for_project(&editor.project) {
             editor.protect_terrain_source(reason);
         }
@@ -187,6 +194,10 @@ impl Editor {
     }
 
     pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.saved_identity = path
+            .as_ref()
+            .and_then(|p| same_file::Handle::from_path(p).ok())
+            .map(Arc::new);
         self.path = path;
         self.snapshot_sequence += 1;
     }
@@ -215,6 +226,13 @@ impl Editor {
                 return Err(StudioError::invalid(
                     "Use Save As to preserve the original file. Choose a different path.",
                 ));
+            }
+        }
+        if self.path.as_deref() == Some(target) {
+            if let Some(saved) = &self.saved_identity {
+                if !same_file::Handle::from_path(target).is_ok_and(|current| current == **saved) {
+                    return Err(StudioError::invalid("The project file was moved or replaced. Use Save As to preserve both files."));
+                }
             }
         }
         Ok(())

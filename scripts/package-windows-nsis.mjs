@@ -1,5 +1,19 @@
 import assert from "node:assert/strict";
 
+// Tauri retains an obsolete translation key for older custom language files.
+// The English-only bundle supplies the new key and never reads the fallback.
+export function useEnglishSetupChoice(script, english) {
+  const languages = [...script.matchAll(/^\s*!insertmacro MUI_LANGUAGE "([^"]+)"\s*$/gm)];
+  if (languages.length !== 1 || languages[0][1] !== "English" ||
+      !/^LangString chooseHowToInstall \$\{LANG_ENGLISH\} "[^"\s][^"]*"/m.test(english)) return script;
+  const fallback = '  ${IfThen} $R5 == "" ${|} StrCpy $R5 "$(choowHowToInstall)" ${|}';
+  const declaration = 'LangString choowHowToInstall 0 ""';
+  const lines = script.split("\n");
+  if (!lines.some(line=>line.trim() === 'StrCpy $R5 "$(chooseHowToInstall)"') ||
+      ![fallback, declaration].every(s => lines.some(line=>line.trimEnd()===s))) return script;
+  return lines.filter(line=>![fallback,declaration].includes(line.trimEnd())).join("\n");
+}
+
 export function guardWebView2Install(script) {
   const normal = script.replaceAll("\r\n", "\n");
   const sections = [...normal.matchAll(/^Section WebView2\n([\s\S]*?)^SectionEnd$/gm)];

@@ -6,11 +6,22 @@ import {
   applicationMemory,
   contrastRatio,
   evaluateClaim,
+  interruptionReason,
   nearestRankPercentile,
   relativeLuminance,
   rendererIntervals,
   summarizeIntervals,
 } from "./stats.mjs";
+
+test("only observed external interruptions can invalidate a timed take", () => {
+  const blur = { kind: "blur", focused: false, visible: true };
+  assert.equal(interruptionReason([blur], true), "lost-focus");
+  assert.equal(interruptionReason([blur], false), null);
+  assert.equal(interruptionReason([{ kind: "visibilitychange", visible: false }], false), "hidden");
+  assert.equal(interruptionReason([{ kind: "focus" }, { kind: "resize" },
+    { kind: "pointercancel" }, { kind: "lostpointercapture" }], true), null);
+  assert.equal(interruptionReason([], true), null);
+});
 
 test("accessibility accepts DPI transitions within one Studio window", () => {
   const layouts = [[1024, 640], [1440, 900], [1920, 1080]].flatMap(([width, height]) =>

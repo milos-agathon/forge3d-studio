@@ -36,7 +36,7 @@ export default defineConfig({
         manualChunks(id) {
           // Keep the compatibility renderer's shared data helpers out of the
           // app chunk, which also owns the existing three.js camera and assets.
-          if (/\/src\/viewport\/(assetIdentity|colormap|viewMath)\.ts$/.test(id.replaceAll("\\", "/"))) {
+          if (/\/src\/(viewport\/(assetIdentity|colormap|viewMath|frameMemory)|state\/performanceProfile)\.ts$/.test(id.replaceAll("\\", "/"))) {
             return "viewport-shared";
           }
         },

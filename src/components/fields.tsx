@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode 
 import { ChevronIcon } from "./icons";
 
 interface NumberFieldProps {
-  agentId?: string;
+  agentId: string;
   label: string;
   value: number;
   step?: number;
@@ -38,6 +38,7 @@ export function NumberField({
   }, [value]);
 
   const commit = () => {
+    if (!focused.current) return;
     focused.current = false;
     const parsed = Number.parseFloat(draft);
     if (!Number.isFinite(parsed)) {
@@ -72,9 +73,12 @@ export function NumberField({
         }}
         onBlur={commit}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
           if (event.key === "Enter") {
             event.currentTarget.blur();
           } else if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
             focused.current = false;
             setDraft(format(value));
             event.currentTarget.blur();
@@ -86,6 +90,7 @@ export function NumberField({
 }
 
 interface RangeFieldProps {
+  agentId: string;
   label: string;
   value: number;
   min?: number;
@@ -103,6 +108,7 @@ interface RangeFieldProps {
  * live in the label. Keyboard use commits on key-up.
  */
 export function RangeField({
+  agentId,
   label,
   value,
   min = 0,
@@ -131,6 +137,7 @@ export function RangeField({
       <span className="field-label">{label}</span>
       <div className="field-range">
         <input
+          data-agent-id={agentId}
           id={id}
           type="range"
           min={min}
@@ -160,12 +167,13 @@ export function RangeField({
 }
 
 interface TextFieldProps {
+  agentId: string;
   label: string;
   value: string;
   disabled?: boolean;
   onCommit(value: string): void;
 }
-export function TextField({ label, value, disabled, onCommit }: TextFieldProps) {
+export function TextField({ agentId, label, value, disabled, onCommit }: TextFieldProps) {
   const id = useId();
   const [draft, setDraft] = useState(value);
   const focused = useRef(false);
@@ -175,6 +183,7 @@ export function TextField({ label, value, disabled, onCommit }: TextFieldProps) 
   }, [value]);
 
   const commit = () => {
+    if (!focused.current) return;
     focused.current = false;
     const trimmed = draft.trim();
     if (!trimmed || trimmed === value) {
@@ -188,6 +197,7 @@ export function TextField({ label, value, disabled, onCommit }: TextFieldProps) 
     <label className="field" htmlFor={id}>
       <span className="field-label">{label}</span>
       <input
+        data-agent-id={agentId}
         id={id}
         className="input"
         type="text"
@@ -199,8 +209,11 @@ export function TextField({ label, value, disabled, onCommit }: TextFieldProps) 
         }}
         onBlur={commit}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
           if (event.key === "Enter") event.currentTarget.blur();
           if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
             focused.current = false;
             setDraft(value);
             event.currentTarget.blur();
@@ -217,6 +230,7 @@ export function TextField({ label, value, disabled, onCommit }: TextFieldProps) 
  * sections forget their state is a settings sidebar you re-open by hand).
  */
 export function Section({
+  agentId,
   title,
   children,
   actions,
@@ -224,6 +238,7 @@ export function Section({
   defaultOpen = true,
   summary,
 }: {
+  agentId: string;
   title: string;
   /** The section's current value, shown in the header while it is collapsed
    *  (an instrument reads at a glance without opening every row). */
@@ -263,6 +278,7 @@ export function Section({
     <section className={`inspector-section${open ? "" : " is-collapsed"}`}>
       <header className="inspector-section__header">
         <button
+          data-agent-id={agentId}
           type="button"
           className="inspector-section__toggle"
           aria-expanded={open}
@@ -282,17 +298,21 @@ export function Section({
 /** A small segmented control — the two-or-three option cases (a select is
  *  heavier and hides the alternatives). */
 export function ChoiceField<T extends string>({
+  agentId,
   label,
   value,
   options,
   onChange,
   hint,
+  requiredHint = false,
 }: {
+  agentId: string;
   label: string;
   value: T;
   options: { value: T; label: string; title?: string; disabled?: boolean }[];
   onChange(value: T): void;
   hint?: string;
+  requiredHint?: boolean;
 }) {
   return (
     <div className="field">
@@ -300,6 +320,7 @@ export function ChoiceField<T extends string>({
       <div className="segmented" role="group" aria-label={label}>
         {options.map((option) => (
           <button
+            data-agent-id={agentId + "." + option.value}
             key={option.value}
             type="button"
             className={`segmented__option${option.value === value ? " is-active" : ""}`}
@@ -314,16 +335,18 @@ export function ChoiceField<T extends string>({
           </button>
         ))}
       </div>
-      {hint && <span className="hint">{hint}</span>}
+      {hint && <span className={requiredHint ? "hint" : "hint hint--optional"}>{hint}</span>}
     </div>
   );
 }
 
 export function Toggle({
+  agentId,
   label,
   checked,
   onChange,
 }: {
+  agentId: string;
   label: string;
   checked: boolean;
   onChange(checked: boolean): void;
@@ -332,6 +355,7 @@ export function Toggle({
   return (
     <label className="toggle" htmlFor={id}>
       <input
+        data-agent-id={agentId}
         id={id}
         type="checkbox"
         checked={checked}

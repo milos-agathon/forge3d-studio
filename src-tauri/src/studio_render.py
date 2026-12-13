@@ -3772,6 +3772,16 @@ def graticule_geometry(bounds, dem_crs, interval_deg, with_labels):
         geographic = transform_bounds(
             target, "EPSG:4326", (west, south, east, north), densify=8
         )
+        # A small extent may lie entirely between grid lines. The pinned
+        # engine cannot project a zero-row array. Ask its geographic grid
+        # generator first only when neither axis spans a full interval.
+        interval = float(interval_deg)
+        if max(geographic[2] - geographic[0], geographic[3] - geographic[1]) < interval:
+            unprojected = generate_graticule(
+                geographic, interval_deg=interval, target_crs="EPSG:4326", include_labels=False
+            )
+            if not unprojected["features"]:
+                return [], []
     grid = generate_graticule(
         geographic,
         interval_deg=float(interval_deg),
@@ -4478,6 +4488,11 @@ def main() -> int:
         "dem": dem,
         "span": [renderer.span_x, renderer.span_y],
         "range": list(renderer.range),
+        "overlayCache": {
+            "lowRam": config.get("lowRam") is True,
+            "maxEntries": renderer._overlay_rgba_limit,
+            "maxBytes": renderer._overlay_byte_limit,
+        },
         **renderer._engine_adapter().identity_summary(),
     })
 

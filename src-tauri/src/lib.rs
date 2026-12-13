@@ -117,9 +117,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::project_state,
+            commands::initial_session,
             commands::new_project,
             commands::scene_presets,
             starters::download_starter,
+            starters::cancel_starter_download,
             commands::open_project,
             commands::save_project,
             commands::close_project,
@@ -138,6 +140,7 @@ pub fn run() {
             commands::discard_recovery,
             commands::read_mesh_file,
             commands::file_size,
+            commands::asset_fingerprint,
             commands::terrain_preview,
             commands::vector_geometry,
             commands::polygon_geometry,
@@ -159,6 +162,7 @@ pub fn run() {
             commands::check_render_admission,
             commands::render_frame,
             commands::render_still,
+            commands::cancel_still,
             commands::render_status,
             commands::render_stop,
             commands::render_policy,

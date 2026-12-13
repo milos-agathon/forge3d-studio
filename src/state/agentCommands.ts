@@ -35,7 +35,24 @@ function atStep<T>(index: number, operation: () => T): T {
 function check(ok: unknown, message: string, code: FailureCode = "invalid"): asserts ok {
   if (!ok) throw new CommandFailure(code, message);
 }
-function range(value: string, min: number, max: number) {
+const quantity = (name: string, min: number, max: number, unit: string) => ({ name, min, max, unit });
+const bounds = {
+  label: quantity("name or ID", 1, 256, "UTF-8 bytes"),
+  latitude: quantity("latitude", -90, 90, "degrees"),
+  longitude: quantity("longitude", -180, 180, "degrees"),
+  azimuth: quantity("azimuth", 0, 360, "degrees"),
+  elevation: quantity("elevation", -90, 90, "degrees"),
+  intensity: quantity("intensity", 0, 1e6, "multiplier"),
+  zscale: quantity("vertical scale", 0.1, 50, "multiplier"),
+  exposure: quantity("exposure", 0.05, 8, "multiplier"),
+  dimension: quantity("width and height", 64, 4096, "whole pixels"),
+  bearing: quantity("bearing", -Number.MAX_VALUE, Number.MAX_VALUE, "degrees, wrapped"),
+  tilt: quantity("tilt", -89.99, 89.99, "degrees"),
+  distance: quantity("distance", .01, 1e7, "scene units"),
+  zoom: quantity("zoom", .01, 100, "multiplier"),
+  tab: quantity("tab", 1, tabs.length, "one-based index"),
+};
+function range(value: string, { min, max }: ReturnType<typeof quantity>) {
   const n = Number(value);
   check(/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?$/.test(value) && n >= min && n <= max,
     "Expected a number from "+min+" to "+max);
@@ -58,7 +75,7 @@ function path(value: string, suffix: string | readonly string[]) {
   return value;
 }
 function dimension(token: string) {
-  const value = range(token,64,4096);
+  const value = range(token, bounds.dimension);
   check(Number.isInteger(value),"Use whole pixels");
   return value;
 }
@@ -70,9 +87,9 @@ function camera(args: string[]): CameraMove {
   const [op, a, b, c] = args;
   if (op === "fit" && args.length === 1) return { kind: "fit" };
   if (op === "snap" && args.length === 2) return { kind: "snap", direction: choice(a, ["iso","top","north","n","ne","e","se","s","sw","w","nw","x","y","z"] as const) };
-  if (op === "zoom" && args.length === 2) return { kind: "zoom", factor: range(a, .01, 100) };
+  if (op === "zoom" && args.length === 2) return { kind: "zoom", factor: range(a, bounds.zoom) };
   if (op === "orbit" && (args.length === 3 || args.length === 4)) return {
-    kind: "orbit", bearing: ((range(a, -Number.MAX_VALUE, Number.MAX_VALUE) % 360) + 360) % 360, tilt: range(b, -89.99, 89.99), distance: c === undefined ? undefined : range(c, .01, 1e7),
+    kind: "orbit", bearing: ((range(a, bounds.bearing) % 360) + 360) % 360, tilt: range(b, bounds.tilt), distance: c === undefined ? undefined : range(c, bounds.distance),
   };
   throw new Error("Use cam fit, snap, zoom or orbit with the listed arguments");
 }
@@ -84,6 +101,9 @@ const importFormats = {
   material: [".png", ".jpg", ".jpeg"],
 } as const;
 export type ImportKind = keyof typeof importFormats;
+export function validateImportPath(value: string, kind: ImportKind): string {
+  return path(value, importFormats[kind]);
+}
 const importKinds = Object.keys(importFormats) as ImportKind[];
 const assetExtensions: Record<AssetKind, readonly string[]> = {
   dem: importFormats.dem,
@@ -95,7 +115,7 @@ const assetExtensions: Record<AssetKind, readonly string[]> = {
 };
 
 function name(value: string) {
-  check(value.trim() && new TextEncoder().encode(value).length <= 256, "Enter a name or stable ID of at most 256 bytes");
+  check(value.trim() && new TextEncoder().encode(value).length <= bounds.label.max, "Enter a name or stable ID of at most 256 bytes");
   return value;
 }
 
@@ -161,10 +181,35 @@ function solarTime(value: string) {
   return timestamp.toISOString();
 }
 
-function entry<K extends string, E extends "edit" | "project" | "history" | "ui" | "output" | "file" | "object", T>(
+// Each command is an independently grantable capability. Aliases here are
+// alternate argument spellings accepted by the parser, never extra grants.
+function spec(result: string, ranges: ReturnType<typeof quantity>[] = [], aliases: string[] = []) {
+  return { result, ranges, aliases };
+}
+const contract = {
+  new: spec("new session"), open: spec("opened session"), save: spec("saved project path"), close: spec("closed session"),
+  import: spec("imported asset"), relink: spec("updated asset reference", [bounds.label]),
+  dataset: spec("local dataset reference", [bounds.label]), layer: spec("updated layer stack", [bounds.label]),
+  select: spec("active object or layer", [bounds.label]), delete: spec("removed object", [bounds.label]),
+  duplicate: spec("new object", [bounds.label]),
+  solar: spec("sun position", [bounds.latitude, bounds.longitude, bounds.label]),
+  "map-look": spec("terrain appearance", [bounds.label]),
+  "camera-view": spec("view ownership"), "camera-capture": spec("saved camera revision"),
+  cancel: spec("cancellation request and job ID"),
+  preset: spec("lighting revision", [], RECIPES.map(r => r.id)),
+  sun: spec("lighting revision", [bounds.azimuth, bounds.elevation, bounds.intensity]),
+  zscale: spec("terrain revision", [bounds.zscale]), mode: spec("viewport mode"),
+  exposure: spec("exposure revision", [bounds.exposure]), size: spec("render dimensions", [bounds.dimension]),
+  shadows: spec("shadow setting"), fog: spec("fog setting"), water: spec("water setting"), clouds: spec("cloud setting"),
+  cam: spec("transient view", [bounds.bearing, bounds.tilt, bounds.distance, bounds.zoom], ["north"]),
+  tab: spec("active panel", [bounds.tab], tabs.map((_, i) => String(i + 1))),
+  perf: spec("performance preference"), undo: spec("previous history state"), redo: spec("next history state"),
+  render: spec("job ID and published files"), hibernate: spec("idle service state"),
+};
+function entry<K extends keyof typeof contract, E extends "edit" | "project" | "history" | "ui" | "output" | "file" | "object", T>(
   id: K, effect: E, syntax: string, min: number, max: number, parse: (a: string[]) => T,
 ) {
-  return { id, effect, syntax, parse(args: string[]) {
+  return { id, effect, syntax, capability: id, minArgs: min, maxArgs: max, ...contract[id], parse(args: string[]) {
     check(args.length >= min && args.length <= max, "Use "+syntax);
     return { id, effect, value: parse(args) };
   }};
@@ -176,7 +221,7 @@ export const registry = [
   entry("close","project","close",0,0,() => undefined),
   entry("import", "file", 'import dem | gltf | hdri | material "C:/Maps/asset.ext"', 2, 2, ([format, source]) => {
     const kind = choice(format, importKinds);
-    return { kind, path: path(source, importFormats[kind]) };
+    return { kind, path: validateImportPath(source, kind) };
   }),
   entry("relink", "file", 'relink "asset name or ID" "C:/Maps/asset.ext"', 2, 2, ([target, source]) =>
     ({ target: name(target), path: path(source, Object.values(assetExtensions).flat()) })),
@@ -190,7 +235,7 @@ export const registry = [
     ({ target: name(target), name: newName === undefined ? undefined : name(newName) })),
   entry("solar", "ui", "solar latitude° longitude° date-time-with-timezone [light-name-or-ID]", 3, 4,
     ([latitude, longitude, datetime, target]) => ({
-      latitude: range(latitude, -90, 90), longitude: range(longitude, -180, 180),
+      latitude: range(latitude, bounds.latitude), longitude: range(longitude, bounds.longitude),
       datetimeUtc: solarTime(datetime), target: target === undefined ? undefined : name(target),
     })),
   entry("map-look", "ui", "map-look [terrain-name-or-ID]", 0, 1, ([target]) => target === undefined ? undefined : name(target)),
@@ -206,10 +251,10 @@ export const registry = [
     return recipe;
   }),
   entry("sun","edit","sun azimuth° elevation° [intensity]",2,3,([az,el,i]) =>
-    ({ azimuthDeg: range(az,0,360), elevationDeg: range(el,-90,90), intensity: i === undefined ? undefined : range(i,0,1e6) })),
-  entry("zscale","edit","zscale factor (0.1–50)",1,1,([v]) => range(v,.1,50)),
+    ({ azimuthDeg: range(az, bounds.azimuth), elevationDeg: range(el, bounds.elevation), intensity: i === undefined ? undefined : range(i, bounds.intensity) })),
+  entry("zscale","edit","zscale factor (0.1–50)",1,1,([v]) => range(v, bounds.zscale)),
   entry("mode","edit","mode solid | material | rendered",1,1,([v]) => choice<ViewportMode>(v,["solid","material","rendered"])),
-  entry("exposure","edit","exposure value (0.05–8)",1,1,([v])=>range(v,.05,8)),
+  entry("exposure","edit","exposure value (0.05–8)",1,1,([v])=>range(v, bounds.exposure)),
   entry("size","edit","size width height (64–4096 px)",2,2,([w,h])=>({width:dimension(w),height:dimension(h)})),
   entry("shadows","edit","shadows on | off",1,1,enabled),
   entry("fog","edit","fog on | off",1,1,enabled),
@@ -227,7 +272,7 @@ export type Step = ReturnType<typeof registry[number]["parse"]>;
 export type Edit = Extract<Step,{ effect:"edit" }>;
 
 // Completion also consumes unfinished input. Only execution requires closed quotes.
-function scan(input: string, emit?: (args: string[]) => void) {
+function scan(input: string, emit?: (args: string[]) => void, unfinished = false) {
   let start = 0, quote = "", word = "", active = false;
   const args: string[] = [];
   function push() {
@@ -251,7 +296,7 @@ function scan(input: string, emit?: (args: string[]) => void) {
     else { word += c; active = true; }
   }
   if (emit) {
-    check(!quote, "Unterminated quote");
+    check(unfinished || !quote, "Unterminated quote");
     push();
     emit(args);
   }
@@ -262,6 +307,21 @@ export function completionStart(input: string) {
   return scan(input);
 }
 
+export function commandMatches(input: string, allowed?: ReadonlySet<Step["id"]>) {
+  const term = input.slice(completionStart(input)).trim().toLowerCase().split(/\s/)[0];
+  return registry.filter(r => (!allowed || allowed.has(r.capability)) &&
+    [r.syntax, ...r.aliases].some(value => value.toLowerCase().includes(term)));
+}
+
+// Keep a bounded, argument-free inventory even when preflight rejects a step.
+export function pipelineIds(input: string) {
+  const ids: string[] = [];
+  scan(input.slice(0, 8193), ([id]) => {
+    if (ids.length < 33) ids.push(registry.find(r => r.id === id)?.id ?? "unknown");
+  }, true);
+  return ids;
+}
+
 export function parsePipeline(input: string, atomic = false, allowed?: ReadonlySet<Step["id"]>) {
   check(new TextEncoder().encode(input).length <= 8192 && !input.includes("\0"), "Invalid input or more than 8 KiB");
   const steps: Step[] = [];
@@ -270,7 +330,7 @@ export function parsePipeline(input: string, atomic = false, allowed?: ReadonlyS
       check(steps.length < 32, "At most 32 steps");
       const item = registry.find(r => r.id === args[0]);
       check(item, "Unknown or empty command at step " + (steps.length+1));
-      check(!allowed || allowed.has(item.id), "This caller cannot run " + item.id, "permission_denied");
+      check(!allowed || allowed.has(item.capability), "This caller cannot run " + item.id, "permission_denied");
       check(!atomic || item.effect === "edit", "Atomic execution requires project edits only");
       steps.push(item.parse(args.slice(1)));
     });

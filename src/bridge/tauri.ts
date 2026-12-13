@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { commandTiming, timingEnabled } from "../state/commandTiming";
 
 import type { StudioBridge } from "./index";
 import type {
@@ -36,11 +37,13 @@ export const tauriBridge: StudioBridge = {
   capabilityTable: () => invoke<CapabilityTable | null>("capability_table"),
 
   state: () => invoke<SessionState | null>("project_state"),
+  initialSession: () => invoke<[number, SessionState | null]>("initial_session"),
 
   newProject: (name, preset, guard) =>
     invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard }),
 
-  downloadStarter: id => invoke<void>("download_starter", {id}),
+  downloadStarter: (id, requestId) => invoke<void>("download_starter", {id, requestId}),
+  cancelStarterDownload: requestId => invoke<boolean>("cancel_starter_download", {requestId}),
   scenePresets: (availabilityOnly = false) => invoke<ScenePreset[]>("scene_presets", {availabilityOnly}),
 
   openProject: (path, guard) =>
@@ -50,8 +53,17 @@ export const tauriBridge: StudioBridge = {
 
   closeProject: (guard) => invoke<number>("close_project", { withSessionId: true, ...guard }),
 
-  applyCommand: (command, sessionId, terrainGeneration, expectedSequence, detailed) =>
-    invoke<EditResult | null>("apply_command", { command, sessionId, terrainGeneration, expectedSequence, detailed }),
+  async applyCommand(command, sessionId, terrainGeneration, expectedSequence, detailed, expectedAssetSha256) {
+    const measure = timingEnabled();
+    const start = measure ? performance.now() : 0;
+    const reply = await invoke<EditResult | null>("apply_command", {
+      command, sessionId, terrainGeneration, expectedSequence, detailed, expectedAssetSha256, measure,
+    });
+    if (measure && reply?.timing) commandTiming("reply", {
+      sessionId, sequence: reply.state.projectSequence, roundTripMs: performance.now() - start, ...reply.timing,
+    });
+    return reply;
+  },
 
   undo: (sessionId) => invoke<EditResult>("undo", { sessionId }),
 
@@ -108,6 +120,7 @@ export const tauriBridge: StudioBridge = {
     invoke<MeshFilePayload>("raster_preview", { path, width: width ?? null }),
 
   fileSize: (path) => invoke<number>("file_size", { path }),
+  assetFingerprint: (path) => invoke<string>("asset_fingerprint", { path }),
 
   checkAssets: () => invoke<AssetIntegrity[]>("check_assets"),
 
@@ -211,6 +224,7 @@ export const tauriBridge: StudioBridge = {
       requestId: requestId ?? null,
     }),
 
+  cancelStill: (sessionId, jobId) => invoke<boolean>("cancel_still", { sessionId, jobId }),
   renderPolicy: (lowRam, reserved) => invoke<number>("render_policy", { lowRam, reserved }),
   renderHibernate: (epoch, manual) => invoke<boolean>("render_hibernate", { epoch, manual }),
   renderStatus: () => invoke<RenderStatus>("render_status"),

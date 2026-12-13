@@ -5,9 +5,10 @@ export async function throttledGitHubProxy() {
   const pauseAfterBytes = 1024 * 1024;
   const peers = new Set();
   const traffic = { tunneledBytes: 0, paused: false, released: false, connectRequests: 0 };
-  let upstream;
   let closed;
   const server = createServer(client => {
+    let upstream;
+    let received = 0;
     peers.add(client);
     client.on("error", () => {});
     client.once("close", () => { peers.delete(client); upstream?.destroy(); });
@@ -22,6 +23,7 @@ export async function throttledGitHubProxy() {
         return;
       }
       traffic.connectRequests++;
+      traffic.paused = false;
       upstream = connect(443, host, () => {
         client.write("HTTP/1.1 200 Connection established\r\n\r\n");
         client.pipe(upstream);
@@ -31,12 +33,13 @@ export async function throttledGitHubProxy() {
       upstream.once("end", () => client.end());
       upstream.once("close", () => peers.delete(upstream));
       upstream.on("data", bytes => {
+        received += bytes.length;
         traffic.tunneledBytes += bytes.length;
         if (!client.write(bytes)) {
           upstream.pause();
           client.once("drain", () => { if (!traffic.paused || traffic.released) upstream.resume(); });
         }
-        if (!traffic.released && traffic.tunneledBytes >= pauseAfterBytes) {
+        if (!traffic.released && received >= pauseAfterBytes) {
           traffic.paused = true;
           upstream.pause();
         }
@@ -47,7 +50,7 @@ export async function throttledGitHubProxy() {
   await new Promise((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
   return {
     address: `http://127.0.0.1:${server.address().port}`, traffic,
-    release() { traffic.released = true; upstream?.resume(); },
+    release() { traffic.released = true; for (const peer of peers) peer.resume(); },
     async close() {
       closed ??= new Promise(ok => {
         for (const socket of peers) socket.destroy();

@@ -1,3 +1,4 @@
+import { ModalBackdrop } from "./ModalBackdrop";
 import { engineReadiness, engineVersionLabel } from "../state/engineLabel";
 import { useSession } from "../state/session-context";
 import { CloseIcon, ForgeMark } from "./icons";
@@ -10,7 +11,37 @@ import { CloseIcon, ForgeMark } from "./icons";
  */
 const LICENSE = "Apache-2.0 OR MIT";
 
+// Credits for the sample data the starters ship. OpenStreetMap (ODbL), EU-DEM
+// (Copernicus data policy) and the Esri land cover (CC BY 4.0) require them;
+// USGS and USDA ask for theirs. scripts/phase-f/f02_licenses.json records how
+// each source was identified, and the release check looks for these lines.
+const DATA_CREDITS: Array<{ data: string; credit: string }> = [
+  {
+    data: "Places and railways (Mount Fuji, Luxembourg)",
+    credit: "© OpenStreetMap contributors, available under the Open Database License (ODbL)",
+  },
+  {
+    data: "Terrain (Luxembourg, Switzerland)",
+    credit:
+      "Produced using Copernicus data and information funded by the European Union - EU-DEM layers",
+  },
+  {
+    data: "Land cover (Switzerland)",
+    credit: "Esri 10 m Land Use/Land Cover by Impact Observatory, Microsoft and Esri (CC BY 4.0)",
+  },
+  {
+    data: "Terrain (Mount Fuji)",
+    credit: "SRTM data courtesy of the U.S. Geological Survey",
+  },
+  {
+    data: "Terrain and imagery (Bryce Canyon)",
+    credit:
+      "3DEP data courtesy of the U.S. Geological Survey; NAIP imagery courtesy of the USDA Farm Service Agency",
+  },
+];
+
 const SHORTCUTS: Array<{ keys: string; action: string }> = [
+  { keys: "F1", action: "Show help for the focused control, even when hints are off" },
   { keys: "Ctrl+K or /", action: "Open Command Forge" },
   { keys: "Alt+1–7", action: "Open a properties tab" },
   { keys: "V / G / R / S", action: "Select, move, rotate, scale" },
@@ -30,19 +61,13 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
   const { info, engine } = useSession();
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="About Forge3D Studio"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
+    <ModalBackdrop agentId="dialog.about" label="About Forge3D Studio"
+      close={onClose} returnTo="menu.file">
       <div className="modal modal--about">
         <header className="modal__header">
           <h2><ForgeMark size={28} /> About Forge3D Studio</h2>
           <button
+            data-agent-id="about.close"
             type="button"
             className="icon-button"
             aria-label="Close"
@@ -85,6 +110,12 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
             <dt>Diagnostics</dt>
             <dd>{engine?.detail ?? "—"}</dd>
           </div>
+          {engine?.remediation && (
+            <div>
+              <dt>Engine setup</dt>
+              <dd data-engine-remediation>{engine.remediation}</dd>
+            </div>
+          )}
           <div>
             <dt>Backend</dt>
             <dd>{engine?.backend ?? "—"}</dd>
@@ -117,15 +148,27 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
           </tbody>
         </table>
 
+        <h3 className="about__heading">Sample data</h3>
+        <table className="about__credits" data-about-data-credits>
+          <tbody>
+            {DATA_CREDITS.map(({ data, credit }) => (
+              <tr key={data}>
+                <td>{data}</td>
+                <td>{credit}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
         <footer className="modal__footer">
           <span className="hint">
             Rendering by the Forge3D engine (Rust + WebGPU) through the Tauri shell.
           </span>
-          <button type="button" className="button" onClick={onClose}>
+          <button data-agent-id="about.done" type="button" className="button" onClick={onClose}>
             Close
           </button>
         </footer>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }

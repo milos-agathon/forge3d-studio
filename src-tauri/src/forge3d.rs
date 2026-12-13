@@ -158,6 +158,32 @@ pub const SCENE_PRESETS: [SceneRecipe; 5] = [
 const DEFAULT_DEM_RELATIVE: &str = "assets/tif/Bryce_Canyon_1024.tif";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+// Cold pipeline compilation on CPU Vulkan can take several minutes. This
+// extends the deadline only after device_probe has identified that path.
+pub(crate) const SOFTWARE_RENDER_TIMEOUT: Duration = Duration::from_secs(420);
+
+fn probe_timeout(software: &std::sync::atomic::AtomicBool) -> Duration {
+    if software.load(std::sync::atomic::Ordering::Acquire) {
+        SOFTWARE_RENDER_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    }
+}
+
+fn read_probe_output(reader: impl Read, software: &std::sync::atomic::AtomicBool) -> String {
+    use std::io::{BufRead, BufReader};
+    let mut output = Vec::new();
+    for line in BufReader::new(reader).split(b'\n') {
+        let Ok(line) = line else { break };
+        if line.strip_suffix(b"\r").unwrap_or(&line) == b"STUDIO_PROBE_SOFTWARE_RENDERER" {
+            software.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            output.extend_from_slice(&line);
+            output.push(b'\n');
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
 
 /// Versioned Studio <-> Forge3D engine adapter contract (D01).
 pub const ENGINE_ADAPTER_VERSION: &str = "1.0.0";
@@ -585,6 +611,8 @@ def main():
             driver = probe.get("driver")
             driver_version = probe.get("driver_info") or probe.get("driver_version")
             software = bool(probe.get("software_fallback"))
+            if software:
+                print("STUDIO_PROBE_SOFTWARE_RENDERER", flush=True)
     except Exception:
         pass
 
@@ -1417,11 +1445,11 @@ fn default_unknown_capabilities(reason: &str) -> BTreeMap<String, CapabilityProb
 fn default_remediation_for(readiness: EngineReadiness, detail: &str) -> Option<String> {
     match readiness {
         EngineReadiness::Verified => None,
-        EngineReadiness::Missing => Some(format!(
-            "{detail}. Install forge3d, rasterio and Pillow in a dedicated Python environment and set FORGE3D_STUDIO_PYTHON to that interpreter."
-        )),
-        EngineReadiness::Incompatible => Some(format!(
-            "{detail}. Select a compatible Forge3D wheel (not an unbuilt folder or corrupt native binary) via FORGE3D_STUDIO_PYTHON."
+        EngineReadiness::Missing | EngineReadiness::Incompatible => Some(format!(
+            "{detail}. Install the Windows x64 wheel forge3d-1.53.1-cp310-abi3-win_amd64.whl \
+             (SHA-256 {C07_CANDIDATE_WHEEL_SHA256}) with rasterio and Pillow in a dedicated Python \
+             environment. Set FORGE3D_STUDIO_PYTHON to its python.exe and FORGE3D_VERIFY_WHEEL to \
+             the full path of that same .whl file. Restart Studio and check the engine status."
         )),
         EngineReadiness::Limited => Some(
             "Basic terrain stills are supported on this engine, but unverified advanced features (meshes, HDRI backdrop, non-default IBL, AOVs, denoise, or map plates) are blocked until a qualified Forge3D engine build is selected.".to_owned(),
@@ -1777,7 +1805,7 @@ impl Forge3dState {
     }
 
     /// A starter DEM by preset id ("bryce" | "swiss" | "dataset:<name>" | "url:<url>"),
-    /// else the default. Dataset names resolve (and download, if need be)
+    /// or the default only if no id was requested. Dataset names resolve (and download, if need be)
     /// through the engine's own registry; the registry is the allow-list.
     /// Errors are returned, not swallowed: a failed remote fetch must reach
     /// the user as an error, not as an empty scene.
@@ -1834,11 +1862,11 @@ impl Forge3dState {
             let path = dataset_fetch(&engine, name)?;
             return Ok(self.seed_for_absolute(PathBuf::from(path), title));
         }
-        let relative = preset
-            .and_then(|id| SCENE_PRESETS.iter().find(|recipe| recipe.id == id))
-            .map(|recipe| recipe.dem.to_owned())
-            .unwrap_or_else(|| DEFAULT_DEM_RELATIVE.to_owned());
-        Ok(self.seed_for_relative(&relative))
+        let relative = match preset {
+            Some(id) => self.scene_recipe(Some(id)).ok_or("Unknown starter")?.dem,
+            None => DEFAULT_DEM_RELATIVE,
+        };
+        Ok(self.seed_for_relative(relative))
     }
 
     /// The starter scene's recipe, when the id names one.
@@ -1998,8 +2026,16 @@ fn run_script(
     args: &[String],
     timeout: Duration,
 ) -> Result<(String, String), String> {
+    run_prepared_script(engine, temp_script(script)?, args, timeout)
+}
+
+fn run_prepared_script(
+    engine: &EngineStatus,
+    source: TempScript,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(String, String), String> {
     let python = engine.python.as_str();
-    let source = temp_script(script)?;
     let mut command = action_command(engine, &source, args);
 
     let mut child = command
@@ -2286,10 +2322,8 @@ import json, os, sys
 
 kind = sys.argv[1]
 dem_path = sys.argv[2]
-service_dir = sys.argv[3]
-
-sys.path.append(os.path.dirname(service_dir) if service_dir.endswith(".py") else service_dir)
-
+# Resolve the two embedded modules even if the Python runtime uses safe_path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import studio_render as sr
 
 # Bounds and CRS only — the features are what the preview is for, so the DEM
@@ -2322,9 +2356,9 @@ def normalize(line):
     return [[(float(x) - west) / span_x, (north - float(y)) / span_y] for x, y in line]
 
 if kind == "vector":
-    vector_path = sys.argv[4]
-    label_field = sys.argv[5]
-    legend_field = sys.argv[6] if len(sys.argv) > 6 else ""
+    vector_path = sys.argv[3]
+    label_field = sys.argv[4]
+    legend_field = sys.argv[5] if len(sys.argv) > 5 else ""
     lines, points, vector_crs, categories = sr.read_vector_features(
         vector_path, label_field, legend_field
     )
@@ -2355,7 +2389,7 @@ if kind == "vector":
     raise SystemExit(0)
 
 if kind == "polygon":
-    polygon_path = sys.argv[4]
+    polygon_path = sys.argv[3]
     import studio_render as _sr  # the still's reader, never a second GPKG parser
     polygons, file_crs = _sr.read_polygon_features(polygon_path)
     dem_code = _sr.crs_code(crs)
@@ -2383,8 +2417,8 @@ if kind == "polygon":
     raise SystemExit(0)
 
 if kind == "graticule":
-    interval = float(sys.argv[4])
-    with_labels = sys.argv[5] == "1"
+    interval = float(sys.argv[3])
+    with_labels = sys.argv[4] == "1"
     lines, annotations = sr.graticule_geometry(
         (west, south, east, north), crs, interval, with_labels
     )
@@ -2555,22 +2589,30 @@ pub fn graticule_geometry(
     )
 }
 
+/// Preview and final rendering must read the same modules, including when
+/// the application is installed on a machine without the source tree.
+fn vector_preview_script() -> Result<TempScript, String> {
+    let script = temp_script(VECTOR_PREVIEW_SCRIPT)?;
+    for (name, contents) in [
+        ("studio_render.py", crate::render::SERVICE_SCRIPT),
+        ("studio_cog.py", crate::render::COG_SCRIPT),
+    ] {
+        std::fs::write(script.0.join(name), contents)
+            .map_err(|error| format!("could not stage preview module {name}: {error}"))?;
+    }
+    Ok(script)
+}
+
 fn run_vector_preview(
     engine: &EngineStatus,
     kind: &str,
     dem_path: &str,
     tail: &[String],
 ) -> Result<serde_json::Value, String> {
-    // `sys.path` takes directories: passing the .py file itself made
-    // `import studio_render` fail with "No module named 'studio_render'".
-    let service = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut args = vec![
-        kind.to_owned(),
-        dem_path.to_owned(),
-        service.to_string_lossy().into_owned(),
-    ];
+    let mut args = vec![kind.to_owned(), dem_path.to_owned()];
     args.extend_from_slice(tail);
-    let (stdout, stderr) = run_script(engine, VECTOR_PREVIEW_SCRIPT, &args, SCRIPT_TIMEOUT)?;
+    let (stdout, stderr) =
+        run_prepared_script(engine, vector_preview_script()?, &args, SCRIPT_TIMEOUT)?;
     let line = stdout
         .lines()
         .find(|line| line.trim_start().starts_with('{'))
@@ -3009,6 +3051,15 @@ fn same_python_path(left: &Path, right: &Path) -> bool {
 }
 
 pub(crate) fn configure_python_command(command: &mut Command, python_path: Option<&str>) {
+    // Probes, preview jobs and the render service communicate over pipes.
+    // Creating a terminal for each worker can take focus from the editor
+    // and block the Windows launcher before Python starts.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     match python_path {
         Some(path) => {
             command.env("PYTHONPATH", path);
@@ -3100,19 +3151,22 @@ fn probe_interpreter_with_args(
     // Both pipes can fill before the interpreter exits, including when a native adapter writes diagnostics.
     let stdout = child.stdout.take().ok_or("the probe has no stdout")?;
     let stderr = child.stderr.take().ok_or("the probe has no stderr")?;
-    let out_reader = std::thread::spawn(move || read_all(stdout));
+    let software = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let detected = software.clone();
+    let out_reader = std::thread::spawn(move || read_probe_output(stdout, &detected));
     let err_reader = std::thread::spawn(move || read_all(stderr));
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if Instant::now() > deadline {
+                let timeout = probe_timeout(&software);
+                if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
                         "{python} did not answer the engine probe within {}s",
-                        PROBE_TIMEOUT.as_secs()
+                        timeout.as_secs()
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -3794,10 +3848,60 @@ mod tests {
 
     struct TempDir(PathBuf);
 
+    #[test]
+    fn software_probe_has_a_bounded_cold_start_without_relaxing_hardware_or_preview_deadlines() {
+        let hardware = std::sync::atomic::AtomicBool::new(false);
+        let output = super::read_probe_output(
+            &b"notice: software adapter\n{\"software\":false}\n"[..],
+            &hardware,
+        );
+        assert_eq!(output, "notice: software adapter\n{\"software\":false}\n");
+        assert_eq!(super::probe_timeout(&hardware).as_secs(), 90);
+        let cpu = std::sync::atomic::AtomicBool::new(false);
+        let output = super::read_probe_output(
+            &b"STUDIO_PROBE_SOFTWARE_RENDERER\r\n{\"software\":true}\n"[..],
+            &cpu,
+        );
+        assert_eq!(output, "{\"software\":true}\n");
+        assert_eq!(super::probe_timeout(&cpu).as_secs(), 420);
+        assert_eq!(crate::render::still_timeout(Some(true)).as_secs(), 420);
+        assert_eq!(crate::render::still_timeout(Some(false)).as_secs(), 180);
+        assert_eq!(crate::render::still_timeout(None).as_secs(), 180);
+        assert_eq!(crate::render::PREVIEW_TIMEOUT.as_secs(), 30);
+        assert!(super::PROBE_SCRIPT.contains("STUDIO_PROBE_SOFTWARE_RENDERER"));
+    }
+
+    #[test]
+    fn unknown_starter_must_not_silently_replace_a_project_with_bryce() {
+        let forge = super::Forge3dState::new();
+        assert!(
+            matches!(forge.terrain_seed(Some("not-in-registry")), Err(e) if e.contains("Unknown starter"))
+        );
+    }
+
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn vector_preview_imports_the_embedded_renderer_without_a_checkout() {
+        let script = super::vector_preview_script().expect("stage bundled preview dependencies");
+        let root = script.path().parent().unwrap().to_path_buf();
+        let entry = std::fs::read_to_string(script.path()).unwrap();
+        assert!(!entry.contains("service_dir"));
+        assert!(!entry.contains(env!("CARGO_MANIFEST_DIR")));
+        assert_eq!(
+            std::fs::read_to_string(root.join("studio_render.py")).unwrap(),
+            include_str!("studio_render.py")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("studio_cog.py")).unwrap(),
+            include_str!("studio_cog.py")
+        );
+        drop(script);
+        assert!(!root.exists());
     }
 
     #[test]
@@ -3816,6 +3920,30 @@ mod tests {
         }
         drop(script);
         assert!(!directory.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_python_workers_have_no_console_and_keep_their_pipes() {
+        let python = studio_python();
+        let script = super::temp_script(concat!(
+            "import ctypes, sys\n",
+            "window = ctypes.windll.kernel32.GetConsoleWindow\n",
+            "window.restype = ctypes.c_void_p\n",
+            "print('attached' if window() else 'headless')\n",
+            "print('worker stderr', file=sys.stderr)\n",
+        ))
+        .unwrap();
+        for path in [None, Some("")] {
+            let mut command = std::process::Command::new(&python);
+            command.args(["-I", "-S"]).arg(script.path());
+            super::configure_python_command(&mut command, path);
+            let output = command.output().expect("launch Python worker");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "worker failed: {stderr}");
+            assert!(stderr.contains("worker stderr"));
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "headless");
+        }
     }
 
     /// The interpreter the engine would pick, proven to actually run.
@@ -4244,6 +4372,18 @@ fn a_failed_probe_stays_unavailable() {
     assert_eq!(status.readiness, EngineReadiness::Missing);
     assert_eq!(status.detail, "import forge3d failed: no module");
     assert!(status.verified_capabilities().is_empty());
+    let guidance = status.remediation.expect("missing engine guidance");
+    for required in [
+        "forge3d-1.53.1-cp310-abi3-win_amd64.whl",
+        C07_CANDIDATE_WHEEL_SHA256,
+        "FORGE3D_STUDIO_PYTHON",
+        "FORGE3D_VERIFY_WHEEL",
+    ] {
+        assert!(
+            guidance.contains(required),
+            "missing {required} in {guidance}"
+        );
+    }
 }
 
 #[test]

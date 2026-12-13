@@ -1,27 +1,19 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { commandTiming } from "../state/commandTiming";
+import { cycleDialog } from "./ModalBackdrop";
 import {
-  CommandFailure, completionStart, expandEditGroup, parsePipeline, registry,
+  CommandFailure, commandMatches, completionStart, expandEditGroup, parsePipeline,
   resolveNamedTarget, resolveSelectedTarget, type Edit, type Step,
 } from "../state/agentCommands";
 import { reconcileCommandReceiptWithJobs } from "../state/renderQueue";
+import {
+  completedMessage, identify, inProgress, isEditRejection, newReceipt, recordFailure, verifyBarrierReply, type Receipt,
+} from "../state/commandReceipt";
 import { useSession } from "../state/session-context";
 import { viewStore } from "../viewport/viewStore";
 import type { PropsTab } from "./Sidebar";
 
-type Outcome = "applied" | "queued" | "skipped" | "uncommitted" | "cancelled" | "failed" | "awaiting_confirmation";
-type Receipt = {
-  version: 1; requestId: string; sessionId: number | null; revision: number | null; projectSequence: number | null;
-  completedGroups: number; groups: { first: number; end: number }[];
-  failedIndex: number | null; status: Outcome; code: string | null; message: string;
-  jobId?: string;
-  steps: { id: string; status: Outcome; jobId?: string }[];
-};
 const delay = () => new Promise<void>(resolve => setTimeout(resolve, 24));
-
-function isEditRejection(cause: unknown): cause is { code: "invalid" | "stale" | "rejected"; message: string; childIndex?: number } {
-  return typeof cause === "object" && cause !== null && "message" in cause && typeof cause.message === "string" &&
-    "code" in cause && (cause.code === "invalid" || cause.code === "stale" || cause.code === "rejected");
-}
 
 export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: PropsTab): void }) {
   const session = useSession();
@@ -34,6 +26,7 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
   const [atomic,setAtomic] = useState(false);
   const [pending,setPending] = useState(false);
   const [receipt,setReceipt] = useState<Receipt>();
+  const [submitted,setSubmitted] = useState<string>();
   const running = useRef(false);
   const composing = useRef(false);
   useLayoutEffect(() => {
@@ -47,11 +40,13 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
       else document.querySelector<HTMLElement>(".command-trigger")?.focus();
     };
   }, []);
-  const displayedReceipt = reconcileCommandReceiptWithJobs(receipt, session.renderJobs);
-  const commandFailed = !pending && displayedReceipt?.status === "failed";
+  const active = pending && receipt ? inProgress(receipt, receipt.steps.findIndex(s => s.status === "running"),
+    session.awaitingReplacementDecision) : receipt;
+  const displayedReceipt = reconcileCommandReceiptWithJobs(active, session.renderJobs);
+  const hasResult = !pending && submitted === text && !!displayedReceipt;
+  const commandFailed = hasResult && displayedReceipt.status === "failed";
   const start = completionStart(text);
-  const term = text.slice(start).trim().toLowerCase().split(/\s/)[0];
-  const matches = registry.filter(r => r.syntax.includes(term));
+  const matches = commandMatches(text);
   function suggest(id: string) {
     setText(text.slice(0,start) + (start ? " " : "") + id+" ");
     setIndex(-1);
@@ -61,17 +56,23 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
     if (running.current) return;
     running.current = true;
     setPending(true);
-    const result: Receipt = {
-      version: 1, requestId: crypto.randomUUID(), status: "applied", completedGroups: 0,
-      sessionId: null, revision: null, projectSequence: null, failedIndex: null, code: null,
-      message: "", steps: [], groups: [],
-    };
+    setSubmitted(text);
+    const result = newReceipt(text);
+    const requestId = result.requestId;
+    commandTiming("begin", { requestId });
     let expected = current.current.state;
+    let verified = true;
+    setReceipt(inProgress(identify(result, expected), 0, false));
     let i = 0;
     let groupEnd = 0;
     let synchronizing = false;
+    // Replacing a project or changing a budget can retire a working GPU
+    // surface. The next camera operation must wait for its replacement.
+    let waitingForSurface = false;
     try {
+      const start = performance.now();
       const steps = parsePipeline(text,atomic);
+      commandTiming("parsed", { requestId, parseMs: performance.now() - start, steps: steps.length });
       result.steps = steps.map(s=>({id:s.id,status:"skipped"}));
       for (const [position, step] of steps.entries()) {
         if (step.id === "new" && step.value !== "empty" && !current.current.presets.some(p=>p.id === step.value && p.available)) {
@@ -103,7 +104,9 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
             throw error;
           }
         } else if (step.effect === "project") {
+          setReceipt(inProgress(identify(result, state), i, false));
           expected = await actions.commandProject(step.id,step.value);
+          if (step.id === "new" || step.id === "open") waitingForSurface = true;
         } else if (step.id === "import") {
           expected = await actions.commandImport(step.value.kind, step.value.path, state!.projectSequence);
         } else if (step.id === "relink") {
@@ -151,11 +154,12 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
           }
           current.current.setCameraView(step.value);
         } else if (step.id === "camera-capture") {
-          const deadline = performance.now() + 4000;
+          const deadline = performance.now() + (waitingForSurface ? 35_000 : 4_000);
           for (;;) {
             const capture = viewStore.capture?.(state!.sessionId, state!.projectSequence);
             if (capture) {
               expected = await capture;
+              waitingForSurface = false;
               break;
             }
             if (performance.now() > deadline)
@@ -165,95 +169,86 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         } else if (step.id === "cancel") {
           const job = current.current.renderJobs.find(item => item.id === step.value && item.sessionId === state!.sessionId);
           if (!job) throw new CommandFailure("unavailable", "No render job with this ID belongs to the project.");
-          if (!actions.cancelRenderJob(job.id)) throw new CommandFailure("busy", "This render job cannot be cancelled at its current stage.");
+          if (!await actions.cancelRenderJob(job.id)) throw new CommandFailure("busy", "This render job cannot be cancelled at its current stage.");
           result.steps[i].jobId = job.id;
         } else if (step.effect === "history") {
           expected = await actions.commandHistory(step.id);
         } else if (step.id === "render") {
+          commandTiming("admission", { requestId, step: i });
           result.jobId = await actions.commandStill(result.requestId + ":" + i, step.value);
+          if (!result.jobId) throw new CommandFailure("rejected", "No render job was admitted.");
           result.steps[i].jobId = result.jobId;
+          commandTiming("queued", { requestId, jobId: result.jobId });
           result.status = "queued";
         } else if (step.id === "tab") selectTab(step.value);
-        else if (step.id === "perf") setTier(step.value);
+        else if (step.id === "perf") {
+          if (current.current.tier !== step.value) waitingForSurface = true;
+          setTier(step.value);
+        }
         else if (step.id === "hibernate") await hibernate();
         else if (step.id === "cam") {
           if (current.current.flyMode || current.current.cameraView || current.current.recordingCameraId)
             throw new CommandFailure("unavailable", "Camera unavailable. Leave Fly, camera view or recording first.");
-          const deadline = performance.now() + (step.value.kind === "fit" ? 35_000 : 4_000);
+          const deadline = performance.now() + (step.value.kind === "fit" || waitingForSurface ? 35_000 : 4_000);
           while (!viewStore.navigate?.(step.value)) {
             if (performance.now()>deadline) throw new CommandFailure("timeout", "Camera unavailable. Wait for the scene or leave Fly and Camera view.");
             await delay();
             if (current.current.state?.sessionId !== expected?.sessionId ||
                 current.current.state?.projectSequence !== expected?.projectSequence) throw new CommandFailure("stale", "Project changed");
           }
+          waitingForSurface = false;
+        }
+        if (step.effect === "project" || step.effect === "file" || step.effect === "object" ||
+            step.effect === "edit" || step.effect === "history" || step.id === "camera-capture" ||
+            step.id === "map-look" || step.id === "solar") {
+          verifyBarrierReply(step.id, state, expected);
         }
         result.groups.push({ first: i, end });
         for (;i<end;i++) result.steps[i].status = result.steps[i].id === "render" ? "queued" : "applied";
         result.completedGroups++;
         groupEnd = 0;
-        if (i === steps.length) break;
+        if (i === steps.length && step.id !== "perf" && step.id !== "camera-view") break;
         synchronizing = true;
         // React commits new session callbacks and viewport ownership asynchronously.
         const deadline = performance.now()+4000;
         do {
           const live = current.current.state;
-          if (live?.sessionId === expected?.sessionId && (live?.snapshotSequence ?? 0) >= (expected?.snapshotSequence ?? 0)) break;
+          const ready = step.id === "perf" ? current.current.tier === step.value :
+            step.id === "camera-view" ? current.current.cameraView === step.value : true;
+          if (ready && live?.sessionId === expected?.sessionId && (live?.snapshotSequence ?? 0) >= (expected?.snapshotSequence ?? 0)) break;
           if (performance.now()>deadline) throw new CommandFailure("timeout", "Committed. Refresh project state before continuing.");
           await delay();
         } while (true);
         synchronizing = false;
       }
-      result.message = steps.length+" step"+(steps.length === 1 ? "" : "s")+" completed"+(result.status === "queued" ? " · Render queued" : "");
+      result.message = completedMessage(steps, result.status === "queued");
     } catch (err) {
-      const nativeRejection = isEditRejection(err) ? err : null;
-      let msg = err instanceof Error ? err.message : nativeRejection?.message ?? String(err);
-      result.status = err instanceof DOMException && err.name === "AbortError" ? "cancelled" : "failed";
-      result.code = result.status === "cancelled" ? "cancelled" :
-        err instanceof CommandFailure ? err.code : nativeRejection?.code ?? "rejected";
-      for (const [marker, code] of [
-        ["studio.session_mismatch: ", "stale"],
-        ["studio.confirmation_required: ", "confirmation_required"],
-      ]) {
-        if (msg.startsWith(marker)) {
-          result.code = code;
-          msg = msg.slice(marker.length);
-          if (code === "confirmation_required") result.status = "awaiting_confirmation";
-          break;
-        }
-      }
-      const offset = err instanceof CommandFailure ? err.index : undefined;
-      let prefix = "";
-      if (groupEnd > i) {
-        for (let j = i; j < groupEnd; j++) result.steps[j].status = "uncommitted";
-      }
-      if (!synchronizing && groupEnd > i+1 && offset === undefined) {
-        prefix = "Steps " + (i+1) + "–" + groupEnd + " · ";
-      } else if (!synchronizing && (result.steps[i] || offset !== undefined)) {
-        const failed = i + (offset ?? 0);
-        result.failedIndex = failed;
-        if (result.steps[failed]) result.steps[failed].status = result.status;
-        prefix = "Step " + (failed+1) + " · ";
-      }
-      result.message = prefix + msg;
+      recordFailure(result, err, i, groupEnd, synchronizing);
       try {
         expected = await current.current.actions.readCommandState();
       } catch {
+        verified = false;
         result.message += " · Could not refresh the project state.";
       }
     } finally {
-      result.sessionId = expected?.sessionId ?? null;
-      result.revision = expected?.revision ?? null;
-      result.projectSequence = expected?.projectSequence ?? null;
-      setReceipt(result);
+      commandTiming("ack", { requestId, sessionId: expected?.sessionId, sequence: expected?.projectSequence, status: result.status });
+      setReceipt(identify(result, verified ? expected : undefined));
       running.current = false;
       setPending(false);
       input.current?.focus();
       input.current?.select();
     }
   }
-  return <dialog ref={dialog} className="forge-dialog command-forge" aria-labelledby="forge-title"
+  return <dialog data-agent-id="dialog.command" ref={dialog} className="forge-dialog command-forge" aria-labelledby="forge-title"
+    onKeyDown={event => {
+      if (event.key === "Escape" && !event.nativeEvent.isComposing && !composing.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!running.current) close();
+      } else cycleDialog(event);
+    }}
     onCancel={e=>{e.preventDefault(); if (!running.current) close();}}>
-    <header><h2 id="forge-title">Command Forge</h2><button className="button" disabled={pending} onClick={close}>Esc</button></header>
+    <header><h2 id="forge-title">Command Forge</h2><button data-agent-id="command.close" className="button" disabled={pending} onClick={close}>Esc</button></header>
     <form onSubmit={e=>{
       e.preventDefault();
       if (composing.current || running.current) return;
@@ -262,7 +257,7 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
     }}>
       <input autoComplete="off" spellCheck={false} ref={input} readOnly={pending} aria-label="Command" role="combobox"
         aria-controls="command-options" aria-expanded={!!matches.length} aria-autocomplete="list"
-        aria-describedby={commandFailed ? "command-result" : undefined}
+        aria-describedby={hasResult ? "command-result" : undefined}
         aria-invalid={commandFailed && displayedReceipt?.code === "invalid" ? true : undefined}
         aria-activedescendant={matches[index] ? "option-"+matches[index].id : undefined}
         data-agent-id="command-forge-input" placeholder="new bryce; sun 315 22; zscale 1.8"
@@ -284,15 +279,16 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
             document.getElementById("option-"+matches[next].id)?.scrollIntoView({block:"nearest"});
           }
         }} />
-      <button className="button button--primary" disabled={pending || !text.trim()} onClick={()=>setIndex(-1)}>Run</button>
+      <button data-agent-id="command.run" className="button button--primary" disabled={pending || !text.trim()} onClick={()=>setIndex(-1)}>Run</button>
     </form>
-    <label><input type="checkbox" checked={atomic} disabled={pending} onChange={e=>setAtomic(e.target.checked)} /> Atomic · edits only</label>
+    <label><input data-agent-id="command.atomic" type="checkbox" checked={atomic} disabled={pending} onChange={e=>setAtomic(e.target.checked)} /> Atomic · edits only</label>
     <div id="command-result" aria-live="polite" aria-atomic="true" role="status"
       data-agent-id="command-result" data-error={displayedReceipt?.code}
       data-failed-index={displayedReceipt?.failedIndex} data-status={pending
         ? (session.awaitingReplacementDecision ? "awaiting_confirmation" : "running")
         : displayedReceipt?.status}
-      data-request-id={displayedReceipt?.requestId} data-receipt-version={displayedReceipt?.version}>
+      data-request-id={displayedReceipt?.requestId} data-receipt-version={displayedReceipt?.version}
+      data-receipt={displayedReceipt && JSON.stringify(displayedReceipt)}>
       {pending ? (session.awaitingReplacementDecision ? "Choose how to handle unsaved changes." : "Running…")
         : displayedReceipt?.message ?? "Separate commands with a semicolon. Quote paths containing spaces."}
       {!pending && displayedReceipt && displayedReceipt.steps.length>1 && <div>{displayedReceipt.steps.map(s=>s.id+" "+s.status).join(" · ")}</div>}
@@ -302,8 +298,10 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         return job && <div key={job.id}>Render {job.status} · {[job.error, ...job.outputFiles ?? []].filter(Boolean).join(" · ") || job.output || "Default output folder"}</div>;
       })}
     </div>
-    <div id="command-options" role="listbox" aria-label="Command syntax">
-      {matches.map((m,i)=><button role="option" id={"option-"+m.id} key={m.id} aria-selected={i===index}
+    <div data-agent-id="command.options" id="command-options" role="listbox" aria-label="Command syntax">
+      {matches.map((m,i)=><button data-agent-id={`command.match.${m.id}`} role="option" id={"option-"+m.id} key={m.id} aria-selected={i===index}
+        title={[m.result, ...m.ranges.map(r => [r.name, r.min + "–" + r.max, r.unit].join(" ")),
+          ...m.aliases].join(" · ")}
         disabled={pending} tabIndex={-1} onClick={()=>suggest(m.id)}>{m.syntax}</button>)}
     </div>
   </dialog>;

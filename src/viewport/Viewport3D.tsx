@@ -13,10 +13,12 @@ import { compatibilityPrimitive, readCompatibilityImage, readCompatibilityModel 
 import type { CompatibilityEditor } from "./compatibilityEditor";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation, type ViewportEnvironment } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, terrainGroundSpan, type RendererPreference } from "./forge3dWebMapping";
-import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
+import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sameCursorView, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
 import { assetKey, assetRevision, assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { canvasPixel, type StudioHit } from "./viewportPicking";
+import { MotionSettle, presentedPick } from "./presentation";
+import { commandTiming, timingEnabled } from "../state/commandTiming";
 import { bridge } from "../bridge/env";
 import type {
   CameraObject,
@@ -498,6 +500,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     // Qualification enables these marks before this viewport mounts. Each frame
     // mark follows a successful renderer presentation on the visible surface.
     const traceFrames = (window as Window & { forge3dTraceViewportFrames?: boolean }).forge3dTraceViewportFrames === true;
+    const tracePresentation = (window as Window & { forge3dTracePresentation?: boolean }).forge3dTracePresentation === true;
     const scheduleFrame = () => {
       if (mounted && animation === undefined) animation = requestAnimationFrame(tick);
     };
@@ -563,6 +566,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     retryWebGpuRef.current = () => {
       interruptPresentation();
       compatibilityError = undefined;
+      compatibilityRef.current?.retry();
       terrainViewport.retryWebGpu();
     };
     const transformSurface = () => displayed && !displayed.surface.hidden && displayed.preference === preferenceRef.current &&
@@ -761,6 +765,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     const observer = new ResizeObserver(layoutChanged);
     observer.observe(container);
     window.addEventListener("resize", layoutChanged);
+    window.addEventListener("focus", layoutChanged);
+    document.addEventListener("visibilitychange", layoutChanged);
     let resolution: MediaQueryList | undefined;
     // WebView2 can change DPR without dispatching a resolution or resize event.
     const dprMonitor = window.setInterval(() => {
@@ -768,7 +774,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     }, 250);
     const resize = (dpr: number) => {
       resizePending = false;
-      if (observedDpr !== dpr) {
+      const dprChanged = observedDpr !== dpr;
+      if (dprChanged) {
         observedDpr = dpr;
         resolution?.removeEventListener("change", scheduleFrame);
         resolution = window.matchMedia(`(resolution: ${dpr || 1}dppx)`);
@@ -778,14 +785,21 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       const layoutChanged = bounds.width !== layoutBounds?.width || bounds.height !== layoutBounds?.height ||
         bounds.left !== layoutBounds?.left || bounds.top !== layoutBounds?.top;
       layoutBounds = bounds;
-      const width = container.clientWidth;
-      const height = container.clientHeight;
-      if (!width || !height) return layoutChanged;
+      const width = document.hidden ? 0 : container.clientWidth;
+      const height = document.hidden ? 0 : container.clientHeight;
       const dimensions = viewportDimensions(width, height, dpr, activeBudget.maxDpr);
       const cssChanged = lastDimensions?.cssWidth !== width || lastDimensions.cssHeight !== height;
-      if (!cssChanged && lastDimensions?.pixelRatio === dimensions.pixelRatio) return layoutChanged;
+      // Eco can retain the same raster across different display scales.
+      // Refresh the overlays and mapping without reallocating its pixels.
+      if (!cssChanged && lastDimensions?.pixelRatio === dimensions.pixelRatio) return layoutChanged || dprChanged;
       lastDimensions = dimensions;
       viewport.setDimensions(dimensions);
+      if (!dimensions.width || !dimensions.height) {
+        interruptPresentation();
+        retireCompatibility();
+        terrainViewport.suspend();
+        return layoutChanged;
+      }
       if (cssChanged) {
         camera.aspect = width / height;
         camera.updateProjectionMatrix();
@@ -819,8 +833,11 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       drag = undefined;
       if (container.hasPointerCapture(id)) container.releasePointerCapture(id);
     };
-    let navigationChanged = false;
-    let settleTimer: number | undefined;
+    let navigationChanged: false | "gesture" | "requested" = false;
+    const settle = new MotionSettle(window, () => {
+      if (tracePresentation) performance.mark("forge3d:display:settle");
+      invalidate();
+    });
     const inputSurface = (event: Event) =>
       event.target === container || event.target === terrainCanvas ||
       event.target === compatibilityRef.current?.canvas ||
@@ -903,7 +920,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1;
       const pinch = event.ctrlKey && !controlHeld ? 10 : 1;
       if (freeCamera.dolly(event.deltaY * unit * pinch)) {
-        navigationChanged = true;
+        navigationChanged = "gesture";
         scheduleFrame();
         finishCameraMove();
       }
@@ -1001,7 +1018,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           lookPending = true;
           scheduleFrame();
         } else if (drag.kind !== "look" && hostNavigates()) {
-          if (freeCamera.drag(drag.kind, dx, dy, container.clientHeight)) navigationChanged = true;
+          if (freeCamera.drag(drag.kind, dx, dy, container.clientHeight)) navigationChanged = "gesture";
           if (navigationChanged || freeCamera.damping) scheduleFrame();
         }
         drag.x = event.clientX;
@@ -1049,15 +1066,17 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
 
       const pick = gpu ? terrainViewport.pick(frame, pixel) : undefined;
       const additive = event.shiftKey || event.ctrlKey || event.metaKey;
-      const selectedIds = async () => {
-        const web = await pick;
-        if (!current()) return;
-        const hit = gpu ? web?.hit : compatibility?.pick(frame, pixel, presentation.revision);
-        if (hit === undefined) return;
-        if (import.meta.env.DEV) lastPick = { pixel, hit, projectId: frame.projectId, projectGeneration: frame.projectGeneration };
-        return hit ? [hit.id] : additive ? undefined : [];
-      };
-      void actionsRef.current.select({ displayed: presentation.session, pick: selectedIds(), isCurrent: current }, additive);
+      const selectedIds = presentedPick(pick,
+        () => gpu ? undefined : compatibility?.pick(frame, pixel, presentation.revision),
+        current, hit => {
+          if (import.meta.env.DEV) lastPick = { pixel, hit, projectId: frame.projectId, projectGeneration: frame.projectGeneration };
+          if (tracePresentation) performance.mark("forge3d:display:pick", { detail: {
+            pixel, revision: presentation.revision, generation: frame.projectGeneration,
+            object: hit?.id, elevation: hit?.elevation, distance: hit?.distance,
+          } });
+          return hit ? [hit.id] : additive ? undefined : [];
+        });
+      void actionsRef.current.select({ displayed: presentation.session, pick: selectedIds, isCurrent: current }, additive);
     };
     container.addEventListener("pointerenter", pointerEnter, true);
     container.addEventListener("pointerleave", clearHover);
@@ -1096,20 +1115,48 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (labelView) projectLabels(anchors, labelDivsRef.current, labelView, labelLayer.getBoundingClientRect());
     };
 
+    const traceDisplay = (kind: "present" | "remap") => {
+      if (!tracePresentation || !displayed || displayed.surface.hidden) return;
+      const { frame, surface, size, revision, owner } = displayed;
+      const { x, y, width, height } = surface.getBoundingClientRect();
+      performance.mark("forge3d:display:" + kind, { detail: {
+        revision, generation: frame.projectGeneration, camera: frame.camera,
+        owner, renderer: surface === terrainCanvas ? "webgpu" : "compatibility",
+        css: { x, y, width, height }, size, dimensions: frame.dimensions,
+        dpr: window.devicePixelRatio, moving: settle.moving,
+        grids: [...frame.terrains.values()].map(({ request, preview, admission }) => ({
+          id: request.objectId, resolution: preview.resolution,
+          requested: admission?.requestedResolution ?? request.resolution,
+        })),
+      } });
+    };
+
     const recordDisplay = (surface: HTMLCanvasElement | undefined, size: { width: number; height: number } | undefined,
-      presented?: TerrainPresentation) => {
+      presented?: TerrainPresentation, layoutChanged = false) => {
+      const previous = displayed;
       lastTerrain = presented;
       const session = stateRef.current;
       displayed = surface && size && session ? { frame: viewport.current, orientation: camera.quaternion.toArray(), owner, surface,
         preference: preferenceRef.current, revision: ++revision, size, session } : undefined;
+      if (timingEnabled() && displayed && !displayed.surface.hidden) {
+        commandTiming("present", { sessionId: displayed.session.sessionId, sequence: displayed.session.projectSequence, revision });
+      }
+      traceDisplay("present");
       updateAnchors(presented);
-      if (pointer && hoverTimer === undefined) sampleHover();
+      if (pointer && hoverTimer === undefined) {
+        // The raster surface also uses mesh ownership, so retain its per-frame reads.
+        const sameRay = !layoutChanged && previous?.surface === terrainCanvas && displayed?.surface === terrainCanvas &&
+          previous.size.width === displayed.size.width && previous.size.height === displayed.size.height &&
+          sameCursorView(previous.frame, displayed.frame);
+        if (!sameRay) sampleHover();
+      }
     };
 
     const drawFrame = () => {
       // A display scale change can leave the CSS box unchanged.
       const dpr = window.devicePixelRatio;
       const layoutChanged = (resizePending || dpr !== observedDpr) && resize(dpr);
+      if (!lastDimensions?.width || !lastDimensions.height) return;
       if (layoutChanged && pointer && layoutBounds) {
         const [x, y] = pointer;
         if (x < layoutBounds.left || x >= layoutBounds.right || y < layoutBounds.top || y >= layoutBounds.bottom) clearHover();
@@ -1123,6 +1170,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         }
         // CSS can remap the existing pixels without resizing or submitting a new buffer.
         if (layoutChanged && displayed) {
+          traceDisplay("remap");
           updateAnchors(lastTerrain);
           if (pointer && hoverTimer === undefined) sampleHover();
         }
@@ -1139,11 +1187,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       }
       if (displayed?.surface === terrainCanvas && backend !== "forge3d-web") interruptPresentation();
       viewport.setCamera(readCamera());
-      if (backend === "compatibility" && activeBudget.eco && navigationChanged) {
-        clearTimeout(settleTimer);
-        settleTimer = window.setTimeout(() => { settleTimer = undefined; invalidate(); }, 120);
-      }
       if (navigationChanged) {
+        settle.moved(backend, activeBudget.eco);
         if (traceFrames) performance.mark("forge3d:viewport:navigation");
         navigationChanged = false;
         cameraMoved(flyModeRef.current ? FREE_VIEW_FOCUS_DISTANCE : camera.position.distanceTo(target));
@@ -1163,7 +1208,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           const inputs = view();
           try {
             const presented = compatibility.present({ ...inputs, environment: inputs.environment?.pixels },
-              settleTimer === undefined ? activeBudget.idlePixels : activeBudget.motionPixels);
+              settle.moving ? activeBudget.motionPixels : activeBudget.idlePixels, activeBudget.runtimeBytes);
             size = presented.size;
             compatibilityReadyRef.current = presented.ready;
             compatibilitySelection = inputs.selection;
@@ -1185,14 +1230,17 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       const presented = terrainViewport.draw(inputs, previewError);
       if (presented?.submitted === false && displayed?.surface === terrainCanvas && lastTerrain?.submitted &&
           !terrainCanvas.hidden && terrainViewport.owns(lastTerrain.owner) && sameProject(displayed.frame, inputs.frame)) {
-        if (layoutChanged) updateAnchors(lastTerrain);
+        if (layoutChanged) {
+          updateAnchors(lastTerrain);
+          if (pointer && hoverTimer === undefined) sampleHover();
+        }
         return;
       }
       // Keep the camera matrix in step with the submitted pose for input.
       if (presented?.submitted) camera.updateMatrix();
       const size = presented?.submitted ? { width: presented.width, height: presented.height } : undefined;
       if (traceFrames && size && !terrainCanvas.hidden) performance.mark("forge3d:viewport:frame:webgpu");
-      recordDisplay(presented?.submitted ? terrainCanvas : undefined, size, presented);
+      recordDisplay(presented?.submitted ? terrainCanvas : undefined, size, presented, layoutChanged);
     };
     const stopOrbit = () => {
       endDrag();
@@ -1200,13 +1248,17 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       pressRef.current = null;
     };
     const interruptPresentation = () => {
+      settle.cancel();
+      if (tracePresentation) performance.mark("forge3d:display:retired");
       const previous = displayed;
       const pose = previous?.frame.camera;
       transformHandles.interrupt();
       stopOrbit();
       lookPending = false;
       flyKeys.clear();
-      if (previous && pose && previous.owner === owner && sameProject(previous.frame, viewport.current) &&
+      // A discrete Fit, Snap, Orbit or Zoom is already accepted. A tier or
+      // backend change before the next animation frame must not undo it.
+      if (navigationChanged !== "requested" && previous && pose && previous.owner === owner && sameProject(previous.frame, viewport.current) &&
           (owner !== "camera" || previous.frame.objects === viewport.current.objects)) {
         freeCamera.setPose(pose.eye, "orbitTarget" in pose.aim ? pose.aim.orbitTarget : target.toArray(), previous.orientation);
         Object.assign(camera, { fov: pose.fovYDegrees, near: pose.near, far: pose.far });
@@ -1299,7 +1351,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         camera.up.set(0, axis === "y" ? 0 : 1, axis === "y" ? -1 : 0);
         camera.lookAt(target);
         camera.up.set(0, 1, 0);
-        navigationChanged = true;
+        navigationChanged = "requested";
         scheduleFrame();
         finishCameraMove();
       },
@@ -1313,12 +1365,14 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           camera.far = fit.far * 1.05;
           camera.updateProjectionMatrix();
         }
-        navigationChanged = true;
+        navigationChanged = "requested";
         invalidate();
       },
     };
     viewStore.navigate = move => {
-      if (!hostNavigates() || recordingRef.current || drag || !displayed) return false;
+      if (!hostNavigates() || recordingRef.current || drag || !displayed || displayed.surface.hidden ||
+          displayed.session.sessionId !== stateRef.current?.sessionId || displayed.owner !== owner ||
+          displayed.preference !== preferenceRef.current || activeBudget !== budgetRef.current) return false;
       if (move.kind === "fit") {
         // A loading frame may contain only camera and light markers.
         const terrain = firstVisibleTerrain(viewport.current);
@@ -1359,7 +1413,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         stopOrbit();
         freeCamera.setPose(offset.add(target).toArray(),target.toArray());
       }
-      navigationChanged = true;
+      navigationChanged = "requested";
       invalidate();
       finishCameraMove();
       return true;
@@ -1425,11 +1479,11 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (traceFrames) performance.mark("forge3d:viewport:wake");
       const dt = THREE.MathUtils.clamp((now - lastTick) / 1000, 0, 0.1);
       lastTick = now;
-      if (hostNavigates() && freeCamera.update()) navigationChanged = true;
+      if (hostNavigates() && freeCamera.update()) navigationChanged = "gesture";
       const finishLook = lookPending && !drag;
       if (lookPending) {
         camera.quaternion.setFromEuler(flyAngles);
-        navigationChanged = true;
+        navigationChanged = "gesture";
         lookPending = false;
       }
       if (owner === "fly" && flyKeys.size) {
@@ -1440,7 +1494,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         if (x || y || z) {
           camera.position.addScaledVector(cameraAxis.set(x, 0, z).applyQuaternion(camera.quaternion), speed);
           camera.position.y += y * speed;
-          navigationChanged = true;
+          navigationChanged = "gesture";
         }
       }
       if (takeLens && navigationChanged) applyLens(takeLens);
@@ -1484,6 +1538,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (animation !== undefined) cancelAnimationFrame(animation);
       observer.disconnect();
       window.removeEventListener("resize", layoutChanged);
+      window.removeEventListener("focus", layoutChanged);
+      document.removeEventListener("visibilitychange", layoutChanged);
       resolution?.removeEventListener("change", scheduleFrame);
       window.clearInterval(dprMonitor);
       navigationRef.current = null;
@@ -1493,7 +1549,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       cameraRef.current = null;
       viewStore.navigate = null;
       viewStore.capture = null;
-      clearTimeout(settleTimer);
+      settle.cancel();
       viewStore.resolve = null;
       viewStore.cameraTransform = null;
       gridLabels?.dispose();
@@ -1985,7 +2041,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       data-terrain-ready={firstVisibleTerrain(viewport.current) ? "true" : undefined}>
       <div ref={labelLayerRef} className="viewport-cartography" hidden={mode === "rendered"} aria-hidden="true" />
       <div className="world-x-handle" hidden>
-        <button className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
+        <button data-agent-id="gizmo.world-x" className="world-x-grip" type="button" ref={xGripRef} aria-label="Move along world X"
           aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight"
           title="Move along world X · Left/Right 0.1 units · Shift 1 unit"
           onClick={event => { if (event.detail === 0) transformHandlesRef.current?.nudge(0.1); }}
@@ -2046,6 +2102,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
             <div className="viewport-rendered__scale" ref={sizeMenuRef}>
               <span>Size</span>
               <button
+                data-agent-id="render.size"
                 type="button"
                 className="viewport-rendered__scale-button"
                 aria-haspopup="menu"
@@ -2059,6 +2116,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
                 <div className="add-menu__dropdown viewport-rendered__menu" role="menu">
                   {renderScaleOptions.map((option) => (
                     <button
+                      data-agent-id={`render.size.${option.value}`}
                       key={option.value}
                       type="button"
                       role="menuitemradio"
@@ -2075,6 +2133,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
               )}
             </div>
             <button
+              data-agent-id="render.again"
               type="button"
               className="button button--small"
               disabled={render.busy}
@@ -2149,6 +2208,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           </dl>
           {!renderedMode && mapGridInterval !== null && (
             <button
+              data-agent-id="map.grid"
               type="button"
               className="map-grid-toggle"
               aria-pressed={mapGridOn}

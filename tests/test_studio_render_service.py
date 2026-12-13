@@ -544,6 +544,35 @@ def test_the_overlay_texture_follows_the_source_not_the_frame():
     assert size(stub, 900, 1200) == (900, 1200)
 
 
+@pytest.mark.parametrize("low_ram", [True, False])
+def test_ready_header_reports_effective_overlay_limits(monkeypatch, low_ram):
+    import io
+    import json
+
+    service = load_service()
+    events = []
+    adapter = types.SimpleNamespace(identity_summary=lambda: {"api": "example"})
+
+    def fake_renderer(path, *, z_scale, low_ram):
+        assert path == "fixture.tif" and z_scale == 2.0
+        # Deliberately nonstandard limits prove we report the actual instance.
+        return types.SimpleNamespace(
+            span_x=2.0, span_y=1.0, range=(5, 6), _engine_adapter=lambda: adapter,
+            _overlay_rgba_limit=2 if low_ram else 5, _overlay_byte_limit=987,
+            close=lambda: None,
+        )
+
+    monkeypatch.setattr(service, "StudioRenderer", fake_renderer)
+    monkeypatch.setattr(service, "emit", events.append)
+    config = {"dem": "fixture.tif", "zScale": 2, "lowRam": low_ram}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(config) + "\n"))
+    assert service.main() == 0
+    assert events[0]["event"] == "ready"
+    assert events[0]["overlayCache"] == {
+        "lowRam": low_ram, "maxEntries": 2 if low_ram else 5, "maxBytes": 987,
+    }
+
+
 def test_the_overlay_rgba_is_decoded_once_per_file(tmp_path):
     """A national 10 m raster costs seconds to decode; opacity changes and the
     next frames must reuse it, not read the file again."""
@@ -990,6 +1019,22 @@ def test_a_graticule_annotation_is_hidden_by_the_ridge():
     texts = [anchor["text"] for anchor in anchors]
     assert "2 degE" in texts
     assert "7 degE" not in texts
+
+
+def test_projected_graticule_allows_an_empty_grid_without_masking_bad_inputs():
+    import rasterio
+
+    service = load_service()
+    with rasterio.open(REPO / "docs" / "vp18-fixtures" / "west.tif") as dem:
+        bounds, crs = tuple(dem.bounds), str(dem.crs)
+    assert crs == "EPSG:32612"
+    assert service.graticule_geometry(bounds, crs, 1.0, True) == ([], [])
+    assert service.graticule_geometry(bounds, crs, 1.0, False) == ([], [])
+    lines, labels = service.graticule_geometry(bounds, crs, 0.00005, True)
+    assert lines and len(lines) == len(labels)
+    assert all(300000 < x < 500000 and 4000000 < y < 4200000 for line in lines for x, y in line)
+    with pytest.raises(ValueError):
+        service.graticule_geometry(bounds, crs, 0.0, True)
 
 
 def test_the_graticule_is_the_engine_own_grid():

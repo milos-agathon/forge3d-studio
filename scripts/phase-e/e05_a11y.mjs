@@ -75,6 +75,9 @@ async function keyboardRecovery(cdp, fixture) {
   const focusPath = await tabTo(cdp, 'document.activeElement?.matches(".recovery button") && document.activeElement.textContent.trim() === "Restore"');
   await key(cdp, "Space");
   await until(cdp, `__TAURI_INTERNALS__.invoke("project_state").then(s => s?.project.name === ${JSON.stringify(fixture.name)})`);
+  // The backend restores first. The banner dismisses after the recovery list
+  // refreshes and React commits the updated view.
+  await until(cdp, 'document.querySelector(".recovery") === null');
   const restored = await invoke(cdp, "project_state");
   assert.equal(restored.project.render.exposure, fixture.exposure);
   assert.ok(!await cdp.evaluate('document.querySelector(".recovery") !== null'), "Restore must dismiss the offer");

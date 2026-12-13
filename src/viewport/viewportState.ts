@@ -215,6 +215,23 @@ export function sameCursorTerrain(a: ViewportFrame, b: ViewportFrame) {
   return true;
 }
 
+/** Repainting a playback frame alone does not move the ray through the DEM. */
+export function sameCursorView(a: ViewportFrame, b: ViewportFrame): boolean {
+  const left = a.camera, right = b.camera, before = a.dimensions, after = b.dimensions;
+  if (!left || !right || !before || !after) return false;
+  if (before !== after && (before.cssWidth !== after.cssWidth || before.cssHeight !== after.cssHeight ||
+      before.width !== after.width || before.height !== after.height || before.pixelRatio !== after.pixelRatio)) return false;
+  if (left !== right) {
+    const same = (x: Triple, y: Triple) => x.every((v, i) => v === y[i]);
+    if (left.fovYDegrees !== right.fovYDegrees || left.near !== right.near || left.far !== right.far ||
+        !same(left.eye, right.eye) || !same(left.up, right.up)) return false;
+    if ("orbitTarget" in left.aim) {
+      if (!("orbitTarget" in right.aim) || !same(left.aim.orbitTarget, right.aim.orbitTarget)) return false;
+    } else if (!("forward" in right.aim) || !same(left.aim.forward, right.aim.forward)) return false;
+  }
+  return sameCursorTerrain(a, b);
+}
+
 export function viewportCameraObject(scene?: Project["scene"]) {
   return scene?.objects.find(o => o.id === scene.activeCamera && o.kind.type === "camera")
     ?? scene?.objects.find(o => o.kind.type === "camera");

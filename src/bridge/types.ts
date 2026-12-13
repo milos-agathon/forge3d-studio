@@ -473,6 +473,7 @@ export interface Applied {
 export interface EditResult {
   applied: Applied;
   state: SessionState;
+  timing?: { nativeMs: number; commitMs: number };
 }
 
 export interface RecoveryEntry {

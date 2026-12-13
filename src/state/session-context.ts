@@ -74,8 +74,9 @@ export interface SessionApi {
   budget: Budget;
   hibernate(): Promise<void>;
   presets: ScenePreset[];
-  starterTransfer: { id: string; pending: boolean; message: string } | null;
+  starterTransfer: { id: string; pending: boolean; cancelling?: boolean; message: string } | null;
   downloadStarter(id: string): Promise<void>;
+  cancelStarterDownload(): Promise<void>;
   newProjectOpen: boolean;
   awaitingReplacementDecision: boolean;
   actions: {
@@ -176,11 +177,11 @@ export interface SessionApi {
     exportFrames(directory: string): Promise<void>;
     /** Stop the running frame-sequence export between frames. */
     cancelExport(): void;
-    /** Cancel one queued job, or stop a running sequence between frames. */
-    cancelRenderJob(id: string): boolean;
+    /** Cancel the job in this session. Sequences stop between frames. */
+    cancelRenderJob(id: string): Promise<boolean>;
     /** Drop done/failed/cancelled jobs from the list. */
     clearFinishedJobs(): void;
-    restoreRecovery(id: string): Promise<void>;
+    restoreRecovery(id: string): Promise<boolean>;
     discardRecovery(id: string): Promise<void>;
     dismissError(): void;
     /** Short status message (used by viewport shortcuts). */

@@ -95,7 +95,7 @@ function TransformEditor({
 
   return (
     <>
-      <Section title="Transform">
+      <Section agentId={`object.${object.id}.transform.section`} title="Transform">
         <div className="triple">
           <NumberField agentId={"object."+object.id+".translation.x"} label="X" value={transform.translation.x} disabled={disabled} onCommit={axis("translation", "x")} />
           <NumberField agentId={"object."+object.id+".translation.y"} label="Y" value={transform.translation.y} disabled={disabled} onCommit={axis("translation", "y")} />
@@ -125,8 +125,9 @@ function TransformEditor({
         )}
       </Section>
 
-      <Section title="Object">
+      <Section agentId={`object.${object.id}.object.section`} title="Object">
         <Toggle
+          agentId={`object.${object.id}.object.visible`}
           label="Visible"
           checked={object.visible}
           onChange={(visible) =>
@@ -134,6 +135,7 @@ function TransformEditor({
           }
         />
         <Toggle
+          agentId={`object.${object.id}.object.locked`}
           label="Locked"
           checked={object.locked}
           onChange={(locked) =>
@@ -170,10 +172,11 @@ function MeshEditor({ object, primitive }: { object: SceneObject; primitive: Pri
   };
 
   return (
-    <Section title="Mesh">
+    <Section agentId={`object.${object.id}.mesh.section`} title="Mesh">
       <label className="field">
         <span className="field-label">Primitive</span>
         <select
+          data-agent-id={`object.${object.id}.mesh.shape`}
           className="input input--select"
           value={primitive.type}
           onChange={(event) => setShape(event.target.value)}
@@ -184,6 +187,7 @@ function MeshEditor({ object, primitive }: { object: SceneObject; primitive: Pri
         </select>
       </label>
       <NumberField
+        agentId={`object.${object.id}.mesh.size`}
         label={primitive.type === "sphere" ? "Radius" : "Size"}
         value={extent}
         step={0.1}
@@ -210,12 +214,14 @@ function CameraEditor({
 
   return (
     <Section
+      agentId={`object.${object.id}.camera.section`}
       title="Camera"
       actions={
         active ? (
           <span className="badge badge--active">active</span>
         ) : (
           <button
+            data-agent-id={`object.${object.id}.camera.activate`}
             type="button"
             className="text-button"
             onClick={() => void actions.apply({ type: "setActiveCamera", id: object.id })}
@@ -226,6 +232,7 @@ function CameraEditor({
       }
     >
       <NumberField
+        agentId={`object.${object.id}.camera.field-of-view`}
         label="Field of view"
         value={camera.fovDeg}
         step={1}
@@ -235,6 +242,7 @@ function CameraEditor({
       />
       <div className="pair">
         <NumberField
+          agentId={`object.${object.id}.camera.near`}
           label="Near"
           value={camera.near}
           step={0.05}
@@ -242,6 +250,7 @@ function CameraEditor({
           onCommit={(near) => commit({ ...camera, near })}
         />
         <NumberField
+          agentId={`object.${object.id}.camera.far`}
           label="Far"
           value={camera.far}
           step={10}
@@ -300,6 +309,7 @@ function SolarPositionEditor({ object }: { object: SceneObject }) {
       <span className="group-label">Sun from date &amp; place</span>
       <div className="pair">
         <NumberField
+          agentId={`object.${object.id}.solar.latitude`}
           label="Latitude"
           value={latitude}
           step={0.1}
@@ -308,6 +318,7 @@ function SolarPositionEditor({ object }: { object: SceneObject }) {
           onCommit={setLatitude}
         />
         <NumberField
+          agentId={`object.${object.id}.solar.longitude`}
           label="Longitude"
           value={longitude}
           step={0.1}
@@ -319,6 +330,7 @@ function SolarPositionEditor({ object }: { object: SceneObject }) {
       <label className="field">
         <span className="field-label">Local date &amp; time</span>
         <input
+          data-agent-id={`object.${object.id}.solar.time`}
           className="input"
           type="datetime-local"
           value={when}
@@ -326,6 +338,7 @@ function SolarPositionEditor({ object }: { object: SceneObject }) {
         />
       </label>
       <button
+        data-agent-id={`object.${object.id}.solar.apply`}
         type="button"
         className="button button--small"
         disabled={pending || !when}
@@ -369,10 +382,11 @@ function LightEditor({ object, light }: { object: SceneObject; light: LightObjec
     });
 
   return (
-    <Section title="Sun" id="light-sun">
+    <Section agentId={`object.${object.id}.sun.section`} title="Sun" id="light-sun">
       <label className="field">
         <span className="field-label">Type</span>
         <select
+          data-agent-id={`object.${object.id}.sun.type`}
           className="input input--select"
           value={light.kind}
           title="Both views light with a directional sun; point lights are not implemented in either view"
@@ -386,6 +400,7 @@ function LightEditor({ object, light }: { object: SceneObject; light: LightObjec
         </select>
       </label>
       <NumberField
+        agentId={`object.${object.id}.sun.intensity`}
         label="Intensity"
         value={light.intensity}
         step={0.1}
@@ -393,15 +408,15 @@ function LightEditor({ object, light }: { object: SceneObject; light: LightObjec
         onCommit={(intensity) => commit({ ...light, intensity })}
       />
       <div className="triple">
-        <NumberField label="R" value={light.color[0]} step={0.02} min={0} max={1} onCommit={channel(0)} />
-        <NumberField label="G" value={light.color[1]} step={0.02} min={0} max={1} onCommit={channel(1)} />
-        <NumberField label="B" value={light.color[2]} step={0.02} min={0} max={1} onCommit={channel(2)} />
+        <NumberField agentId={`object.${object.id}.sun.r`} label="R" value={light.color[0]} step={0.02} min={0} max={1} onCommit={channel(0)} />
+        <NumberField agentId={`object.${object.id}.sun.g`} label="G" value={light.color[1]} step={0.02} min={0} max={1} onCommit={channel(1)} />
+        <NumberField agentId={`object.${object.id}.sun.b`} label="B" value={light.color[2]} step={0.02} min={0} max={1} onCommit={channel(2)} />
       </div>
       <span className="group-label">Colour (linear RGB)</span>
       <div className="triple">
-        <NumberField label="Pitch" value={rotation.x} step={1} min={-90} max={90} disabled={light.kind !== "directional"} onCommit={(value) => setRotation("x", value)} />
-        <NumberField label="Yaw" value={rotation.y} step={1} min={-180} max={180} disabled={light.kind !== "directional"} onCommit={(value) => setRotation("y", value)} />
-        <NumberField label="Roll" value={rotation.z} step={1} min={-180} max={180} disabled={light.kind !== "directional"} onCommit={(value) => setRotation("z", value)} />
+        <NumberField agentId={`object.${object.id}.sun.pitch`} label="Pitch" value={rotation.x} step={1} min={-90} max={90} disabled={light.kind !== "directional"} onCommit={(value) => setRotation("x", value)} />
+        <NumberField agentId={`object.${object.id}.sun.yaw`} label="Yaw" value={rotation.y} step={1} min={-180} max={180} disabled={light.kind !== "directional"} onCommit={(value) => setRotation("y", value)} />
+        <NumberField agentId={`object.${object.id}.sun.roll`} label="Roll" value={rotation.z} step={1} min={-180} max={180} disabled={light.kind !== "directional"} onCommit={(value) => setRotation("z", value)} />
       </div>
       <span className="group-label">Direction (degrees)</span>
       {light.kind === "directional" && <SolarPositionEditor object={object} />}
@@ -419,7 +434,7 @@ function AssetsPanel() {
     (entry) => entry.actualBytes === null || entry.actualBytes !== entry.expectedBytes,
   );
   return (
-    <Section title="Assets">
+    <Section agentId="assets.section" title="Assets">
       {problems.length > 0 && (
         <p className="hint hint--boxed">
           {problems.length === 1
@@ -467,6 +482,7 @@ function AssetsPanel() {
                 {usage} use{usage === 1 ? "" : "s"}
               </span>
               <button
+                data-agent-id={`asset.${asset.id}.relink`}
                 type="button"
                 className="text-button"
                 onClick={() => void actions.relinkAsset(asset.id)}
@@ -513,7 +529,7 @@ export function RenderSettingsEditor() {
 
   return (
     <>
-      <Section title="Look presets" id="render-presets">
+      <Section agentId="render.look-presets.section" title="Look presets" id="render-presets">
         <p className="hint hint--optional">
           One click applies the whole lighting package in one undoable step;
           camera, DEM and layers are untouched. Deviations from the engine's
@@ -522,6 +538,7 @@ export function RenderSettingsEditor() {
         <div className="preset-grid">
           {RECIPES.map((recipe) => (
             <button
+              data-agent-id={`render.look.${recipe.id}`}
               key={recipe.id}
               type="button"
               className="preset"
@@ -535,23 +552,24 @@ export function RenderSettingsEditor() {
         </div>
       </Section>
 
-      <Section title="Output" id="render-output" summary={`${render.width} × ${render.height} · EV ${render.exposure.toFixed(2)}`}>
+      <Section agentId="render.output.section" title="Output" id="render-output" summary={`${render.width} × ${render.height} · EV ${render.exposure.toFixed(2)}`}>
         <div className="pair">
           {/* The render service caps a frame at 4096 px per side, so the
               field must not offer a size the renderer will refuse. */}
-          <NumberField label="Width" value={render.width} step={16} min={64} max={4096} onCommit={(width) => commit({ width: Math.round(width) })} />
-          <NumberField label="Height" value={render.height} step={16} min={64} max={4096} onCommit={(height) => commit({ height: Math.round(height) })} />
+          <NumberField agentId="render.output.width" label="Width" value={render.width} step={16} min={64} max={4096} onCommit={(width) => commit({ width: Math.round(width) })} />
+          <NumberField agentId="render.output.height" label="Height" value={render.height} step={16} min={64} max={4096} onCommit={(height) => commit({ height: Math.round(height) })} />
         </div>
-        <NumberField label="Exposure" value={render.exposure} step={0.05} min={0.05} max={8} onCommit={(exposure) => commit({ exposure })} />
+        <NumberField agentId="render.output.exposure" label="Exposure" value={render.exposure} step={0.05} min={0.05} max={8} onCommit={(exposure) => commit({ exposure })} />
         <p className="hint hint--optional">
           The renderer tone-maps with ACES at this exposure; the previews use
           the same value, so a still matches what you were looking at.
         </p>
       </Section>
 
-      <Section title="Shadows" id="render-shadows" summary={render.shadows ? `${render.shadowTechnique.toUpperCase()} · ${render.shadowResolution}` : "Off"}>
-        <Toggle label="Sun shadows" checked={render.shadows} onChange={(shadows) => commit({ shadows })} />
+      <Section agentId="render.shadows.section" title="Shadows" id="render-shadows" summary={render.shadows ? `${render.shadowTechnique.toUpperCase()} · ${render.shadowResolution}` : "Off"}>
+        <Toggle agentId="render.shadows.sun-shadows" label="Sun shadows" checked={render.shadows} onChange={(shadows) => commit({ shadows })} />
         <ChoiceField
+          agentId="render.shadows.filter"
           label="Filter"
           value={render.shadowTechnique}
           options={[
@@ -561,6 +579,7 @@ export function RenderSettingsEditor() {
           onChange={(shadowTechnique) => commit({ shadowTechnique })}
         />
         <ChoiceField
+          agentId="render.shadows.map-size"
           label="Map size"
           value={String(render.shadowResolution)}
           options={[512, 1024, 2048, 4096].map((size) => ({
@@ -572,6 +591,7 @@ export function RenderSettingsEditor() {
           hint="Applies to previews too: the Rendered viewport re-renders on orbit, so a big map costs frame time."
         />
         <Toggle
+          agentId="render.shadows.terrain-sun-shadows"
           label="Terrain sun shadows"
           checked={render.sunVisibility}
           onChange={(sunVisibility) => commit({ sunVisibility })}
@@ -579,6 +599,7 @@ export function RenderSettingsEditor() {
         {render.sunVisibility && (
           <>
             <NumberField
+              agentId="render.shadows.sun-reach"
               label="Sun reach (m)"
               value={render.sunVisibilityDistance}
               step={100}
@@ -589,6 +610,7 @@ export function RenderSettingsEditor() {
               }
             />
             <ChoiceField
+              agentId="render.shadows.ray-steps"
               label="Ray steps"
               value={String(render.sunVisibilitySteps)}
               options={[16, 32, 48, 64].map((steps) => ({
@@ -605,8 +627,9 @@ export function RenderSettingsEditor() {
         )}
       </Section>
 
-      <Section title="Post" id="render-post" summary={render.bloom.enabled ? "Bloom" : "Off"}>
+      <Section agentId="render.post.section" title="Post" id="render-post" summary={render.bloom.enabled ? "Bloom" : "Off"}>
         <Toggle
+          agentId="render.post.bloom-the-highlights"
           label="Bloom the highlights"
           checked={render.bloom.enabled}
           onChange={(enabled) => commit({ bloom: { ...render.bloom, enabled } })}
@@ -614,6 +637,7 @@ export function RenderSettingsEditor() {
         {render.bloom.enabled && (
           <>
             <NumberField
+              agentId="render.post.threshold"
               label="Threshold"
               value={render.bloom.threshold}
               step={0.05}
@@ -624,6 +648,7 @@ export function RenderSettingsEditor() {
               }
             />
             <NumberField
+              agentId="render.post.softness"
               label="Softness"
               value={render.bloom.softness}
               step={0.05}
@@ -634,6 +659,7 @@ export function RenderSettingsEditor() {
               }
             />
             <NumberField
+              agentId="render.post.intensity"
               label="Intensity"
               value={render.bloom.intensity}
               step={0.05}
@@ -646,6 +672,7 @@ export function RenderSettingsEditor() {
           </>
         )}
         <NumberField
+          agentId="render.post.vignette"
           label="Vignette"
           value={render.vignette}
           step={0.05}
@@ -660,8 +687,9 @@ export function RenderSettingsEditor() {
         </p>
       </Section>
 
-      <Section title="Stills" id="render-stills" summary={[render.stillAov.albedo || render.stillAov.normal || render.stillAov.depth ? "AOV" : null, render.stillDenoise ? "OIDN" : null].filter(Boolean).join(" · ") || "Plain"}>
+      <Section agentId="render.stills.section" title="Stills" id="render-stills" summary={[render.stillAov.albedo || render.stillAov.normal || render.stillAov.depth ? "AOV" : null, render.stillDenoise ? "OIDN" : null].filter(Boolean).join(" · ") || "Plain"}>
         <Toggle
+          agentId="render.stills.aov"
           label="AOVs next to the still (albedo · normal · depth)"
           checked={render.stillAov.albedo || render.stillAov.normal || render.stillAov.depth}
           onChange={(value) =>
@@ -669,6 +697,7 @@ export function RenderSettingsEditor() {
           }
         />
         <Toggle
+          agentId="render.stills.denoise"
           label="Denoise the still with OIDN"
           checked={render.stillDenoise}
           onChange={(stillDenoise) => commit({ stillDenoise })}
@@ -687,8 +716,9 @@ export function RenderSettingsEditor() {
         </p>
 
       </Section>
-      <Section title="Fog" id="atmosphere-fog" summary={render.fog.enabled ? `Density ${render.fog.density}` : "Off"}>
+      <Section agentId="render.fog.section" title="Fog" id="atmosphere-fog" summary={render.fog.enabled ? `Density ${render.fog.density}` : "Off"}>
         <Toggle
+          agentId="render.fog.haze"
           label="Haze"
           checked={render.fog.enabled}
           onChange={(enabled) => commit({ fog: { ...render.fog, enabled } })}
@@ -696,6 +726,7 @@ export function RenderSettingsEditor() {
         {render.fog.enabled && (
           <>
             <NumberField
+              agentId="render.fog.density"
               label="Density"
               value={render.fog.density}
               step={0.05}
@@ -704,6 +735,7 @@ export function RenderSettingsEditor() {
               onCommit={(density) => commit({ fog: { ...render.fog, density } })}
             />
             <NumberField
+              agentId="render.fog.reach"
               label="Reach"
               value={render.fog.reach}
               step={0.05}
@@ -725,6 +757,7 @@ export function RenderSettingsEditor() {
                 <div className="pair">
                   {(["R", "G", "B"] as const).map((channel, index) => (
                     <NumberField
+                      agentId={`render.fog.color.${channel}`}
                       key={channel}
                       label={channel}
                       value={render.fog.inscatter[index]}
@@ -758,8 +791,9 @@ export function RenderSettingsEditor() {
         )}
       </Section>
 
-      <Section title="Clouds" id="atmosphere-clouds" summary={render.clouds.enabled ? `${Math.round(render.clouds.coverage * 100)} %` : "Off"}>
+      <Section agentId="render.clouds.section" title="Clouds" id="atmosphere-clouds" summary={render.clouds.enabled ? `${Math.round(render.clouds.coverage * 100)} %` : "Off"}>
         <Toggle
+          agentId="render.clouds.clouds"
           label="Clouds"
           checked={render.clouds.enabled}
           onChange={(enabled) =>
@@ -769,6 +803,7 @@ export function RenderSettingsEditor() {
         {render.clouds.enabled && (
           <>
             <NumberField
+              agentId="render.clouds.coverage"
               label="Coverage"
               value={render.clouds.coverage}
               step={0.05}
@@ -779,6 +814,7 @@ export function RenderSettingsEditor() {
               }
             />
             <NumberField
+              agentId="render.clouds.density"
               label="Density"
               value={render.clouds.density}
               step={0.05}
@@ -789,6 +825,7 @@ export function RenderSettingsEditor() {
               }
             />
             <NumberField
+              agentId="render.clouds.shadow-strength"
               label="Shadow strength"
               value={render.clouds.shadowStrength}
               step={0.05}
@@ -799,6 +836,7 @@ export function RenderSettingsEditor() {
               }
             />
             <ChoiceField
+              agentId="render.clouds.field-resolution"
               label="Field resolution"
               value={render.clouds.quality}
               options={[
@@ -846,8 +884,9 @@ export function AtmosphereSection() {
 
   return (
     <>
-      <Section title="Water" id="atmosphere-water" summary={render.water.enabled ? `${Math.round(render.water.level).toLocaleString("en-US")} m` : "Off"}>
+      <Section agentId="water.section" title="Water" id="atmosphere-water" summary={render.water.enabled ? `${Math.round(render.water.level).toLocaleString("en-US")} m` : "Off"}>
         <Toggle
+          agentId="water.flood-the-low-ground"
           label="Flood the low ground"
           checked={render.water.enabled}
           onChange={(enabled) => commit({ water: { ...render.water, enabled } })}
@@ -863,6 +902,7 @@ export function AtmosphereSection() {
               </div>
             )}
             <NumberField
+              agentId="water.level"
               label="Level (m)"
               value={render.water.level}
               step={1}
@@ -870,6 +910,7 @@ export function AtmosphereSection() {
               onCommit={(level) => commit({ water: { ...render.water, level } })}
             />
             <NumberField
+              agentId="water.slope-threshold"
               label="Slope threshold"
               value={render.water.slopeThreshold}
               step={0.005}
@@ -880,6 +921,7 @@ export function AtmosphereSection() {
               }
             />
             <NumberField
+              agentId="water.roughness"
               label="Roughness"
               value={render.water.roughness}
               step={0.05}
@@ -922,8 +964,9 @@ export function SkySection() {
     Math.abs(render.skyTurbidity - 2) < 1e-6 && Math.abs(render.skyGroundAlbedo - 0.3) < 1e-6;
 
   return (
-    <Section title="Sky" id="light-sky">
+    <Section agentId="sky.section" title="Sky" id="light-sky">
       <Toggle
+        agentId="sky.sky-background"
         label="Sky background"
         checked={render.sky}
         onChange={(sky) => commit({ sky })}
@@ -943,6 +986,7 @@ export function SkySection() {
       ) : (
         <>
           <ChoiceField
+            agentId="sky.model"
             label="Model"
             value={render.skyModel}
             options={[
@@ -968,6 +1012,7 @@ export function SkySection() {
             onChange={(skyModel) => commit({ skyModel })}
           />
           <RangeField
+            agentId="sky.turbidity"
             label="Turbidity"
             value={render.skyTurbidity}
             min={1}
@@ -977,6 +1022,7 @@ export function SkySection() {
             onCommit={(skyTurbidity) => commit({ skyTurbidity })}
           />
           <RangeField
+            agentId="sky.ground-albedo"
             label="Ground albedo"
             value={render.skyGroundAlbedo}
             min={0}
@@ -986,6 +1032,7 @@ export function SkySection() {
             onCommit={(skyGroundAlbedo) => commit({ skyGroundAlbedo })}
           />
           <NumberField
+            agentId="sky.sky-exposure"
             label="Sky exposure"
             value={render.skyExposure}
             step={0.01}
@@ -1023,8 +1070,9 @@ export function EnvironmentSettings() {
     : undefined;
 
   return (
-    <Section title="Environment" id="light-environment">
+    <Section agentId="environment.section" title="Environment" id="light-environment">
       <NumberField
+        agentId="environment.environment-ibl-intensity"
         label="Environment / IBL intensity"
         value={render.iblIntensity}
         step={0.05}
@@ -1041,6 +1089,7 @@ export function EnvironmentSettings() {
       </div>
       <div className="inline-actions">
         <button
+          data-agent-id="environment.add"
           type="button"
           className="button button--small"
           title="Pick a Radiance .hdr for image-based lighting; both Material and Rendered use it"
@@ -1050,6 +1099,7 @@ export function EnvironmentSettings() {
         </button>
         {linked && (
           <button
+            data-agent-id="environment.remove"
             type="button"
             className="button button--small"
             onClick={() => void actions.clearEnvironment()}
@@ -1059,6 +1109,7 @@ export function EnvironmentSettings() {
         )}
       </div>
       <RangeField
+        agentId="environment.background-intensity"
         label="Background intensity"
         value={render.environmentBackgroundIntensity}
         min={0}
@@ -1100,16 +1151,16 @@ function MaterialEditor({ object, material }: { object: SceneObject; material: M
     commit({ ...material, baseColor });
   };
   return (
-    <Section title="Material">
+    <Section agentId={`object.${object.id}.material.section`} title="Material">
       <div className="triple">
-        <NumberField label="R" value={material.baseColor[0]} step={0.02} min={0} max={1} onCommit={channel(0)} />
-        <NumberField label="G" value={material.baseColor[1]} step={0.02} min={0} max={1} onCommit={channel(1)} />
-        <NumberField label="B" value={material.baseColor[2]} step={0.02} min={0} max={1} onCommit={channel(2)} />
+        <NumberField agentId={`object.${object.id}.material.r`} label="R" value={material.baseColor[0]} step={0.02} min={0} max={1} onCommit={channel(0)} />
+        <NumberField agentId={`object.${object.id}.material.g`} label="G" value={material.baseColor[1]} step={0.02} min={0} max={1} onCommit={channel(1)} />
+        <NumberField agentId={`object.${object.id}.material.b`} label="B" value={material.baseColor[2]} step={0.02} min={0} max={1} onCommit={channel(2)} />
       </div>
       <span className="group-label">Base colour (linear RGB)</span>
       <div className="pair">
-        <NumberField label="Roughness" value={material.roughness} step={0.05} min={0} max={1} onCommit={(roughness) => commit({ ...material, roughness })} />
-        <NumberField label="Metallic" value={material.metallic} step={0.05} min={0} max={1} onCommit={(metallic) => commit({ ...material, metallic })} />
+        <NumberField agentId={`object.${object.id}.material.roughness`} label="Roughness" value={material.roughness} step={0.05} min={0} max={1} onCommit={(roughness) => commit({ ...material, roughness })} />
+        <NumberField agentId={`object.${object.id}.material.metallic`} label="Metallic" value={material.metallic} step={0.05} min={0} max={1} onCommit={(metallic) => commit({ ...material, metallic })} />
       </div>
       <div className="readout readout--compact">
         <dt>Texture</dt>
@@ -1117,6 +1168,7 @@ function MaterialEditor({ object, material }: { object: SceneObject; material: M
       </div>
       <div className="inline-actions">
         <button
+          data-agent-id={`object.${object.id}.material.texture`}
           type="button"
           className="button button--small"
           onClick={() => void actions.importMaterialTexture()}
@@ -1125,6 +1177,7 @@ function MaterialEditor({ object, material }: { object: SceneObject; material: M
         </button>
         {texture && (
           <button
+            data-agent-id={`object.${object.id}.material.remove-texture`}
             type="button"
             className="button button--small"
             onClick={() => void actions.clearMaterialTexture()}
@@ -1169,7 +1222,7 @@ function TerrainEditor({
     terrain.dimensions === null ? "—" : `${terrain.dimensions[0]} × ${terrain.dimensions[1]} px`;
 
   return (
-    <Section title="Terrain">
+    <Section agentId={`terrain.${terrain.asset}.terrain.section`} title="Terrain">
       <div className="readout">
         <dt>DEM</dt>
         <dd>{asset?.name ?? "missing asset"}</dd>
@@ -1182,6 +1235,7 @@ function TerrainEditor({
       </div>
 
       <Toggle
+        agentId={`terrain.${terrain.asset}.terrain.hillshade`}
         label="Hillshade (relief shading)"
         checked={hillshade}
         onChange={(value) => void actions.setHillshade(value)}
@@ -1195,6 +1249,7 @@ function TerrainEditor({
           Solid mesh · {terrainResolution} × {terrainResolution}{budget.eco && " · Eco max 64"}
         </span>
         <input
+          data-agent-id={`terrain.${terrain.asset}.resolution`}
           className="slider"
           type="range"
           min={32}
@@ -1208,6 +1263,7 @@ function TerrainEditor({
 
       <div className="inline-actions">
         <button
+          data-agent-id={`terrain.${terrain.asset}.change`}
           type="button"
           className="button button--small"
           onClick={() => void actions.importTerrainDem()}
@@ -1292,7 +1348,7 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
   }, [projectId, projectGeneration, object.id, revision]);
 
   return (
-    <Section title="Mesh">
+    <Section agentId={`object.${object.id}.mesh.section`} title="Mesh">
       <div className="readout">
         <dt>Source</dt>
         <dd>glTF/GLB asset</dd>
@@ -1311,6 +1367,7 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
         <label className="field">
           <span className="field-label">Node</span>
           <select
+            data-agent-id={`object.${object.id}.mesh.node`}
             className="input input--select"
             value={current ?? ""}
             title="Draw the whole file, or only the selected node's subtree"
@@ -1359,7 +1416,7 @@ export function ObjectProperties() {
 
   if (selectedObjects.length === 0) {
     return (
-      <Section title="Object" id="object-none">
+      <Section agentId="object.section" title="Object" id="object-none">
         <p className="hint">
           Nothing is selected. Pick an object in the scene tree (or the
           viewport) to edit its transform, material and kind-specific settings.
@@ -1375,7 +1432,7 @@ export function ObjectProperties() {
 
   if (selectedObjects.length > 1) {
     return (
-      <Section title="Object" id="object-multi">
+      <Section agentId="object.section" title="Object" id="object-multi">
         <p className="hint">
           {selectedObjects.length} objects selected. Transform editing is
           one object at a time for now.
@@ -1406,8 +1463,9 @@ export function ObjectProperties() {
 
   return (
     <>
-      <Section title="Identity" id="object-identity">
+      <Section agentId={`object.${object.id}.identity.section`} title="Identity" id="object-identity">
         <TextField
+          agentId={`object.${object.id}.identity.name`}
           label="Name"
           value={object.name}
           onCommit={(name) =>
@@ -1457,7 +1515,7 @@ export function ObjectProperties() {
         />
       )}
       {object.kind.type === "light" && (
-        <Section title="Light" id="object-light">
+        <Section agentId={`object.${object.id}.light.section`} title="Light" id="object-light">
           <p className="hint">
             Intensity, colour, direction and solar placement are the scene's
             lighting rig — they live in the <strong>Lighting</strong> tab so the
@@ -1477,7 +1535,7 @@ export function ProjectFacts() {
 
   return (
     <>
-      <Section title="Project" id="scene-project">
+      <Section agentId="project.section" title="Project" id="scene-project">
         <div className="readout">
           <dt>Name</dt>
           <dd>{project.name}</dd>
@@ -1495,7 +1553,7 @@ export function ProjectFacts() {
           <dd>{state.dirty ? "unsaved changes" : "saved"}</dd>
         </div>
       </Section>
-      <Section title="Scene" id="scene-facts">
+      <Section agentId="scene.section" title="Scene" id="scene-facts">
         <div className="readout">
           <dt>Objects</dt>
           <dd>{project.scene.objects.length}</dd>
@@ -1524,7 +1582,7 @@ export function LightRig() {
 
   if (!sun || sun.kind.type !== "light") {
     return (
-      <Section title="Sun" id="light-sun">
+      <Section agentId="sun.section" title="Sun" id="light-sun">
         <p className="hint">
           The scene has no visible directional light. Both the preview and the
           renderer need one: add it from the scene tree, or undo the change that

@@ -1,4 +1,5 @@
 import { isEditable } from "./state/shortcuts";
+import { useKeyboardHints } from "./components/keyboardHints";
 import { useEffect, useState } from "react";
 
 import { EmptyState } from "./components/EmptyState";
@@ -67,6 +68,7 @@ export default function App() {
   const [showHints, setShowHints] = useState(() => {
     try { return localStorage.getItem("studio.ui.hints") !== "off"; } catch { return true; }
   });
+  useKeyboardHints(showHints);
   const selectTab = (tab: PropsTab) => {
     setShown(tab);
     setSidebarOpen(true);
@@ -103,7 +105,8 @@ export default function App() {
             <section className="workspace__center">
               <RecoveryBanner dismissed={recoveryDismissed} onDismiss={dismissRecovery} />
               {compatibility && (
-                <div className="terrain-compatibility" role="status" data-terrain-compatibility={compatibility.reason}>
+                <div className="terrain-compatibility" role="status" tabIndex={0} aria-label="Terrain compatibility"
+                  data-agent-id="terrain.compatibility" data-terrain-compatibility={compatibility.reason}>
                   <span>{terrainCompatibilityMessages[compatibility.reason].notice}
                     {compatibility.saveRequiresCopy && " Use Save As to preserve the original file."}</span>
                 </div>
@@ -136,6 +139,7 @@ export default function App() {
           <div className="toast toast--error" role="alert">
             <span>{error}</span>
             <button
+              data-agent-id="error.dismiss"
               type="button"
               className="toast__close"
               aria-label="Dismiss error"
@@ -145,7 +149,7 @@ export default function App() {
             </button>
           </div>
         )}
-        {notice && <div className="toast">{notice}</div>}
+        {notice && <div className="toast" role="status">{notice}</div>}
       </div>
     </div>
   );
