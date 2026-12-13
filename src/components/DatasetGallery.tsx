@@ -88,6 +88,7 @@ function DatasetCard({
   const ready = Boolean(entry.path);
   return (
     <button
+      data-agent-id={`gallery.${entry.name}`}
       type="button"
       className="preset dataset"
       disabled={disabled}

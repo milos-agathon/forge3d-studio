@@ -1,0 +1,11 @@
+{
+  "_note": "Standard installer in rev3-20261207T200616214Z. Its source-before.json pins the exact project.rs bytes at this revision.",
+  "provenanceSha256": "8a34bbb1093b1a7f9f344f9956df0a9b344c29d8626320322f6ff7416b8072d1",
+  "studioShellSha256": "4dd84571d8bd9ebf99ab1b3d70c8df706e3a6ffc347cdf7c69de7ad290e36351",
+  "schemaSourceSha256": "62f271752786369c66bb0ae47f8978237488f49b7c61554b94ca43bb9f667803",
+  "studioInstallerSha256": "e759834b4fcc4affff1c79e1fe2b8836973e24df8b775e642e5922f62945f761",
+  "studioInstallerNote": "Previous supported Standard installer used by the E04 lifecycle rollback lane",
+  "engineWheelSha256": "546a9f2f03054024e0a2eaa990a13333d051dd9682358be9b085ba36ab6eefc5",
+  "engineWheelNote": "Pinned control 98040910 (identifies as 1.49.0)",
+  "source": "8f7531b5ac9d1e05d35ff103f716606e36c69471"
+}

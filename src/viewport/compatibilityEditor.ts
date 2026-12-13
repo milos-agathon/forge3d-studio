@@ -2,8 +2,9 @@ import type { Primitive } from "../bridge/types";
 import { assetKey, assetSource, sameProject, type AssetSource } from "./assetIdentity";
 import { rampColor, type RampStop } from "./colormap";
 import { compatibilityBounds, compatibilityFit, compatibilityShadows,
-  drawCompatibilityFrame, rasterScratch, type CompatibilityGeometry, type CompatibilityImage, type CompatibilityMaterial,
-  type CompatibilityBounds, type CompatibilityPickBuffer, type CompatibilitySky, type CompatibilitySurface } from "./compatibilityRaster";
+  drawCompatibilityFrame, rasterScratch, trimRasterScratch, type CompatibilityGeometry, type CompatibilityImage, type CompatibilityMaterial,
+  type CompatibilityBounds, type CompatibilitySky, type CompatibilitySurface } from "./compatibilityRaster";
+import { RasterFrames, traceAllocation } from "./frameMemory";
 import type { DisplayedPose } from "./transformRig";
 import type { Pixel, StudioHit } from "./viewportPicking";
 import type { TransformPreview, ViewportFrame, ViewportModel, ViewportObject, ViewportTerrain } from "./viewportState";
@@ -49,7 +50,7 @@ interface PresentedFrame {
 
 export interface CompatibilityEditor {
   canvas: HTMLCanvasElement;
-  present(view: Presentation, maxPixels?: number): PresentedFrame;
+  present(view: Presentation, maxPixels?: number, memoryLimit?: number): PresentedFrame;
   pick(frame: ViewportFrame, pixel: Pixel, revision: number): StudioHit | null | undefined;
   displayedObject(frame: ViewportFrame, id: string, allowPrevious: boolean): (Size & {
     object: ViewportObject;
@@ -57,6 +58,7 @@ export interface CompatibilityEditor {
     camera: DisplayedPose["camera"];
   }) | undefined;
   fit(): ReturnType<typeof compatibilityFit> | undefined;
+  retry(): void;
   dispose(): void;
 }
 
@@ -178,10 +180,9 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   let assetVersion = 0;
   let pending = false;
   let problem: string | undefined;
-  let image: ImageData | undefined;
-  let depth = new Float32Array();
+  const buffers = new RasterFrames();
   const scratch = rasterScratch();
-  let picks: CompatibilityPickBuffer | undefined;
+  const traceCosts = (globalThis as { forge3dTraceRasterCosts?: boolean }).forge3dTraceRasterCosts === true;
   let scene: ReturnType<typeof buildScene> | undefined;
   let displayed: { frame: ViewportFrame; size: Size; scene: ReturnType<typeof buildScene>;
     surfaces: readonly CompatibilitySurface[]; projection: ReturnType<typeof drawCompatibilityFrame> } | undefined;
@@ -233,7 +234,8 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     }
   }
 
-  function buildScene({ frame, failedTerrains, environment, objectPreview }: Presentation, previewKey: string | undefined) {
+  function buildScene({ frame, failedTerrains, environment, objectPreview }: Presentation, previewKey: string | undefined,
+    costs?: Record<string, number>) {
     retained.clear();
     pending = false;
     problem = undefined;
@@ -303,36 +305,62 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       sunShadows: frame.settings.sunShadows, terrainShadows: frame.settings.terrainSunShadows,
       shadowResolution: frame.settings.shadowResolution,
     };
+    const shadowStart = costs ? performance.now() : 0;
     const shadows = compatibilityShadows(surfaces, bounds, lighting);
+    if (costs) costs.shadowsMs = performance.now() - shadowStart;
     surfaces.push(...markers);
     if (frame.settings.gridVisible && !frame.objects.some(object => object.kind.type === "terrain")) surfaces.push(grid);
     const outlines = new Map<string, CompatibilitySurface | undefined>();
-    return { frame, failedTerrains, environment, previewKey, assetVersion, hierarchy, surfaces, bounds,
+    const textures = new Set(surfaces.map(surface => surface.material.texture?.data).filter(Boolean));
+    const drapeBytes = [...textures].reduce((bytes, texture) => bytes + (texture?.byteLength ?? 0), 0);
+    let opaque = 0, blended = 0, geometryBytes = 0;
+    for (const { geometry, material } of surfaces) {
+      const vertices = geometry.positions.length / 3;
+      if (material.alpha === "blend" && !solid) blended += vertices;
+      else opaque = Math.max(opaque, vertices);
+      geometryBytes += geometry.positions.byteLength + (geometry.indices?.byteLength ?? 0) +
+        (geometry.uv?.byteLength ?? 0) + (geometry.colours?.byteLength ?? 0) + 8 * (geometry.elevations?.length ?? 0);
+    }
+    // Reserve numeric fields for world, view, shadow, UV, RGBA and elevation.
+    // Object headers are included in process measurements, not typed-array sizes.
+    const scratchBytes = geometryBytes + (opaque + blended) * 16 * 8 + (shadows?.bytes ?? 0);
+    trimRasterScratch(scratch, Math.min(opaque, 65536));
+    return { frame, failedTerrains, environment, previewKey, assetVersion, hierarchy, surfaces, bounds, drapeBytes, scratchBytes,
       lighting, shadows, pending, problem, outlines };
   }
 
-  function present(view: Presentation, maxPixels = 2_500_000): PresentedFrame {
+  function present(view: Presentation, maxPixels = 2_500_000, memoryLimit = 1024 ** 3): PresentedFrame {
     const { frame, failedTerrains, environment, selection, objectPreview } = view;
     if (signal.aborted || !frame.dimensions || !frame.camera) return { ready: false };
+    const costs: Record<string, number> | undefined = traceCosts ? { shadowsMs: 0 } : undefined;
+    const start = costs ? performance.now() : 0;
     const previewKey = objectPreview && JSON.stringify(objectPreview);
     const sameFailures = scene?.failedTerrains.size === failedTerrains.size &&
       [...failedTerrains].every(([id, reason]) => scene?.failedTerrains.get(id) === reason);
-    if (!scene || !sameProject(scene.frame, frame) || scene.frame.objects !== frame.objects ||
+    if (scene && !sameProject(scene.frame, frame)) {
+      buffers.dispose();
+      displayed = scene = undefined;
+      canvas.hidden = true;
+    }
+    if (!scene || scene.frame.objects !== frame.objects ||
         scene.frame.terrains !== frame.terrains || scene.frame.settings !== frame.settings ||
         scene.previewKey !== previewKey || !sameFailures || scene.assetVersion !== assetVersion || scene.environment !== environment) {
-      scene = buildScene(view, previewKey);
+      scene = buildScene(view, previewKey, costs);
     }
     const size = frame.dimensions;
-    const scale = Math.min(1, Math.sqrt(maxPixels / (size.width * size.height)));
-    const width = Math.max(1, Math.floor(size.width * scale)), height = Math.max(1, Math.floor(size.height * scale));
-    if (!image || image.width !== width || image.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
-      image = context!.createImageData(width, height);
-      depth = new Float32Array(width * height);
-      picks = { owners: new Uint32Array(width * height), inverseDepth: new Float32Array(width * height),
-        elevation: new Float32Array(width * height) };
+    if (!size.width || !size.height) {
+      canvas.hidden = true;
+      displayed = undefined;
+      buffers.dispose();
+      return { ready: false };
     }
+    const stagedAt = costs ? performance.now() : 0;
+    const pending = buffers.stage(size.width, size.height, maxPixels,
+      (w,h) => context!.createImageData(w,h), memoryLimit,
+      { drapeBytes: scene.drapeBytes, scratchBytes: scene.scratchBytes });
+    const { image, depth, picks } = pending;
+    const preparedAt = costs ? performance.now() : 0;
+    const { width, height } = image;
     const surfaces = [...scene.surfaces];
     for (const id of selection) {
       if (!scene.outlines.has(id)) {
@@ -342,17 +370,37 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       const outline = scene.outlines.get(id);
       if (outline) surfaces.push(outline);
     }
-    const projection = drawCompatibilityFrame(image, depth, frame.camera, surfaces, scene.lighting, scene.shadows, picks, scratch);
+    const drawStart = costs ? performance.now() : 0;
+    const projection = drawCompatibilityFrame(image, depth, frame.camera, surfaces, scene.lighting, scene.shadows, picks, scratch, costs);
+    const resizeStart = costs ? performance.now() : 0;
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    const copyStart = costs ? performance.now() : 0;
     context!.putImageData(image, 0, 0);
+    const copiedAt = costs ? performance.now() : 0;
+    buffers.publish(pending);
     canvas.hidden = false;
     const bufferSize = { width, height };
     displayed = { frame, size: bufferSize, scene, surfaces, projection };
+    if (costs) {
+      const end = performance.now();
+      performance.mark("forge3d:raster:frame", { detail: {
+        ...costs, sceneMs: Math.max(0, stagedAt - start - costs.shadowsMs), stageMs: preparedAt - stagedAt,
+        outlinesMs: drawStart - preparedAt, drawMs: resizeStart - drawStart, resizeMs: copyStart - resizeStart,
+        copyMs: copiedAt - copyStart, publishMs: end - copiedAt, totalMs: end - start,
+        width, height, retainedBytes: buffers.retainedBytes, scratchVertices: scratch.vertices.length,
+        drapeBytes: scene.drapeBytes, scratchBytes: scene.scratchBytes, generation: frame.projectGeneration,
+      } });
+    }
     return { size: bufferSize, ready: !scene.pending, problem: scene.problem };
   }
 
   return {
     canvas, present,
+    retry: () => buffers.retry(),
     pick(frame, [x, y], revision) {
+      const start = traceCosts ? performance.now() : 0;
+      const picks = buffers.active?.picks;
       if (canvas.hidden || displayed?.frame !== frame || !frame.camera || !picks) return;
       const { size, surfaces, projection, scene } = displayed;
       if (x < 0 || y < 0 || x >= size.width || y >= size.height) return;
@@ -363,9 +411,13 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       const inverseDepth = picks.inverseDepth[pixel];
       const offset = projection.ray(x + 0.5, y + 0.5).map(axis => axis / inverseDepth);
       const kind = object.kind.type;
-      return { id: object.id, kind, frameRevision: revision, distance: Math.hypot(...offset),
+      const hit = { id: object.id, kind, frameRevision: revision, distance: Math.hypot(...offset),
         worldPosition: frame.camera.eye.map((axis, i) => axis + offset[i]) as Point,
         elevation: kind === "terrain" ? picks.elevation[pixel] : undefined };
+      if (traceCosts) performance.mark("forge3d:raster:pick", { detail: {
+        revision, generation: frame.projectGeneration, pickMs: performance.now() - start,
+      } });
+      return hit;
     },
     displayedObject(frame, id, allowPrevious) {
       const camera = displayed?.frame.camera;
@@ -400,8 +452,13 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       prune(models);
       prune(images);
       prune(ramps);
-      displayed = scene = image = picks = undefined;
-      depth = new Float32Array();
+      displayed = scene = undefined;
+      buffers.dispose();
+      trimRasterScratch(scratch);
+      traceAllocation("compatibility-dispose", {
+        retainedBytes: buffers.retainedBytes, scratchVertices: scratch.vertices.length,
+        retainedAssets: models.size + images.size + ramps.size,
+      });
       canvas.width = canvas.height = 0;
       canvas.remove();
     },

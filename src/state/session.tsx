@@ -1,4 +1,5 @@
 import { UnsavedDialog, type Decision } from "../components/UnsavedDialog";
+import { commandTiming } from "./commandTiming";
 import { initialTier, resolveBudget, type PerformanceTier } from "./performanceProfile";
 import {
   useCallback,
@@ -18,7 +19,7 @@ import { autosaveStatusReader, SessionSnapshots, type SelectionInput } from "./s
 import { base64ToArrayBuffer, inspectGltf, putAssetBytes } from "../viewport/assets";
 import { assetRevision, assetSource } from "../viewport/assetIdentity";
 import { findRecipe, type RecipeId } from "./recipes";
-import { CommandFailure, resolveNamedTarget, validateAssetPath, type ImportKind, type LayerCommand } from "./agentCommands";
+import { CommandFailure, resolveNamedTarget, validateAssetPath, validateImportPath, type ImportKind, type LayerCommand } from "./agentCommands";
 import type { DatasetKind } from "./datasets";
 import {
   StillAdmissions,
@@ -138,7 +139,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const replacing = useRef(false);
   const [presets, setPresets] = useState<ScenePreset[]>([]);
   const [starterTransfer, setStarterTransfer] = useState<SessionApi["starterTransfer"]>(null);
-  const downloading = useRef(false);
+  const downloading = useRef<string | null>(null);
   const catalogVersion = useRef(0);
 
   const refreshStarters = useCallback(async () => {
@@ -155,10 +156,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   async function downloadStarter(id: string) {
     const preset = presets.find(item => item.id === id);
     if (!preset?.downloadBytes || downloading.current) return;
-    downloading.current = true;
+    const requestId = crypto.randomUUID();
+    downloading.current = requestId;
     setStarterTransfer({id, pending: true, message: "Downloading " + preset.name + "…"});
     try {
-      await bridge.downloadStarter(id);
+      await bridge.downloadStarter(id, requestId);
       const rows = await refreshStarters();
       if (!rows?.some(item => item.id === id && item.available)) throw new Error("Starter data unavailable");
       setStarterTransfer({id, pending: false, message: preset.name + " is ready. Select it to open."});
@@ -166,7 +168,27 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       await refreshStarters().catch(() => undefined);
       setStarterTransfer({id, pending: false, message: String(error) + " Select the download again to retry."});
     } finally {
-      downloading.current = false;
+      downloading.current = null;
+    }
+  }
+  async function cancelStarterDownload() {
+    const requestId = downloading.current;
+    if (!requestId || !starterTransfer?.pending || starterTransfer.cancelling) return;
+    setStarterTransfer({ ...starterTransfer, cancelling: true, message: "Cancelling download…" });
+    try {
+      // The command can reach the worker before the download has started.
+      // Only retry while this exact request is still in flight.
+      for (let attempt = 0; attempt < 4 && requestId === downloading.current; attempt++) {
+        if (await bridge.cancelStarterDownload(requestId)) return;
+        await new Promise(resolve => setTimeout(resolve, 75));
+      }
+      if (requestId === downloading.current) {
+        setStarterTransfer({ ...starterTransfer, message: "Checking the download. Try Cancel again if needed." });
+      }
+    } catch (error) {
+      if (requestId === downloading.current) {
+        setStarterTransfer({ ...starterTransfer, message: "Could not cancel this download. "+String(error) });
+      }
     }
   }
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -191,6 +213,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         width: number;
         height: number;
         exclusive?: boolean;
+        dispatched?: boolean;
         sequence?: number;
         engineFingerprint?: string | null;
         view?: Promise<RenderView | undefined>;
@@ -260,14 +283,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     (async () => {
       try {
-        const [shellInfo, snapshot, entries] = await Promise.all([
+        const [shellInfo, [generation, snapshot], entries] = await Promise.all([
           bridge.info(),
-          bridge.state(),
+          bridge.initialSession(),
           bridge.listRecovery(),
         ]);
         if (cancelled) return;
         setInfo(shellInfo);
-        snapshots.initialize(snapshot);
+        snapshots.initialize(snapshot, generation);
         setRecovery(entries);
       } catch (cause) {
         if (!cancelled) fail(cause);
@@ -355,14 +378,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [fail]);
 
   const applyCommand = useCallback(
-    async (command: Command, terrainGeneration?: number, expectedSequence?: number | Promise<number | null>, detailed = false) => {
+    async (command: Command, terrainGeneration?: number, expectedSequence?: number | Promise<number | null>, detailed = false, expectedAssetSha256?: string) => {
       if (expectedSequence === undefined) viewStore.cancelTransformPreview?.();
       try {
         const result = await snapshots.orderHistory(sessionId, () => requestProjectSnapshot(
           async id => {
             const sequence = expectedSequence instanceof Promise ? await expectedSequence : expectedSequence;
             if (sequence === null) return null;
-            return bridge.applyCommand(command, id, terrainGeneration, sequence, detailed);
+            return bridge.applyCommand(command, id, terrainGeneration, sequence, detailed, expectedAssetSha256);
           },
           () => {
             const relinked = relinkedAssets(command);
@@ -500,6 +523,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const picked = command?.path ?? await openDialog({ multiple: false, filters: [MESH_FILTER] });
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
+      validateImportPath(path, "gltf");
 
       setBusy(true);
       const payload = await bridge.readMeshFile(path);
@@ -654,7 +678,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       });
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
-      const payload = await validateRasterFile(path);
+      const payload = await validateRasterFile(validateImportPath(path, "material"));
       const asset = {
         id: crypto.randomUUID(),
         name: path.split(/[\\/]/).pop() ?? "texture.png",
@@ -707,7 +731,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       });
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
-      const payload = await validateEnvironmentFile(path);
+      const payload = await validateEnvironmentFile(validateImportPath(path, "hdri"));
       const asset = {
         id: crypto.randomUUID(),
         name: path.split(/[\\/]/).pop() ?? "environment.hdr",
@@ -761,28 +785,27 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const path = typeof picked === "string" ? picked : null;
         if (!path) return;
         const asset = state?.project.assets.find(item => item.id === assetId);
-        if (command && !asset) throw new CommandFailure("unavailable", "The asset is missing from this project.");
+        if (!asset) throw new CommandFailure("unavailable", "The asset is missing from this project.");
         const prepared = await prepareSourceChange(async () => {
-          if (command && asset) {
-            validateAssetPath(path, asset.kind);
-            if (asset.kind === "dem") await bridge.terrainPreview(path, 48);
-            else if (asset.kind === "hdr") await validateEnvironmentFile(path);
-            else if (asset.kind === "gltf" || asset.kind === "glb") {
-              const payload = await bridge.readMeshFile(path);
-              await inspectGltf(base64ToArrayBuffer(payload.base64), payload.name);
-            } else if (asset.kind === "orthophoto") {
-              if (/\.tiff?$/i.test(path)) await bridge.rasterPreview(path, 64);
-              else await validateRasterFile(path);
-            } else {
-              const terrain = state?.project.scene.objects.find(object => object.kind.type === "terrain");
-              const demId = terrain?.kind.type === "terrain" ? terrain.kind.asset : undefined;
-              const dem = state?.project.assets.find(entry => entry.id === demId);
-              if (!dem || !(await bridge.vectorGeometry(dem.path, path)).ok) {
-                throw new CommandFailure("invalid", "Could not read the vector source against the project DEM.");
-              }
+          validateAssetPath(path, asset.kind);
+          const fingerprint = await bridge.assetFingerprint(path);
+          if (asset.kind === "dem") await bridge.terrainPreview(path, 48);
+          else if (asset.kind === "hdr") await validateEnvironmentFile(path);
+          else if (asset.kind === "gltf" || asset.kind === "glb") {
+            const payload = await bridge.readMeshFile(path);
+            await inspectGltf(base64ToArrayBuffer(payload.base64), payload.name);
+          } else if (asset.kind === "orthophoto") {
+            if (/\.tiff?$/i.test(path)) await bridge.rasterPreview(path, 64);
+            else await validateRasterFile(path);
+          } else {
+            const terrain = state?.project.scene.objects.find(object => object.kind.type === "terrain");
+            const demId = terrain?.kind.type === "terrain" ? terrain.kind.asset : undefined;
+            const dem = state?.project.assets.find(entry => entry.id === demId);
+            if (!dem || !(await bridge.vectorGeometry(dem.path, path)).ok) {
+              throw new CommandFailure("invalid", "Could not read the vector source against the project DEM.");
             }
           }
-          return bridge.fileSize(path);
+          return { byteSize: await bridge.fileSize(path), fingerprint };
         }, assetId);
         requireFileCommit(prepared?.isCurrent(), command);
         if (!prepared?.isCurrent()) return;
@@ -790,8 +813,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           type: "setAssetPath",
           id: assetId,
           path,
-          byteSize: prepared.value,
-        }, prepared.generation, command?.sequence, !!command);
+          byteSize: prepared.value.byteSize,
+        }, prepared.generation, command?.sequence ?? state?.projectSequence, !!command, prepared.value.fingerprint);
         requireFileCommit(applied, command);
         if (applied && snapshots.owns(sessionId)) flash("Asset relinked");
       } catch (cause) {
@@ -811,7 +834,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const path = typeof picked === "string" ? picked : null;
       if (!path) return;
       setBusy(true);
-      const prepared = await prepareSourceChange(() => path);
+      const prepared = await prepareSourceChange(() => validateImportPath(path, "dem"));
       const generation = prepared?.generation;
       const ready = generation !== undefined && prepared?.isCurrent();
       requireFileCommit(ready, command);
@@ -889,7 +912,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     kind: "imagery" | "vector" | "polygon", path: string, sequence?: number,
     colour?: [number, number, number, number],
   ) => {
-    if (sequence !== undefined) {
+    // Both picker and palette must reject invalid geometry before registration.
+    const expected = sequence ?? state?.projectSequence;
+    {
       const project = state?.project;
       const terrain = project?.scene.objects.find(object => object.kind.type === "terrain");
       const assetId = terrain?.kind.type === "terrain" ? terrain.kind.asset : undefined;
@@ -908,9 +933,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
     }
     const result = await requestProjectSnapshot(id => {
-      if (kind === "imagery") return bridge.addImageryLayer(path, id, 0.82, sequence);
-      if (kind === "vector") return bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1], 2, sequence);
-      return bridge.addPolygonLayer(path, id, colour ?? [0.2, 0.55, 0.75, 0.7], sequence);
+      if (kind === "imagery") return bridge.addImageryLayer(path, id, 0.82, expected);
+      if (kind === "vector") return bridge.addVectorLayer(path, id, [0.9, 0.29, 0.1, 1], 2, expected);
+      return bridge.addPolygonLayer(path, id, colour ?? [0.2, 0.55, 0.75, 0.7], expected);
     });
     if (sequence !== undefined && !result) throw new CommandFailure("stale", "Project changed before the layer was added.");
     return result;
@@ -1019,6 +1044,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         visible: true,
         type: "plate",
         title,
+        caption: "",
         northArrow: true,
         scaleBar: true,
         legend: true,
@@ -1151,6 +1177,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const updateJob = useCallback(
     (id: string, patch: Partial<Omit<RenderJob, "id">>) => {
       commitJobs(patchJob(jobsRef.current, id, patch));
+      if (patch.status) commandTiming("job", { jobId: id, status: patch.status, published: patch.outputFiles?.length });
     },
     [commitJobs],
   );
@@ -1178,6 +1205,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               updateJob(job.id, { status: "cancelled" });
               continue;
             }
+            if (spec) spec.dispatched = true;
             const frame = await bridge.renderStill(
               job.output || null,
               view,
@@ -1188,11 +1216,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               job.id,
               job.requestId ?? job.id,
             );
-            // A still cannot be interrupted mid-frame; a cancel requested
-            // while it ran still writes the file, so report the truth.
-            const cancelled = cancelledJobs.current.has(job.id);
+            // A successful reply won the final-link race. A later cancellation
+            // must not erase the file list or relabel that export.
             updateJob(job.id, {
-              status: cancelled ? "cancelled" : "done",
+              status: "done",
               done: 1,
               output: frame.path ?? job.output,
               outputFiles: frame.outputFiles,
@@ -1453,22 +1480,40 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [flash, updateJob]);
 
   const cancelRenderJob = useCallback(
-    (id: string) => {
+    async (id: string) => {
       const job = jobsRef.current.find((entry) => entry.id === id);
-      if (!job) return false;
+      if (!job || job.sessionId !== sessionIdRef.current || !canCancelJob(job)) return false;
       if (job.status === "queued") {
         jobSpecs.current.delete(id);
         updateJob(id, { status: "cancelled" });
         return true;
       }
-      if (job.status === "running" && canCancelJob(job)) {
+      if (job.kind === "still" && jobSpecs.current.get(id)?.dispatched) {
+        // IPC can arrive out of order just after dispatch. Only the matching
+        // native job may acknowledge cancellation. Never stop the service.
+        try {
+          for (let attempt = 0; attempt < 20; attempt++) {
+            if (!jobsRef.current.some(j => j.id === id && j.status === "running") ||
+                sessionIdRef.current !== job.sessionId) return false;
+            if (await bridge.cancelStill(job.sessionId, id)) {
+              flash("Stopping render…");
+              return true;
+            }
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+        } catch (error) {
+          fail(error);
+        }
+        return false;
+      }
+      if (job.status === "running") {
         cancelledJobs.current.add(id);
-        flash("Stopping after the current frame…");
+        flash(job.kind === "still" ? "Stopping render…" : "Stopping after the current frame…");
         return true;
       }
       return false;
     },
-    [flash, updateJob],
+    [fail, flash, updateJob],
   );
 
   const clearFinishedJobs = useCallback(() => {
@@ -1771,7 +1816,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       clearRenderFrame,
 
       async restoreRecovery(id) {
-        await transition("restore", id).catch(transitionError);
+        return transition("restore", id).then(
+          restored => restored !== null,
+          error => { transitionError(error); return false; },
+        );
       },
 
       async discardRecovery(id) {
@@ -1849,7 +1897,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const value: SessionApi = {
     tier, setTier, budget, hibernate,
-    presets, starterTransfer, downloadStarter,
+    presets, starterTransfer, downloadStarter, cancelStarterDownload,
     newProjectOpen,
     awaitingReplacementDecision: !!prompt,
     info,

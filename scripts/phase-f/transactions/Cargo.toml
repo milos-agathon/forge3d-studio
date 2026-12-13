@@ -1,0 +1,16 @@
+[package]
+name = "f01-transactions"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+studio-core = { path = "../../../crates/studio-core" }
+serde_json = "1"
+tempfile = "3"
+
+[[test]]
+name = "transactions"
+path = "transactions.rs"

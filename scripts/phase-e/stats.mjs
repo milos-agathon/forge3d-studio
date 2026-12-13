@@ -2,6 +2,12 @@
  * Phase E (E05) deterministic statistics, WCAG contrast, and ceiling evaluation helpers.
  */
 
+export function interruptionReason(events, active) {
+  if (events.some(event => event.kind === "visibilitychange" && event.visible === false)) return "hidden";
+  if (active && events.some(event => event.kind === "blur" && event.focused === false)) return "lost-focus";
+  return null;
+}
+
 export function nearestRankPercentile(samples, percentile) {
   if (!Array.isArray(samples) || samples.length === 0) {
     throw new Error("samples must be a non-empty array");

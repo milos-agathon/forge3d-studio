@@ -11,7 +11,7 @@ import { until } from "../viewport-desktop.mjs";
 import { invoke } from "../vp30-33/page.mjs";
 import { qualifyAccessibility } from "./e05_a11y.mjs";
 import { nvidiaState, referenceHardwareMatches, watchAllocation, windows } from "./e05_host.mjs";
-import { applicationMemory, evaluateClaim, nearestRankPercentile, rendererIntervals, summarizeIntervals } from "./stats.mjs";
+import { applicationMemory, evaluateClaim, interruptionReason, nearestRankPercentile, rendererIntervals, summarizeIntervals } from "./stats.mjs";
 
 const { values } = parseArgs({
   options: {
@@ -47,9 +47,7 @@ const supportScope = {
   candidateWheelSha256,
   target: "rtx3070-reference",
   heldOutsideReferenceScope: [
-    { id: "shared-mem-4gb", status: "withheld", reason: "Physical 4 GB shared-memory device required" },
-    { id: "shared-mem-8gb", status: "withheld", reason: "Physical 8 GB shared-memory device required" },
-    { id: "intel-only-host", status: "withheld", reason: "Intel-only device telemetry required" },
+    { id: "other-hardware", status: "withheld", reason: "Release qualification is limited to the reference configuration" },
     { id: "improvement", status: "withheld", reason: "Historical performance baseline required" },
   ],
   ceilings: {
@@ -69,6 +67,8 @@ const supportScope = {
     frames: "Intervals between successful viewport frame submissions. These timestamps measure Studio renderer cadence.",
     idleWakes: "Executed callbacks of the Studio viewport scheduler while the pointer is outside the viewport",
     memory: "Scene preparation, warm-up, and all measured motion takes",
+    interruptions: "Repeat a hidden sample or an active sample with a recorded window blur. Retain all raw traces and memory peaks. Never retry based on timing or frame counts.",
+    interruptionLimitPerLane: 3,
     privateAndGpuAllocationSamplePeriodMs: 1000,
     maximumAllocationSampleGapMs: 3000,
     runSeconds, runsPerLane, startSamples,
@@ -128,9 +128,60 @@ const laneSpecs = Object.keys(presetsToQualify).flatMap(scene =>
 const selectedLanes = laneSpecs.filter(spec => !values["motion-lane"] || spec.id === values["motion-lane"]);
 assert.ok(selectedLanes.length, "Unknown motion lane");
 
+// Wait for each scene's real terrain and imagery IPC before warming the
+// renderer. On Windows packaged Tauri can select either transport. Observe
+// completion only, forwarding requests and responses without alteration.
+function observePreparation() {
+  const wanted = new Set(["terrain_preview", "raster_preview"]);
+  const trace = window.e05GpuTrace;
+  trace.assets = [];
+  trace.events = [];
+  for (const kind of ["blur", "focus", "visibilitychange", "pointercancel", "lostpointercapture", "pointerup", "resize"]) {
+    window.addEventListener(kind, event => {
+      if ((kind === "blur" || kind === "focus") && event.target !== window) return;
+      trace.events.push({ kind, at: performance.now(), visible: !document.hidden, focused: document.hasFocus() });
+    }, true);
+  }
+  const begin = (command, transport) => {
+    const entry = { command, transport, started: performance.now() };
+    trace.assets.push(entry);
+    return success => Object.assign(entry, { success, completed: performance.now() });
+  };
+  const fetch = window.fetch;
+  window.fetch = async function (resource, ...args) {
+    const url = new URL(resource instanceof Request ? resource.url : resource, location.href);
+    const command = url.pathname.slice(1);
+    if (url.hostname !== "ipc.localhost" || !wanted.has(command)) return fetch.call(this, resource, ...args);
+    const end = begin(command, "fetch");
+    try {
+      const response = await fetch.call(this, resource, ...args);
+      end(response.headers.get("Tauri-Response") === "ok");
+      return response;
+    } catch (error) { end(false); throw error; }
+  };
+  const webview = window.chrome?.webview;
+  if (!webview) return;
+  const post = webview.postMessage;
+  webview.postMessage = function (message, ...args) {
+    let ipc;
+    if (typeof message === "string" && /terrain_preview|raster_preview/.test(message)) {
+      try { ipc = JSON.parse(message); } catch { /* unrelated transport */ }
+    }
+    if (wanted.has(ipc?.cmd)) {
+      const end = begin(ipc.cmd, "WebView2");
+      const callbacks = window.__TAURI_INTERNALS__.callbacks;
+      for (const [id, ok] of [[ipc.callback, true], [ipc.error, false]]) {
+        const callback = callbacks.get(id);
+        if (callback) callbacks.set(id, value => { end(ok); return callback(value); });
+      }
+    }
+    return post.call(this, message, ...args);
+  };
+}
 const traceSource = `(() => {
   window.forge3dTraceViewportFrames = true;
   const trace = window.e05GpuTrace = { queueHook: false, submissions: null };
+  (${observePreparation.toString()})();
   if (!globalThis.GPUQueue) return;
   const submit = GPUQueue.prototype.submit;
   GPUQueue.prototype.submit = function (buffers) {
@@ -227,17 +278,26 @@ async function openPreset(cdp, preset, spec) {
     localStorage.setItem(${JSON.stringify(rendererKey)}, ${JSON.stringify(renderer)});
     localStorage.setItem("studio.viewport.mapGrid", "0");
   })()`);
-  await invoke(cdp, "new_project", { name: `E05 ${spec.id}`, preset });
+  const state = await invoke(cdp, "new_project", { name: `E05 ${spec.id}`, preset });
+  const required = ["terrain_preview"];
+  // Only the WebGPU material pass prepares an imagery drape. Solid starters
+  // can have imagery in the project without requesting any raster texture.
+  if (spec.renderer === "webgpu" && state.project.viewport?.mode === "material" &&
+      state.project.cartography?.some(l => l.type === "imagery" && l.visible)) required.push("raster_preview");
   await cdp.send("Page.reload");
   await until(cdp, `(() => {
     const backend = document.querySelector("[data-viewport-backend]")?.textContent?.trim() ?? "";
-    return backend.startsWith(${JSON.stringify(`Viewport ${renderer}`)}) &&
+    const assets = window.e05GpuTrace?.assets ?? [];
+    return ${JSON.stringify(required)}.every(command => assets.some(a => a.success && a.command === command)) &&
+      assets.every(a => a.completed && performance.now() - a.completed >= 1250) &&
+      backend.startsWith(${JSON.stringify(`Viewport ${renderer}`)}) &&
       !/Loading|Preparing|Starting|Waiting|unavailable/i.test(backend) &&
       document.querySelector(".app")?.dataset.profile === ${JSON.stringify(spec.tier)} &&
       !!document.querySelector('.viewport[data-terrain-ready="true"]') &&
       !!${canvas} && performance.getEntriesByName(${JSON.stringify(`${tracePrefix}frame:${spec.renderer}`)}).length > 0;
   })()`);
   return cdp.evaluate(`({
+    assets: window.e05GpuTrace.assets,
     backend: document.querySelector("[data-viewport-backend]").textContent.trim(),
     tier: document.querySelector(".app").dataset.profile,
     dpr: devicePixelRatio,
@@ -255,9 +315,11 @@ const startTrace = `(() => {
 })()`;
 
 async function driveOrbit(cdp, durationMs, trace = false) {
+  await cdp.send("Page.bringToFront");
   const position = await cdp.evaluate(`(() => {
     const surface = ${canvas};
     const rect = surface.getBoundingClientRect();
+    if (document.hidden || !rect.width || !rect.height) throw Error("Viewport is hidden or empty before motion");
     window.e05GpuTrace.orbitPointer = null;
     document.addEventListener("pointerdown", event => {
       window.e05GpuTrace.orbitPointer = { id: event.pointerId, type: event.pointerType };
@@ -319,7 +381,8 @@ async function frameTake(cdp, active, durationMs) {
       ? trace.submissions.filter(at => at >= start.atMs && at <= end).map(at => at - start.atMs)
       : null;
     trace.submissions = null;
-    return { beginEpochMs: start.originMs + start.atMs, endEpochMs: start.originMs + end, elapsedMs: end - start.atMs,
+    const events = trace.events.filter(event => event.at >= start.atMs && event.at <= end);
+    return { events, assets: trace.assets, beginEpochMs: start.originMs + start.atMs, endEpochMs: start.originMs + end, elapsedMs: end - start.atMs,
       submittedQueueAtMs: submissions, marks, inputs: ${motion?.inputs ?? 0} };
   })()`);
 }
@@ -327,7 +390,16 @@ async function frameTake(cdp, active, durationMs) {
 async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
   const { cdp } = app;
   const preparationStart = await cdp.evaluate("performance.timeOrigin + performance.now()");
-  const observed = await openPreset(cdp, preset, spec);
+  const observed = await openPreset(cdp, preset, spec).catch(async error => {
+    const state = await cdp.evaluate(`({
+      assets: window.e05GpuTrace?.assets,
+      backend: document.querySelector("[data-viewport-backend]")?.textContent,
+      ready: document.querySelector(".viewport")?.dataset.terrainReady,
+      tier: document.querySelector(".app")?.dataset.profile
+    })`).catch(() => null);
+    await writeJson(`incomplete-load-${spec.id}.json`, { spec, state, error: String(error) });
+    throw error;
+  });
   const active = spec.motion === "active";
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
   if (active) await driveOrbit(cdp, 2500);
@@ -340,8 +412,10 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
   const nvidiaBefore = nvidiaState();
   const intervals = [];
   const runs = [];
-  for (let i = 0; i < runsPerLane; i++) {
+  const interrupted = [];
+  while (runs.length < runsPerLane) {
     const run = await frameTake(cdp, active, runSeconds * 1000);
+    const interruption = interruptionReason(run.events, active);
     // Let the sampler flush a record started near the end of the take.
     await delay(400);
     const memory = applicationMemory(allocation.samples, run.beginEpochMs, run.endEpochMs,
@@ -358,20 +432,29 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
     );
     const submissionEvidence = spec.renderer === "webgpu" ? submissionCount >= frameCount :
       submissionCount === null || submissionCount === 0;
-    const sufficient = run.elapsedMs >= runSeconds * 1000 && otherFrames === 0 && activeCoverage && submissionEvidence;
-    intervals.push(...frames.intervals);
-    const trace = `frame-${spec.id}-${i + 1}.json`;
+    const sufficient = !interruption && run.elapsedMs >= runSeconds * 1000 && otherFrames === 0 && activeCoverage && submissionEvidence;
+    const trace = interruption ? `interrupted-${spec.id}-${interrupted.length + 1}.json` : `frame-${spec.id}-${runs.length + 1}.json`;
     await writeJson(trace, { ...run, memorySamples: memory.samples });
     const { samples: _samples, ...memorySummary } = memory;
-    runs.push({
+    const record = {
+      interruption,
       trace, elapsedMs: run.elapsedMs, inputs: run.inputs, wakes, navigationWakes, frameCount, otherFrames,
       queueSubmissionCount: submissionCount, idleWakes: active ? null : wakes, activeCoverage, sufficient,
       stats: frames.intervals.length ? summarizeIntervals(frames.intervals) : null,
       memory: memorySummary,
-    });
+    };
+    if (interruption) {
+      interrupted.push(record);
+      console.warn(`[E05] ${spec.id} interrupted by ${interruption}, retained ${trace}`);
+      if (interrupted.length > supportScope.sampling.interruptionLimitPerLane) break;
+      await delay(1500);
+      continue;
+    }
+    intervals.push(...frames.intervals);
+    runs.push(record);
   }
   const sufficient = runs.length === runsPerLane && runs.every(run => run.sufficient);
-  const memoryPhases = [preparationMemory, ...runs.map(run => run.memory)];
+  const memoryPhases = [preparationMemory, ...runs.concat(interrupted).map(run => run.memory)];
   const peak = (field, coverage) => memoryPhases.every(phase => phase[coverage])
     ? Math.max(...memoryPhases.map(phase => phase[field])) : null;
   const peakPrivateBytes = peak("privatePeakBytes", "privateCoverage");
@@ -401,7 +484,7 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
   return {
     ...spec, preset, observed, sufficient, preparationMemory, nvidiaBefore, nvidiaAfter: nvidiaState(),
     stats: intervals.length ? summarizeIntervals(intervals) : null,
-    peakPrivateBytes, peakGpuAllocationBytes, claims, runs,
+    peakPrivateBytes, peakGpuAllocationBytes, claims, runs, interrupted,
   };
 }
 

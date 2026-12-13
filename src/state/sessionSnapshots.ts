@@ -66,8 +66,8 @@ export class SessionSnapshots {
     return this.sessionId;
   }
 
-  initialize(snapshot: SessionState | null): void {
-    if (this.sessionId === 0 && snapshot) this.replace(snapshot);
+  initialize(snapshot: SessionState | null, generation = snapshot?.sessionId ?? 0): void {
+    if (this.sessionId === 0) this.replace(snapshot ?? { sessionId: generation });
   }
 
   replace(reply: SessionState | ClosedSession): boolean {

@@ -392,10 +392,12 @@ pub(crate) fn save_with_check(
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    fs::create_dir_all(&parent).map_err(|source| StudioError::Write {
-        path: parent.clone(),
-        source,
-    })?;
+    let guard = crate::local_output::DirectoryGuard::acquire(&parent, true, exclusive).map_err(
+        |source| StudioError::Write {
+            path: parent.clone(),
+            source,
+        },
+    )?;
 
     let json = to_json_pretty(&relativize_assets(project, &parent))?;
 
@@ -404,11 +406,7 @@ pub(crate) fn save_with_check(
         .ok_or_else(|| StudioError::invalid(format!("{} is not a file path", path.display())))?
         .to_string_lossy()
         .into_owned();
-    let tmp = parent.join(format!(
-        ".{file_name}.{}-{}.tmp",
-        std::process::id(),
-        crate::now_unix_ms()
-    ));
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", crate::ids::new_id()));
 
     let mut file = File::create_new(&tmp).map_err(|source| StudioError::Write {
         path: tmp.clone(),
@@ -426,7 +424,14 @@ pub(crate) fn save_with_check(
     }
 
     drop(file);
-    if let Err(error) = check() {
+    let checked = check();
+    // A replacement path no longer identifies our temporary file. Do not
+    // delete through it, even on an already rejected check.
+    guard.verify().map_err(|source| StudioError::Write {
+        path: parent.clone(),
+        source,
+    })?;
+    if let Err(error) = checked {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }

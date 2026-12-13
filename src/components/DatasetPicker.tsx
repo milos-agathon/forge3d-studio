@@ -1,3 +1,4 @@
+import { ModalBackdrop } from "./ModalBackdrop";
 import { useEffect, useState } from "react";
 
 import { bridge } from "../bridge/env";
@@ -49,6 +50,7 @@ export function DatasetPicker({
   if (!open) {
     return (
       <button
+        data-agent-id={`datasets.${kind}.open`}
         type="button"
         className="button button--small"
         onClick={() => setOpen(true)}
@@ -66,24 +68,17 @@ export function DatasetPicker({
   };
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Open an engine ${DATASET_KINDS[kind].toLowerCase()}`}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close();
-      }}
-    >
+    <ModalBackdrop agentId={`dialog.datasets.${kind}`} label={`Open an engine ${DATASET_KINDS[kind].toLowerCase()}`}
+      close={close} returnTo={`datasets.${kind}.open`}>
       <div className="modal dataset-picker">
         <header className="modal__header">
           <h2>Engine datasets — {DATASET_KINDS[kind]}</h2>
-          <button type="button" className="icon-button" aria-label="Cancel" onClick={close}>
+          <button data-agent-id={`datasets.${kind}.cancel`} type="button" className="icon-button" aria-label="Cancel" onClick={close}>
             <CloseIcon size={14} />
           </button>
         </header>
 
-        {problem && <p className="hint hint--error">{problem}</p>}
+        {problem && <p role="alert" className="hint hint--error">{problem}</p>}
         {!problem && !datasets && <p className="hint">Reading the engine's registry…</p>}
         {datasets && entries.length === 0 && (
           <p className="hint">
@@ -94,6 +89,7 @@ export function DatasetPicker({
         <div className="dataset-list">
           {entries.map((entry) => (
             <button
+              data-agent-id={`datasets.${kind}.entry.${entry.name}`}
               key={entry.name}
               type="button"
               className="dataset-list__row"
@@ -114,6 +110,6 @@ export function DatasetPicker({
           ))}
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }

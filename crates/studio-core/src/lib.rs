@@ -38,6 +38,7 @@ pub mod editor;
 pub mod error;
 pub mod ids;
 pub mod integrity;
+pub mod local_output;
 pub mod math;
 pub mod persist;
 pub mod project;

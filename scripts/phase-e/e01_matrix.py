@@ -353,7 +353,9 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
                 ],
             ),
             ("npm-build", [npm_exe, "run", "build"]),
-            ("git-diff-check", [git_exe, "diff", "--check"]),
+            # Some existing files are stored with CRLF even in the Git index.
+            # Treat a final CR as part of the newline. Spaces and tabs still fail.
+            ("git-diff-check", [git_exe, "-c", "core.whitespace=cr-at-eol", "diff", "--check"]),
         ]
         for gate_name, cmd in gate_commands:
             print(f"[E01] Gate: {gate_name} ...", flush=True)

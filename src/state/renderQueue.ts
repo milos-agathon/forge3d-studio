@@ -300,8 +300,7 @@ export function jobProgress(job: RenderJob): number {
 }
 
 export function canCancelJob(job: RenderJob): boolean {
-  if (job.status === "queued") return true;
-  return job.status === "running" && job.kind === "sequence";
+  return job.status === "queued" || job.status === "running";
 }
 
 export interface RenderJobFailure {
@@ -389,7 +388,7 @@ export function renderJobFailure(
   const staleProject =
     !staleEngine &&
     (job.sessionId !== currentSessionId || message.includes("studio.session_mismatch"));
-  if (explicitlyCancelled || staleProject) {
+  if (explicitlyCancelled || staleProject || errorCode === "cancelled") {
     const code = errorCode ?? (staleProject ? "stale_session_or_engine" : "cancelled");
     const receiptStatus: JobReceipt["status"] =
       outputFiles.length > 0 ? "partial" : staleProject ? "stale" : "cancelled";
@@ -474,28 +473,38 @@ export function reconcileCommandReceiptWithJobs<
   },
 >(receipt: T | undefined, jobs: RenderJob[]): T | undefined {
   if (!receipt) return undefined;
-  const linkedId =
-    receipt.jobId ?? receipt.steps.find((s) => Boolean(s.jobId))?.jobId;
-  if (!linkedId) return receipt;
-  const job = jobs.find((j) => j.id === linkedId);
-  if (!job || (job.status !== "failed" && job.status !== "cancelled")) {
-    return receipt;
+  const byId = new Map(jobs.map(job => [job.id, job]));
+  const errors: { index: number; job: RenderJob }[] = [];
+  let changed = false;
+  const steps = receipt.steps.map((step, index) => {
+    if (!step.jobId) return step;
+    const job = byId.get(step.jobId);
+    if (!job) return step;
+    changed = true;
+    // A successful cancel command is distinct from the job it stopped.
+    let status = step.status;
+    if (step.id === "render") {
+      if (job.status === "failed" || job.status === "cancelled") {
+        errors.push({ index, job });
+        status = job.status;
+      } else if (job.status === "done") status = "applied";
+    }
+    return { ...step, status, jobStatus: job.status, outputFiles: [...job.outputFiles ?? []],
+      errorCode: job.errorCode ?? null, error: job.error, remediation: job.remediation ?? null };
+  });
+  if (!changed) return receipt;
+  // An admission, edit or lifecycle failure already terminated this pipeline.
+  // Reconcile outputs without replacing its diagnosis with a later callback.
+  if (receipt.status !== "queued") return { ...receipt, steps };
+  if (errors.length) {
+    const { index, job } = errors[0];
+    const detail = [job.error, job.remediation].filter(Boolean).join(" ");
+    return { ...receipt, steps, status: job.status, code: job.errorCode ?? job.status,
+      failedIndex: index, jobId: job.id,
+      message: "Step " + (index + 1) + " · " + (detail || "Render job " + job.status) };
   }
-  const terminalStatus = job.status === "cancelled" ? "cancelled" : "failed";
-  const terminalCode =
-    job.errorCode ?? (terminalStatus === "cancelled" ? "cancelled" : "failed");
-  const detail = [job.error, job.remediation].filter(Boolean).join(" ");
-  return {
-    ...receipt,
-    status: terminalStatus,
-    code: terminalCode,
-    message: detail || `Render job ${terminalStatus}`,
-    steps: receipt.steps.map((step) =>
-      step.jobId === linkedId || step.id === "render"
-        ? { ...step, status: terminalStatus }
-        : step,
-    ),
-  };
+  if (steps.some(step => step.status === "queued")) return { ...receipt, steps };
+  return { ...receipt, steps, status: "applied", message: "Render complete" };
 }
 
 // A transport retry reuses the same key. A deliberate new Run gets a fresh key.

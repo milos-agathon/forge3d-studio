@@ -4,11 +4,93 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::process::Child;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const REVISION: &str = "8f7531b5ac9d1e05d35ff103f716606e36c69471";
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
-static TRANSFER: Mutex<()> = Mutex::new(());
+static TRANSFER: Mutex<Option<Arc<Transfer>>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Active {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+struct Transfer {
+    id: String,
+    active: Mutex<Active>,
+}
+
+struct Download(Arc<Transfer>);
+
+impl Download {
+    fn start(id: String) -> Result<Self, String> {
+        if id.is_empty() || id.len() > 128 {
+            return Err("Invalid starter request ID".into());
+        }
+        let mut slot = TRANSFER.lock().map_err(|_| "Starter storage unavailable")?;
+        if slot.is_some() {
+            return Err("A starter download is already running".into());
+        }
+        let transfer = Arc::new(Transfer {
+            id,
+            active: Mutex::default(),
+        });
+        *slot = Some(transfer.clone());
+        Ok(Self(transfer))
+    }
+
+    fn permit(&self) -> Result<MutexGuard<'_, Active>, String> {
+        let guard = self
+            .0
+            .active
+            .lock()
+            .map_err(|_| "Starter worker unavailable")?;
+        if guard.cancelled {
+            return Err("Starter download cancelled.".into());
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active.lock() {
+            if let Some(mut child) = active.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Ok(mut slot) = TRANSFER.lock() {
+            if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &self.0)) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn cancel_starter_download(request_id: String) -> Result<bool, String> {
+    let active = TRANSFER
+        .lock()
+        .map_err(|_| "Starter storage unavailable")?
+        .clone();
+    let Some(transfer) = active.filter(|job| job.id == request_id) else {
+        return Ok(false);
+    };
+    let mut guard = transfer
+        .active
+        .lock()
+        .map_err(|_| "Starter worker unavailable")?;
+    guard.cancelled = true;
+    // Interrupt a blocked pipe read even when the network has stopped sending.
+    // The owning worker still waits for exit and removes only its private part.
+    if let Some(child) = guard.child.as_mut() {
+        let _ = child.kill();
+    }
+    Ok(true)
+}
 
 pub fn initialize(root: PathBuf) {
     let _ = ROOT.set(root.join("starter-data").join("v1"));
@@ -168,6 +250,16 @@ fn install(
     asset: Asset,
     fetch: impl FnOnce(&mut fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
+    install_controlled(root, asset, None, fetch)
+}
+
+fn install_controlled(
+    root: &Path,
+    asset: Asset,
+    download: Option<&Download>,
+    fetch: impl FnOnce(&mut fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    drop(download.map(Download::permit).transpose()?);
     let target = destination(root, asset);
     if valid(&target, asset) {
         return Ok(());
@@ -190,6 +282,9 @@ fn install(
     if valid(&target, asset) {
         return Ok(());
     }
+    // Cancellation and publication share the commit point. Files already
+    // verified and installed for other starters are never removed on cancel.
+    let _publication = download.map(Download::permit).transpose()?;
     if let Err(err) = fs::rename(&part.0, &target) {
         if valid(&target, asset) {
             return Ok(());
@@ -197,6 +292,36 @@ fn install(
         return Err(format!("Cannot install starter data: {err}"));
     }
     Ok(())
+}
+
+fn pin_local_file(root: &Path, file: &Path, asset: Asset) -> Result<PathBuf, String> {
+    install(root, asset, |output| {
+        let mut input = fs::File::open(file)
+            .map_err(|error| error.to_string())?
+            .take(asset.bytes + 1);
+        std::io::copy(&mut input, output)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })?;
+    Ok(destination(root, asset))
+}
+
+/// Keep projects independent of the Offline installation directory. Only a
+/// selected bundled asset is copied. Catalog queries, user files and remote
+/// data sources never populate this cache.
+pub(crate) fn project_reference(source: &str) -> Result<String, String> {
+    let Some(root) = ROOT.get() else {
+        return Ok(source.to_owned());
+    };
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let directory = exe.parent().ok_or("Cannot locate Studio resources")?;
+    let file = Path::new(source);
+    let Some(asset) = FILES.iter().find(|f| directory.join(f.relative) == file) else {
+        return Ok(source.to_owned());
+    };
+    pin_local_file(root, file, *asset)
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| format!("Cannot retain Offline starter {}: {error}", asset.relative))
 }
 
 fn curl_args(asset: Asset) -> Vec<String> {
@@ -215,7 +340,12 @@ fn curl_args(asset: Asset) -> Vec<String> {
     ]
 }
 
-fn transfer_with_tool(tool: &Path, asset: Asset, file: &mut fs::File) -> Result<(), String> {
+fn transfer_with_tool(
+    tool: &Path,
+    asset: Asset,
+    file: &mut fs::File,
+    download: Option<&Download>,
+) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(tool);
     #[cfg(windows)]
@@ -223,6 +353,7 @@ fn transfer_with_tool(tool: &Path, asset: Asset, file: &mut fs::File) -> Result<
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    let mut permit = download.map(Download::permit).transpose()?;
     let mut child = command
         .args(curl_args(asset))
         .stdin(Stdio::null())
@@ -235,12 +366,33 @@ fn transfer_with_tool(tool: &Path, asset: Asset, file: &mut fs::File) -> Result<
         .take()
         .expect("piped download")
         .take(asset.bytes + 1);
+    let mut local = Some(child);
+    if let Some(guard) = permit.as_mut() {
+        guard.child = local.take();
+    }
+    drop(permit);
     let result = std::io::copy(&mut stream, file);
     drop(stream);
+    let (mut child, cancelled) = if let Some(job) = download {
+        let mut guard = job
+            .0
+            .active
+            .lock()
+            .map_err(|_| "Starter worker unavailable")?;
+        (
+            guard.child.take().ok_or("Missing starter process")?,
+            guard.cancelled,
+        )
+    } else {
+        (local.ok_or("Missing starter process")?, false)
+    };
     if !matches!(result, Ok(n) if n == asset.bytes) {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    if cancelled {
+        return Err("Starter download cancelled.".into());
+    }
     let bytes = result.map_err(|e| format!("Cannot save starter data: {e}"))?;
     if !status.success() || bytes != asset.bytes {
         return Err(format!(
@@ -251,33 +403,32 @@ fn transfer_with_tool(tool: &Path, asset: Asset, file: &mut fs::File) -> Result<
     file.sync_all().map_err(|e| e.to_string())
 }
 
-fn transfer(asset: Asset, file: &mut fs::File) -> Result<(), String> {
+fn transfer(asset: Asset, file: &mut fs::File, job: &Download) -> Result<(), String> {
     #[cfg(windows)]
     let tool = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Cannot locate Windows")?)
         .join("System32/curl.exe");
     #[cfg(not(windows))]
     let tool = PathBuf::from("/usr/bin/curl");
-    transfer_with_tool(&tool, asset, file)
+    transfer_with_tool(&tool, asset, file, Some(job))
 }
 
-fn download(id: &str) -> Result<(), String> {
-    let _lock = TRANSFER
-        .try_lock()
-        .map_err(|_| "A starter download is already running")?;
+fn download(id: &str, job: &Download) -> Result<(), String> {
     let root = ROOT.get().ok_or("Starter storage unavailable")?;
     let recipe = SCENE_PRESETS
         .iter()
         .find(|r| r.id == id)
         .ok_or("Unknown starter")?;
     for asset in missing(recipe)? {
-        install(root, asset, |file| transfer(asset, file))?;
+        install_controlled(root, asset, Some(job), |file| transfer(asset, file, job))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn download_starter(id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || download(&id))
+pub async fn download_starter(id: String, request_id: Option<String>) -> Result<(), String> {
+    let job =
+        Download::start(request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string()))?;
+    tauri::async_runtime::spawn_blocking(move || download(&id, &job))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -286,6 +437,63 @@ pub async fn download_starter(id: String) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn cancellation_cannot_publish_or_affect_a_retried_starter() {
+        let fixture = std::env::temp_dir().join(studio_core::ids::new_id().to_string());
+        let asset = Asset {
+            relative: "assets/tif/example.tif",
+            bytes: 3,
+            sha: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        let first = Download::start("first".to_owned()).unwrap();
+        assert!(Download::start("second".to_owned()).is_err());
+        let file = destination(&fixture, asset);
+        let result = install_controlled(&fixture, asset, Some(&first), |f| {
+            f.write_all(b"abc").unwrap();
+            assert!(!cancel_starter_download("another".to_owned()).unwrap());
+            assert!(cancel_starter_download("first".to_owned()).unwrap());
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(!file.exists());
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 0);
+        drop(first);
+        let second = Download::start("second".to_owned()).unwrap();
+        assert!(!cancel_starter_download("first".to_owned()).unwrap());
+        install_controlled(&fixture, asset, Some(&second), |f| {
+            f.write_all(b"abc").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(valid(&file, asset));
+        drop(second);
+        assert!(!cancel_starter_download("second".to_owned()).unwrap());
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn offline_project_references_survive_removing_the_installation() {
+        let fixture = std::env::temp_dir().join(studio_core::ids::new_id().to_string());
+        let root = fixture.join("cache");
+        let bundled = fixture.join("app");
+        let asset = Asset {
+            relative: "assets/tif/example.tif",
+            bytes: 3,
+            sha: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        let file = bundled.join(asset.relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"bad").unwrap();
+        assert!(pin_local_file(&root, &file, asset).is_err());
+        assert!(!destination(&root, asset).exists());
+        fs::write(&file, b"abc").unwrap();
+        let retained = pin_local_file(&root, &file, asset).unwrap();
+        assert_eq!(retained, destination(&root, asset));
+        fs::remove_dir_all(&bundled).unwrap();
+        assert!(valid(&retained, asset));
+        assert_eq!(pin_local_file(&root, &file, asset).unwrap(), retained);
+        fs::remove_dir_all(fixture).unwrap();
+    }
 
     #[test]
     fn catalog_matches_all_recipes_and_deduplicates_layers() {
@@ -367,7 +575,7 @@ mod tests {
         let missing_curl = root.join("nonexistent-curl-binary.exe");
         let target = destination(&root, asset);
         let err = install(&root, asset, |f| {
-            transfer_with_tool(&missing_curl, asset, f)
+            transfer_with_tool(&missing_curl, asset, f, None)
         })
         .unwrap_err();
         assert!(

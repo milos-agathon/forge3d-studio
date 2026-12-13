@@ -40,13 +40,15 @@ export interface StudioBridge {
   /** Per-parameter capability table, from studio-core. */
   capabilityTable(): Promise<CapabilityTable | null>;
   state(): Promise<SessionState | null>;
+  initialSession(): Promise<[generation: number, snapshot: SessionState | null]>;
   newProject(name?: string | null, preset?: string | null, guard?: ReplacementGuard): Promise<SessionState>;
   scenePresets(availabilityOnly?: boolean): Promise<ScenePreset[]>;
-  downloadStarter(id: string): Promise<void>;
+  downloadStarter(id: string, requestId: string): Promise<void>;
+  cancelStarterDownload(requestId: string): Promise<boolean>;
   openProject(path: string, guard?: ReplacementGuard): Promise<SessionState>;
   saveProject(path: string | null, sessionId: number, exclusive?: boolean, expectedSequence?: number): Promise<SessionState>;
   closeProject(guard?: ReplacementGuard): Promise<number>;
-  applyCommand(command: Command, sessionId: number, terrainGeneration?: number, expectedSequence?: number, detailed?: boolean): Promise<EditResult | null>;
+  applyCommand(command: Command, sessionId: number, terrainGeneration?: number, expectedSequence?: number, detailed?: boolean, expectedAssetSha256?: string): Promise<EditResult | null>;
   undo(sessionId: number): Promise<EditResult>;
   redo(sessionId: number): Promise<EditResult>;
   setSelection(ids: string[], sessionId: number, selectionOrder: number, expectedRevision: number): Promise<SessionState>;
@@ -84,6 +86,7 @@ export interface StudioBridge {
   rasterPreview(path: string, width?: number): Promise<MeshFilePayload>;
   /** Size of a file on disk — asset registration validates non-empty files. */
   fileSize(path: string): Promise<number>;
+  assetFingerprint(path: string): Promise<string>;
   /** Existence and size of every referenced asset (read-only). */
   checkAssets(): Promise<AssetIntegrity[]>;
   /** Sample a DEM into a heightfield for the Studio viewport. */
@@ -175,6 +178,7 @@ export interface StudioBridge {
     jobId?: string | null,
     requestId?: string | null,
   ): Promise<RenderFrame>;
+  cancelStill(sessionId: number, jobId: string): Promise<boolean>;
   renderPolicy(lowRam: boolean, reserved: boolean): Promise<number>;
   renderHibernate(epoch: number, manual: boolean): Promise<boolean>;
   renderStatus(): Promise<RenderStatus>;

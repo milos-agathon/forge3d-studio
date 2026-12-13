@@ -73,6 +73,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       <div className="toolbar-group" role="group" aria-label="Transform tool">
         {TOOLS.map(({ tool: value, label, key, Icon }) => (
           <button
+            data-agent-id={`tool.${value}`}
             key={value}
             type="button"
             className={`tool-button ${tool === value ? "is-active" : ""}`}
@@ -89,6 +90,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
 
       <div className="toolbar-segment" role="group" aria-label="Gizmo orientation">
         <button
+          data-agent-id="axes.world"
           type="button"
           className={`segment-button ${space === "world" ? "is-active" : ""}`}
           disabled={!canChooseSpace}
@@ -98,6 +100,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
           Global
         </button>
         <button
+          data-agent-id="axes.object"
           type="button"
           className={`segment-button ${space === "local" ? "is-active" : ""}`}
           disabled={!canChooseSpace}
@@ -111,13 +114,14 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       <span className="toolbar-divider" />
 
       {onFitScene && (
-        <button type="button" className="tool-button tool-button--wide" disabled={cameraView || flyMode || !!recordingCameraId}
+        <button data-agent-id="viewport.fit" type="button" className="tool-button tool-button--wide" disabled={cameraView || flyMode || !!recordingCameraId}
           onClick={onFitScene}>Fit scene</button>
       )}
 
       <div className="toolbar-group">
         <div className="add-menu" ref={addRef}>
           <button
+            data-agent-id="viewport.add"
             type="button"
             className={`tool-button tool-button--wide ${addOpen ? "is-active" : ""}`}
             onClick={() => setAddOpen((open) => !open)}
@@ -132,6 +136,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
             <div className="add-menu__dropdown" role="menu">
               {PRIMITIVES.map(({ shape, label }) => (
                 <button
+                  data-agent-id={`viewport.add.${shape}`}
                   key={shape}
                   type="button"
                   role="menuitem"
@@ -145,6 +150,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
               ))}
               <div className="menu__separator" />
               <button
+                data-agent-id="viewport.terrain"
                 type="button"
                 role="menuitem"
                 title="Add the scene terrain from a GeoTIFF DEM — or replace the DEM if one exists"
@@ -156,6 +162,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
                 DEM terrain (GeoTIFF)…
               </button>
               <button
+                data-agent-id="viewport.gltf"
                 type="button"
                 role="menuitem"
                 title="Import a .gltf or .glb file"
@@ -171,6 +178,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
         </div>
 
         <button
+          data-agent-id="viewport.duplicate"
           type="button"
           className="tool-button"
           disabled={!hasSelection}
@@ -180,6 +188,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
           <CopyIcon size={15} />
         </button>
         <button
+          data-agent-id="viewport.delete"
           type="button"
           className="tool-button"
           disabled={!hasSelection}
@@ -194,6 +203,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
 
       <div className="toolbar-segment" role="group" aria-label="Viewport mode">
         <button
+          data-agent-id="mode.solid"
           type="button"
           className={`segment-button ${mode === "solid" ? "is-active" : ""}`}
           title="Solid mode — fast editing"
@@ -202,6 +212,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
           Solid
         </button>
         <button
+          data-agent-id="mode.material"
           type="button"
           className={`segment-button ${mode === "material" ? "is-active" : ""}`}
           title="Material preview — studio HDRI, the project's shadows, free orbit"
@@ -210,6 +221,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
           Material
         </button>
         <button
+          data-agent-id="mode.rendered"
           type="button"
           className={`segment-button ${mode === "rendered" ? "is-active" : ""}`}
           title="Rendered mode — Forge3D PBR terrain pipeline"
@@ -221,6 +233,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
 
       {mode === "rendered" && (
         <button
+          data-agent-id="viewport.render"
           type="button"
           className="tool-button tool-button--wide"
           disabled={render.busy}
@@ -234,6 +247,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       <span className="toolbar-divider" />
 
       <button
+        data-agent-id="viewport.camera"
         type="button"
         className={`tool-button ${cameraView ? "is-active" : ""}`}
         title="Camera view — look through the active camera (0)"
@@ -246,6 +260,7 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       <span className="toolbar-divider" />
 
       <button
+        data-agent-id="viewport.fly"
         type="button"
         className={`tool-button ${flyMode ? "is-active" : ""}`}
         title="Fly camera — W A S D to move, Q E for down and up, drag to look"

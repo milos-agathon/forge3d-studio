@@ -87,6 +87,7 @@ export function LayerStack() {
                 }
               />
               <button
+                data-agent-id={`layer.${layer.id}.select`}
                 type="button"
                 className="layerrow__main"
                 onClick={() => actions.selectCartographyLayer(layer.id)}
@@ -101,6 +102,7 @@ export function LayerStack() {
               </button>
               <span className="layerrow__move">
                 <button
+                  data-agent-id={`layer.${layer.id}.up`}
                   type="button"
                   title="Move up"
                   aria-label="Move up"
@@ -110,6 +112,7 @@ export function LayerStack() {
                   ↑
                 </button>
                 <button
+                  data-agent-id={`layer.${layer.id}.down`}
                   type="button"
                   title="Move down"
                   aria-label="Move down"
@@ -139,6 +142,7 @@ function AddLayer() {
   return (
     <div className="layerstack__add">
       <button
+        data-agent-id="layers.add"
         type="button"
         className="button button--small"
         onClick={() => setOpen((value) => !value)}
@@ -147,7 +151,7 @@ function AddLayer() {
       </button>
       {open && (
         <div className="layerstack__menu">
-          <button type="button" onClick={() => void actions.addImageryLayer()}>
+          <button data-agent-id="layers.add.imagery" type="button" onClick={() => void actions.addImageryLayer()}>
             Imagery…
           </button>
           <DatasetPicker
@@ -155,7 +159,7 @@ function AddLayer() {
             label="Imagery from the engine…"
             onPick={(name) => actions.addImageryLayerByName(name)}
           />
-          <button type="button" onClick={() => void actions.addVectorLayer()}>
+          <button data-agent-id="layers.add.vector" type="button" onClick={() => void actions.addVectorLayer()}>
             Vector layer…
           </button>
           <DatasetPicker
@@ -163,24 +167,25 @@ function AddLayer() {
             label="Vector from the engine…"
             onPick={(name) => actions.addVectorLayerByName(name)}
           />
-          <button type="button" onClick={() => void actions.addPolygonLayer()}>
+          <button data-agent-id="layers.add.polygon" type="button" onClick={() => void actions.addPolygonLayer()}>
             Polygon layer…
           </button>
           {vectors.length > 0 && (
             <button
+              data-agent-id="layers.add.labels"
               type="button"
               onClick={() => void actions.addLabelLayer(vectors[0].id, "name")}
             >
               Labels…
             </button>
           )}
-          <button type="button" onClick={() => void actions.addRampLayer("viridis")}>
+          <button data-agent-id="layers.add.ramp" type="button" onClick={() => void actions.addRampLayer("viridis")}>
             Elevation ramp
           </button>
-          <button type="button" onClick={() => void actions.addGraticuleLayer()}>
+          <button data-agent-id="layers.add.graticule" type="button" onClick={() => void actions.addGraticuleLayer()}>
             Graticule
           </button>
-          <button type="button" onClick={() => void actions.addPlateLayer("")}>
+          <button data-agent-id="layers.add.plate" type="button" onClick={() => void actions.addPlateLayer("")}>
             Map plate
           </button>
         </div>

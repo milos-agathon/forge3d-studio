@@ -206,6 +206,18 @@ test("a failed selection leaves the next toggle based on the accepted selection"
   assert.deepEqual(published.at(-1).project.selection, ["terrain", "cube"]);
 });
 
+test("reloading a closed project retains the guard for Restore and rejects older replies", () => {
+  const published = [];
+  const snapshots = new SessionSnapshots(state => published.push(state));
+  snapshots.initialize(null, 12);
+  assert.equal(snapshots.generation, 12);
+  assert.equal(snapshots.replace({ ...a, sessionId: 11 }), false);
+  const restored = { ...a, sessionId: 13 };
+  assert.equal(snapshots.replace(restored), true);
+  snapshots.initialize(null, 12);
+  assert.deepEqual(published, [null, restored]);
+});
+
 test("a late Open or Close cannot replace the most recent native session", async () => {
   const { snapshots, published } = start();
   const earlierOpen = Promise.withResolvers();

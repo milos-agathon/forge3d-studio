@@ -24,12 +24,12 @@ function Relief({ index }: { index: number }) {
 }
 
 export function EmptyState({ onCommand }: { onCommand(): void }) {
-  const { actions, info, engine, presets, starterTransfer, downloadStarter, busy, newProjectOpen, tier } = useSession();
+  const { actions, info, engine, presets, starterTransfer, downloadStarter, cancelStarterDownload, busy, newProjectOpen, tier } = useSession();
   const available = (id: string) => id === "empty" || presets.some(p => p.id === id && p.available);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
-          busy || newProjectOpen || isEditable(e.target) || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
+          busy || starterTransfer?.pending || newProjectOpen || isEditable(e.target) || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
       const id = starters[Number(e.key)-1]?.[0];
       if (id && available(id)) {
         e.preventDefault();
@@ -44,21 +44,26 @@ export function EmptyState({ onCommand }: { onCommand(): void }) {
       <ForgeMark size={78}/>
       <h1>Forge3D <span>Studio</span></h1>
       <p>Shape elevation data into 3D maps.</p>
-      <button className="button button--primary" disabled={busy} onClick={actions.requestNewProject}><FileIcon />New project<kbd>Ctrl N</kbd></button>
-      <button className="button" disabled={busy} onClick={() => void actions.openProject()}><FolderIcon />Open project<kbd>Ctrl O</kbd></button>
-      <button className="button" onClick={onCommand}><span className="mono">&gt;_</span>Command Forge<kbd>Ctrl K</kbd></button>
+      <button data-agent-id="start.new" className="button button--primary" disabled={busy} onClick={actions.requestNewProject}><FileIcon />New project<kbd>Ctrl N</kbd></button>
+      <button data-agent-id="start.open" className="button" disabled={busy} onClick={() => void actions.openProject()}><FolderIcon />Open project<kbd>Ctrl O</kbd></button>
+      <button data-agent-id="start.command" className="button" onClick={onCommand}><span className="mono">&gt;_</span>Command Forge<kbd>Ctrl K</kbd></button>
       <div className="launch-engine" title={engine?.adapter ?? undefined}>Studio {info?.version} · {engineSummaryLabel(engine)} · {tier === "auto" ? "Auto (High)" : tier}</div>
+      {engine && !engine.available && (
+        <p className="hint" role="status">Empty works without the engine. Open File → About for the tested wheel and setup steps.</p>
+      )}
     </section>
     <section className="launch-presets">
       <h2>Start with a scene</h2><p role="status">{starterTransfer?.message ?? (presets.some(p=>p.downloadBytes)
         ? "Download a scene once, then select it to open. Empty scene works offline."
         : "Choose a starter or press its number to open it.")}</p>
+      {starterTransfer?.pending && <button type="button" className="button" data-agent-id="starter.cancel.launch"
+        disabled={starterTransfer.cancelling} onClick={() => void cancelStarterDownload()}>Cancel download</button>}
       {starters.map(([id, label], i) => {
         const p = presets.find(item => item.id === id);
         const download = downloadLabel(p, starterTransfer);
         const details = id === "empty" ? "Start without terrain" : !p ? "Checking local data…" :
           !p.available ? (p.reason || "Required data unavailable") : [p.grid?.join(" × "), p.elevationRange ? p.elevationRange.map(x => Math.round(x).toLocaleString()).join("–") + " m" : null].filter(Boolean).join(" · ");
-        return <button type="button" key={id} data-agent-id={"preset-"+id} disabled={busy || (!available(id) && (!download || starterTransfer?.pending))}
+        return <button type="button" key={id} data-agent-id={"preset-"+id} disabled={busy || starterTransfer?.pending || (!available(id) && !download)}
           title={p?.description} onClick={() => void (download ? downloadStarter(id) : actions.createProject(id))}>
           <kbd aria-hidden={download ? true : undefined}>{download ? "·" : i+1}</kbd><Relief index={i} /><span><strong>{label}</strong><small>{download || details || p?.description}</small></span><span aria-hidden="true">{download ? "↓" : "→"}</span>
         </button>;

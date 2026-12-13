@@ -273,7 +273,22 @@ export async function moveCube(cdp, cubeId) {
   const get = async () => (await state(cdp)).project.scene.objects.find(object => object.id === cubeId).transform;
   const before = await get();
   await activate(cdp, 'document.querySelector(\'button[title="Move (G)"]\')');
-  await (await beginWorldXDrag(cdp, expression => until(cdp, expression)))();
+  // Studio cancels transforms on blur. Keep automated drags focused and
+  // sample each held pose on a displayed frame before releasing the grip.
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  try {
+    await cdp.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    const release = await beginWorldXDrag(cdp, expression => until(cdp, expression), {
+      afterMove: async () => {
+        const held = await cdp.evaluate(`document.hasFocus() &&
+          document.querySelector(".world-x-grip").hasPointerCapture(probe.pointer)`);
+        assert.ok(held, "World-X drag lost focus or capture before release");
+      },
+    });
+    await release();
+  } finally {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false });
+  }
   await until(cdp, `__TAURI_INTERNALS__.invoke("project_state").then(s => s.project.scene.objects.find(o => o.id === ${JSON.stringify(cubeId)}).transform.translation.x !== ${before.translation.x})`);
   const after = await get();
   assert.equal(after.translation.y, before.translation.y);

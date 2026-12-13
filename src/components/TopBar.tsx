@@ -85,6 +85,7 @@ export function TopBar({
 
       <div className="menu" ref={menuRef}>
         <button
+          data-agent-id="menu.file"
           type="button"
           className={`menu__button ${menuOpen === "file" ? "is-open" : ""}`}
           onClick={() => setMenuOpen((open) => open === "file" ? false : "file")}
@@ -95,11 +96,12 @@ export function TopBar({
         </button>
         {menuOpen === "file" && (
           <div className="menu__dropdown" role="menu">
-            <button type="button" className="menu__compact" role="menuitem" disabled={!state?.canUndo || busy}
+            <button data-agent-id="file.undo" type="button" className="menu__compact" role="menuitem" disabled={!state?.canUndo || busy}
               onClick={() => { setMenuOpen(false); void actions.undo(); }}>Undo</button>
-            <button type="button" className="menu__compact" role="menuitem" disabled={!state?.canRedo || busy}
+            <button data-agent-id="file.redo" type="button" className="menu__compact" role="menuitem" disabled={!state?.canRedo || busy}
               onClick={() => { setMenuOpen(false); void actions.redo(); }}>Redo</button>
             <button
+              data-agent-id="file.new"
               type="button"
               role="menuitem"
               onClick={() => {
@@ -111,6 +113,7 @@ export function TopBar({
               <kbd>Ctrl N</kbd>
             </button>
             <button
+              data-agent-id="file.open"
               type="button"
               role="menuitem"
               onClick={() => {
@@ -123,6 +126,7 @@ export function TopBar({
             </button>
             <div className="menu__separator" />
             <button
+              data-agent-id="file.save"
               type="button"
               role="menuitem"
               disabled={!state || saveRequiresCopy}
@@ -136,6 +140,7 @@ export function TopBar({
               <kbd>Ctrl S</kbd>
             </button>
             <button
+              data-agent-id="file.save-as"
               type="button"
               role="menuitem"
               disabled={!state}
@@ -149,6 +154,7 @@ export function TopBar({
             </button>
             <div className="menu__separator" />
             <button
+              data-agent-id="file.about"
               type="button"
               role="menuitem"
               onClick={() => {
@@ -160,6 +166,7 @@ export function TopBar({
             </button>
             <div className="menu__separator" />
             <button
+              data-agent-id="file.close"
               type="button"
               role="menuitem"
               disabled={!state}
@@ -175,30 +182,30 @@ export function TopBar({
       </div>
 
       <div className="menu" ref={viewMenuRef}>
-        <button type="button" className={`menu__button ${menuOpen === "view" ? "is-open" : ""}`}
+        <button data-agent-id="menu.view" type="button" className={`menu__button ${menuOpen === "view" ? "is-open" : ""}`}
           aria-haspopup="menu" aria-expanded={menuOpen === "view"}
           onClick={() => setMenuOpen(open => open === "view" ? false : "view")}>View</button>
         {menuOpen === "view" && (
           <div className="menu__dropdown" role="menu" aria-label="Viewport renderer">
-            <button type="button" className="menu__compact" role="menuitemcheckbox" aria-checked={compactTreeOpen}
+            <button data-agent-id="view.objects" type="button" className="menu__compact" role="menuitemcheckbox" aria-checked={compactTreeOpen}
               disabled={!state} onClick={() => { onCompactTree(); setMenuOpen(false); }}>
               {workspace === "scene" ? "Objects" : "Layers"}
             </button>
-            <button type="button" role="menuitemcheckbox" aria-checked={sidebarOpen} disabled={!state}
+            <button data-agent-id="view.properties" type="button" role="menuitemcheckbox" aria-checked={sidebarOpen} disabled={!state}
               onClick={() => { onSidebar(); setMenuOpen(false); }}>Properties</button>
             <span className="menu__heading">Viewport renderer</span>
             {([
               ["auto", "Auto"], ["forge3d-web", "forge3d-web"],
               ["compatibility", "Compatibility editor"],
             ] as const).map(([value, label]) => (
-              <button key={value} type="button" role="menuitemradio" aria-checked={renderer === value}
+              <button data-agent-id={`view.renderer.${value}`} key={value} type="button" role="menuitemradio" aria-checked={renderer === value}
                 onClick={() => { onRenderer(value); setMenuOpen(false); }}>
                 {label}
                 {renderer === value && <kbd aria-hidden="true">✓</kbd>}
               </button>
             ))}
             <div className="menu__separator" />
-            <button type="button" role="menuitem" disabled={!state}
+            <button data-agent-id="view.retry-webgpu" type="button" role="menuitem" disabled={!state}
               onClick={() => { onRetryWebGpu(); setMenuOpen(false); }}>
               Retry WebGPU
             </button>
@@ -215,7 +222,7 @@ export function TopBar({
                 {{ auto: "Auto (High)", eco: "Eco · lower memory", high: "High" }[item]}
                 {tier === item && <kbd aria-hidden="true">✓</kbd>}
               </button>)}
-            <button role="menuitemcheckbox" aria-checked={showHints} onClick={onHints}>
+            <button data-agent-id="view.hints" role="menuitemcheckbox" aria-checked={showHints} onClick={onHints}>
               Show parameter hints {showHints && <kbd aria-hidden="true">✓</kbd>}
             </button>
           </div>
@@ -232,6 +239,7 @@ export function TopBar({
           workspaceRef.current?.querySelector<HTMLButtonElement>("#workspace-tab-" + next)?.focus();
         }}>
         <button
+          data-agent-id="workspace.scene"
           type="button"
           role="tab"
           id="workspace-tab-scene"
@@ -244,6 +252,7 @@ export function TopBar({
           Scene
         </button>
         <button
+          data-agent-id="workspace.cartography"
           type="button"
           role="tab"
           id="workspace-tab-cartography"
@@ -277,6 +286,7 @@ export function TopBar({
 
       <div className="topbar__actions">
         <button
+          data-agent-id="toolbar.undo"
           type="button"
           className="icon-button"
           aria-label="Undo"
@@ -287,6 +297,7 @@ export function TopBar({
           <UndoIcon />
         </button>
         <button
+          data-agent-id="toolbar.redo"
           type="button"
           className="icon-button"
           aria-label="Redo"

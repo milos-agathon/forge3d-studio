@@ -50,6 +50,12 @@ jobs:
       - name: Large-scene transaction stress
         run: cargo test -p studio-core -- --ignored --test-threads=1
 
+      - name: Phase F render queue retries and terminal states
+        run: node --experimental-strip-types scripts/phase-f/f01_admission.mjs "$RUNNER_TEMP/admission"
+
+      - name: Phase F command, controls, frame and packaging tests
+        run: node --experimental-strip-types --test scripts/phase-f/*.test.mjs
+
       - name: Shell unit tests (render payload, view override)
         run: cargo test -p forge3d-studio-shell --lib
 
@@ -66,8 +72,13 @@ jobs:
       - name: Rust cap test on Windows
         run: cargo test -p forge3d-studio-shell --lib mesh_import_accepts_above_the_old_cap_and_rejects_oversized_before_reading
 
+      - name: Phase F rollback, full history, clone allocation and stress
+        run: cargo test --locked --manifest-path scripts/phase-f/transactions/Cargo.toml -- --include-ignored --test-threads=1 --nocapture
+
       - name: Windows project, transaction and output protection
         run: |
+          cargo test -p studio-core --locked --lib export_volume_checks_caller_capacity_before_rendering
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p studio-core --locked --test terrain_compatibility --test rev3_transactions
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p forge3d-studio-shell --locked --lib commands::tests
@@ -85,6 +96,11 @@ jobs:
         with:
           lfs: true # the still tests read the real DEMs, not LFS pointer files
 
+      - name: Fetch the pinned rollback schema from the previous release branch
+        run: |
+          baseline=$(jq -er '.source | select(test("^[0-9a-f]{40}$"))' scripts/phase-f/f02_previous_release.json)
+          git fetch --no-tags --depth=1 origin "$baseline"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -99,7 +115,11 @@ jobs:
           "$HOME/studio-venv/bin/python" -m pip install --upgrade pip
           "$HOME/studio-venv/bin/python" -m pip install \
             'forge3d @ git+https://github.com/milos-agathon/forge3d.git@9804091086364a1824ea8bb0e7f9f2a172fddf45' \
-            pytest pillow rasterio pyproj
+            pytest pillow numpy rasterio pyproj
+
+      - name: Phase F evidence and signing verification tests
+        run: |
+          "$HOME/studio-venv/bin/python" -m unittest discover -s scripts/phase-f -p 'test_f0*.py'
 
       - name: pytest (render service, mesh composite, Phase B safeguards, Phase D integration, Phase E qualification)
         run: |

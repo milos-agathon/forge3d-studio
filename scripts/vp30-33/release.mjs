@@ -72,7 +72,7 @@ export async function desktopRelease({ root, field, out, report, values, role, b
 // Set a conditional breakpoint in the packaged entry. Its expression retains
 // references to the live viewport, then returns false so the renderer can run.
 // Disable the debugger before timing. The served entry bytes stay unchanged.
-export async function observeReleaseViewport(cdp, entry, field) {
+export async function observeReleaseViewport(cdp, entry, field, { cursor = false } = {}) {
   const { text } = entry;
   const draw = field
     ? /(?<runtime>[\w$]+)\.needsRender=!1,(?<draw>[\w$]+)\.render\([\w$]+,[\w$]+\),\k<runtime>\.glProbed/.exec(text)
@@ -83,7 +83,14 @@ export async function observeReleaseViewport(cdp, entry, field) {
     const target = /class ([\w$]+) extends [\w$]+\{constructor\([^)]*\)\{[^{}]{0,160}?this\.isWebGLRenderTarget=!0/.exec(text)?.[1];
     const white = /class ([\w$]+) extends [\w$]+\{constructor\([^)]*\)\{super\(\),this\.isMeshBasicMaterial=!0/.exec(text)?.[1];
     assert.ok(target && white, "Could not locate Field's bundled mask constructors");
-    bindings = `{ runtime: ${draw.groups.runtime}, RenderTarget: ${target}, MeshBasicMaterial: ${white} }`;
+    let extra = "";
+    if (cursor) {
+      // VP-11 observes the real Field mesh raycasts, including misses.
+      const caster = /class ([\w$]+)\{constructor\([^)]*\)\{this\.ray=new [\w$]+\([^)]*\),this\.near=[\w$]+,this\.far=[\w$]+,this\.camera=null,this\.layers=/.exec(text)?.[1];
+      assert.ok(caster, "Could not locate Field's bundled raycaster");
+      extra = `, Raycaster: ${caster}`;
+    }
+    bindings = `{ runtime: ${draw.groups.runtime}, RenderTarget: ${target}, MeshBasicMaterial: ${white}${extra} }`;
   } else {
     const navigation = /&&([\w$]+)\.damping\|\|[\w$]+==="fly"/.exec(text)?.[1];
     const grips = /if\(([\w$]+)\.active\)\{[\w$]+\.lost\(\)\|\|\1\.finish\(/.exec(text)?.[1];

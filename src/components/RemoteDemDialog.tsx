@@ -1,3 +1,4 @@
+import { ModalBackdrop } from "./ModalBackdrop";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { bridge } from "../bridge/env";
@@ -74,6 +75,7 @@ export function RemoteDemDialog() {
   if (!open) {
     return (
       <button
+        data-agent-id="remote.open"
         type="button"
         className="preset preset--empty"
         disabled={busy}
@@ -94,19 +96,12 @@ export function RemoteDemDialog() {
   const compression = info ? COMPRESSION_NAMES[info.levels[0]?.compression] ?? `#${info.levels[0]?.compression}` : "";
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Open a remote DEM"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close();
-      }}
-    >
+    <ModalBackdrop agentId="dialog.remote" label="Open a remote DEM"
+      close={close} returnTo="remote.open">
       <div className="modal remote-dem">
         <header className="modal__header">
           <h2>Open a remote DEM</h2>
-          <button type="button" className="icon-button" aria-label="Cancel" onClick={close}>
+          <button data-agent-id="remote.close" type="button" className="icon-button" aria-label="Cancel" onClick={close}>
             <CloseIcon size={14} />
           </button>
         </header>
@@ -119,6 +114,7 @@ export function RemoteDemDialog() {
         <label className="field">
           <span className="field-label">URL</span>
           <input
+            data-agent-id="remote.url"
             className="input input--mono"
             type="text"
             autoFocus
@@ -188,18 +184,19 @@ export function RemoteDemDialog() {
           </figure>
         )}
 
-        {error && <p className="hint hint--error">Probe failed. {error}</p>}
+        {error && <p role="alert" className="hint hint--error">Probe failed. {error}</p>}
 
         <footer className="modal__footer">
           <span className="hint">
             Studio saves the URL and reads the DEM by byte range as needed.
           </span>
           <div className="modal__footer-actions">
-            <button type="button" className="button" onClick={close}>
+            <button data-agent-id="remote.cancel" type="button" className="button" onClick={close}>
               Cancel
             </button>
             {!verified ? (
               <button
+                data-agent-id="remote.probe"
                 type="button"
                 className="button"
                 disabled={probing || !url.trim()}
@@ -209,6 +206,7 @@ export function RemoteDemDialog() {
               </button>
             ) : (
               <button
+                data-agent-id="remote.import"
                 type="button"
                 className="button button--primary"
                 disabled={probing || busy}
@@ -220,6 +218,6 @@ export function RemoteDemDialog() {
           </div>
         </footer>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }

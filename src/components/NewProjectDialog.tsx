@@ -1,3 +1,4 @@
+import { ModalBackdrop } from "./ModalBackdrop";
 import { downloadLabel } from "../state/starterDownload";
 import { useSession } from "../state/session-context";
 import { CloseIcon } from "./icons";
@@ -15,23 +16,17 @@ function metres(value: number | null | undefined): string {
  * 353 km country), so it earns a dialog.
  */
 export function NewProjectDialog() {
-  const { newProjectOpen, presets, starterTransfer, downloadStarter, actions, busy } = useSession();
+  const { newProjectOpen, presets, starterTransfer, downloadStarter, cancelStarterDownload, actions, busy } = useSession();
   if (!newProjectOpen) return null;
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="New project"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) actions.dismissNewProject();
-      }}
-    >
+    <ModalBackdrop agentId="dialog.new" label="New project"
+      close={actions.dismissNewProject} returnTo="menu.file">
       <div className="modal">
         <header className="modal__header">
           <h2>New project</h2>
           <button
+            data-agent-id="new.close"
             type="button"
             className="icon-button"
             aria-label="Cancel"
@@ -44,14 +39,17 @@ export function NewProjectDialog() {
         <p className="hint" role="status">
           {starterTransfer?.message ?? "Select a local scene to open it. Download missing files once for offline use."}
         </p>
+        {starterTransfer?.pending && <button type="button" className="button" data-agent-id="starter.cancel.dialog"
+          disabled={starterTransfer.cancelling} onClick={() => void cancelStarterDownload()}>Cancel download</button>}
 
         <div className="preset-grid">
           {presets.map((preset) => (
             <button
+              data-agent-id={`new.preset.${preset.id}`}
               key={preset.id}
               type="button"
               className="preset"
-              disabled={busy || (!preset.available && (!preset.downloadBytes || starterTransfer?.pending))}
+              disabled={busy || starterTransfer?.pending || (!preset.available && !preset.downloadBytes)}
               onClick={() => void (preset.available ? actions.createProject(preset.id) : downloadStarter(preset.id))}
               title={preset.description}
             >
@@ -70,6 +68,7 @@ export function NewProjectDialog() {
           ))}
 
           <button
+            data-agent-id="new.empty"
             type="button"
             className="preset preset--empty"
             disabled={busy}
@@ -96,11 +95,11 @@ export function NewProjectDialog() {
               ? "Checking local files…"
               : `${presets.filter((preset) => preset.available).length} local scenes available`}
           </span>
-          <button type="button" className="button" onClick={actions.dismissNewProject}>
+          <button data-agent-id="new.cancel" type="button" className="button" onClick={actions.dismissNewProject}>
             Cancel
           </button>
         </footer>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }

@@ -21,7 +21,7 @@ export function CartographyProperties() {
     // properties panel works in the scene workspace too (where the layer
     // panel is not on screen).
     return (
-      <Section title="Map layers" id="cartography-list">
+      <Section agentId="properties.layers.section" title="Map layers" id="cartography-list">
         <div className="readout readout--compact">
           <dt>Layers</dt>
           <dd>{layers.length}</dd>
@@ -34,6 +34,7 @@ export function CartographyProperties() {
         <div className="inline-actions">
           {[...layers].reverse().map((entry) => (
             <button
+              data-agent-id={`properties.layer.${entry.id}`}
               key={entry.id}
               type="button"
               className="button button--small"
@@ -62,13 +63,15 @@ export function CartographyProperties() {
 
   return (
     <>
-      <Section title={layer.name} id={`cartography-${layer.type}`}>
+      <Section agentId={`layer.${layer.id}.properties.section`} title={layer.name} id={`cartography-${layer.type}`}>
         <TextField
+          agentId={`layer.${layer.id}.properties.name`}
           label="Name"
           value={layer.name}
           onCommit={(name) => update({ name })}
         />
         <Toggle
+          agentId={`layer.${layer.id}.properties.visible`}
           label="Visible"
           checked={layer.visible}
           onChange={(visible) => update({ visible })}
@@ -84,6 +87,7 @@ export function CartographyProperties() {
             <div className="pair">
               {(["R", "G", "B"] as const).map((channel, index) => (
                 <NumberField
+                  agentId={`layer.${layer.id}.properties.color.${channel}`}
                   key={channel}
                   label={channel}
                   value={polygonColour[index]}
@@ -99,6 +103,7 @@ export function CartographyProperties() {
               ))}
             </div>
             <NumberField
+              agentId={`layer.${layer.id}.properties.opacity`}
               label="Opacity"
               value={polygonColour[3]}
               step={0.05}
@@ -115,6 +120,7 @@ export function CartographyProperties() {
         {layer.type === "vector" && (
           <>
             <TextField
+              agentId={`layer.${layer.id}.properties.legend-of`}
               label="Legend of (attribute)"
               value={layer.legendField ?? ""}
               onCommit={(legendField) =>
@@ -126,6 +132,7 @@ export function CartographyProperties() {
               colours. Empty = one colour for the whole layer.
             </p>
             <NumberField
+              agentId={`layer.${layer.id}.properties.width`}
               label="Width (px)"
               value={layer.widthPx ?? 2}
               step={1}
@@ -136,6 +143,7 @@ export function CartographyProperties() {
             <div className="pair">
               {(["R", "G", "B"] as const).map((channel, index) => (
                 <NumberField
+                  agentId={`layer.${layer.id}.properties.color.${channel}`}
                   key={channel}
                   label={channel}
                   value={layer.colour?.[index] ?? 0}
@@ -160,6 +168,7 @@ export function CartographyProperties() {
         {layer.type === "labels" && (
           <>
             <ChoiceField
+              agentId={`layer.${layer.id}.properties.names-the-features-of`}
               label="Names the features of"
               value={layer.source ?? ""}
               options={[
@@ -169,6 +178,7 @@ export function CartographyProperties() {
                 })),
               ]}
               onChange={(source) => update({ source })}
+              requiredHint
               hint={
                 vectorLayers(state?.project).length === 0
                   ? "Add a vector layer first: the labels name its features."
@@ -176,11 +186,13 @@ export function CartographyProperties() {
               }
             />
             <TextField
+              agentId={`layer.${layer.id}.properties.label-field`}
               label="Label field"
               value={layer.field ?? ""}
               onCommit={(field) => update({ field })}
             />
             <NumberField
+              agentId={`layer.${layer.id}.properties.label-size`}
               label="Label size (px)"
               value={layer.sizePx ?? 14}
               step={1}
@@ -191,6 +203,7 @@ export function CartographyProperties() {
             <div className="pair">
               {(["R", "G", "B"] as const).map((channel, index) => (
                 <NumberField
+                  agentId={`layer.${layer.id}.properties.color.${channel}`}
                   key={channel}
                   label={channel}
                   value={layer.colour?.[index] ?? 0}
@@ -221,6 +234,7 @@ export function CartographyProperties() {
         {layer.type === "graticule" && (
           <>
             <NumberField
+              agentId={`layer.${layer.id}.properties.interval`}
               label="Interval (degrees)"
               value={layer.intervalDeg ?? 1}
               step={0.05}
@@ -229,6 +243,7 @@ export function CartographyProperties() {
               onCommit={(intervalDeg) => update({ intervalDeg })}
             />
             <NumberField
+              agentId={`layer.${layer.id}.properties.width`}
               label="Width (px)"
               value={layer.widthPx ?? 1}
               step={1}
@@ -239,6 +254,7 @@ export function CartographyProperties() {
             <div className="pair">
               {(["R", "G", "B"] as const).map((channel, index) => (
                 <NumberField
+                  agentId={`layer.${layer.id}.properties.color.${channel}`}
                   key={channel}
                   label={channel}
                   value={layer.colour?.[index] ?? 0}
@@ -259,6 +275,7 @@ export function CartographyProperties() {
               ))}
             </div>
             <Toggle
+              agentId={`layer.${layer.id}.properties.coordinate-annotations`}
               label="Coordinate annotations"
               checked={layer.labels ?? true}
               onChange={(labels) => update({ labels })}
@@ -273,6 +290,7 @@ export function CartographyProperties() {
         {layer.type === "imagery" && (
           <>
             <NumberField
+              agentId={`layer.${layer.id}.properties.opacity`}
               label="Opacity"
               value={layer.opacity ?? 0.82}
               step={0.02}
@@ -281,11 +299,13 @@ export function CartographyProperties() {
               onCommit={(opacity) => update({ opacity })}
             />
             <Toggle
+              agentId={`layer.${layer.id}.properties.keep-the-source-colours`}
               label="Keep the source colours"
               checked={layer.preserveColors ?? false}
               onChange={(preserveColors) => update({ preserveColors })}
             />
             <Toggle
+              agentId={`layer.${layer.id}.properties.despeckle`}
               label="Despeckle"
               checked={layer.despeckle ?? false}
               onChange={(despeckle) => update({ despeckle })}
@@ -295,6 +315,7 @@ export function CartographyProperties() {
         {layer.type === "elevationRamp" && (
           <>
             <ChoiceField
+              agentId={`layer.${layer.id}.properties.colormap`}
               label="Colormap"
               value={layer.colormap ?? "viridis"}
               options={[
@@ -305,6 +326,7 @@ export function CartographyProperties() {
               onChange={(colormap) => update({ colormap })}
             />
             <NumberField
+              agentId={`layer.${layer.id}.properties.strength`}
               label="Strength"
               value={layer.strength ?? 1}
               step={0.05}
@@ -313,6 +335,7 @@ export function CartographyProperties() {
               onCommit={(strength) => update({ strength })}
             />
             <Toggle
+              agentId={`layer.${layer.id}.properties.elevation-legend`}
               label="Elevation legend"
               checked={layer.legend ?? false}
               onChange={(legend) => update({ legend })}
@@ -322,26 +345,31 @@ export function CartographyProperties() {
         {layer.type === "plate" && (
           <>
             <TextField
+              agentId={`layer.${layer.id}.properties.title`}
               label="Title"
               value={layer.title ?? ""}
               onCommit={(title) => update({ title })}
             />
             <TextField
+              agentId={`layer.${layer.id}.properties.caption`}
               label="Caption"
               value={layer.caption ?? ""}
               onCommit={(caption) => update({ caption })}
             />
             <Toggle
+              agentId={`layer.${layer.id}.properties.north-arrow`}
               label="North arrow"
               checked={layer.northArrow ?? true}
               onChange={(northArrow) => update({ northArrow })}
             />
             <Toggle
+              agentId={`layer.${layer.id}.properties.scale-bar`}
               label="Scale bar"
               checked={layer.scaleBar ?? true}
               onChange={(scaleBar) => update({ scaleBar })}
             />
             <Toggle
+              agentId={`layer.${layer.id}.properties.legend`}
               label="Legend"
               checked={layer.legend ?? true}
               onChange={(legend) => update({ legend })}
@@ -351,6 +379,7 @@ export function CartographyProperties() {
         {layer.type === "relief" && <ReliefFacts />}
         <div className="inline-actions">
           <button
+            data-agent-id={`layer.${layer.id}.remove`}
             type="button"
             className="button button--small button--danger"
             onClick={() => void actions.removeCartographyLayer(layer.id)}
@@ -405,6 +434,7 @@ function ReliefFacts() {
         <dd>{relief === null ? "—" : `${relief.toFixed(1)}% of the footprint`}</dd>
       </div>
       <NumberField
+        agentId="relief.vertical-scale"
         label="Vertical scale"
         value={terrain.zScale}
         step={0.1}
@@ -416,6 +446,7 @@ function ReliefFacts() {
       />
       <div className="inline-actions">
         <button
+          data-agent-id="relief.fit"
           type="button"
           className="button button--small"
           onClick={() =>
@@ -425,6 +456,7 @@ function ReliefFacts() {
           Fit the DEM&apos;s relief
         </button>
         <button
+          data-agent-id="relief.style"
           type="button"
           className="button button--small button--primary"
           onClick={() => void actions.applyMapLook()}

@@ -325,6 +325,7 @@ export function Timeline() {
     <div className="timeline">
       <div className="timeline__transport">
         <button
+          data-agent-id="timeline.play"
           type="button"
           className="timeline__play"
           aria-label={playing ? "Stop playback" : "Start playback"}
@@ -337,6 +338,7 @@ export function Timeline() {
           {Math.round(frame)} / {length}
         </span>
         <button
+          data-agent-id="timeline.record"
           type="button"
           className={`button button--record${recording ? " is-recording" : ""}`}
           disabled={exporting !== null || !camera}
@@ -348,6 +350,7 @@ export function Timeline() {
       </div>
 
       <input
+        data-agent-id="timeline.playhead"
         className="timeline__scrub"
         type="range"
         min={0}
@@ -375,6 +378,7 @@ export function Timeline() {
 
       <div className="timeline__config">
         <NumberField
+          agentId="timeline.fps"
           label="FPS"
           value={timeline.frameRate}
           step={1}
@@ -383,6 +387,7 @@ export function Timeline() {
           onCommit={(frameRate) => commitConfig({ frameRate })}
         />
         <NumberField
+          agentId="timeline.frames"
           label="Frames"
           value={timeline.length}
           step={1}
@@ -393,6 +398,7 @@ export function Timeline() {
         <label className="field">
           <span className="field-label">Interpolation</span>
           <select
+            data-agent-id="timeline.interpolation"
             className="input input--select"
             value={interpolation}
             onChange={(event) => setInterpolation(event.target.value as Interpolation)}
@@ -406,6 +412,7 @@ export function Timeline() {
 
       <div className="timeline__actions">
         <button
+          data-agent-id="timeline.key"
           type="button"
           className="button"
           disabled={!selected || selected.kind.type === "terrain" || busy}
@@ -419,6 +426,7 @@ export function Timeline() {
           Key selected
         </button>
         <button
+          data-agent-id="timeline.clear"
           type="button"
           className="button"
           disabled={!track || busy}
@@ -427,6 +435,7 @@ export function Timeline() {
           Clear keys
         </button>
         <button
+          data-agent-id="timeline.render"
           type="button"
           className="button button--primary"
           disabled={busy}
@@ -436,7 +445,7 @@ export function Timeline() {
           {exporting ? `Exporting ${exporting.done}/${exporting.total}…` : "Export frames…"}
         </button>
         {exporting !== null && (
-          <button type="button" className="button" onClick={actions.cancelExport}>
+          <button data-agent-id="timeline.stop" type="button" className="button" onClick={actions.cancelExport}>
             Stop
           </button>
         )}

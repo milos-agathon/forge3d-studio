@@ -8,6 +8,8 @@ import { buildObjects, submitObjectBatches, objectMaskPass, helperVectors, updat
 import { base64ToArrayBuffer, loadAssetScene, type ReadMesh } from "./assets";
 import { assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { bridge } from "../bridge/env";
+import { readbackReserve, traceAllocation, withFrameLimit } from "./frameMemory";
+import { disposeViewportResources } from "./presentation";
 import type { RampStop } from "./colormap";
 import { importedPrimitives, type ImportedPrimitive } from "./gltfPrimitives";
 import { MaterialHelpers } from "./materialHelpers";
@@ -410,6 +412,12 @@ function drawInputs({ frame, sampling, mapGridOn }: View) {
 // A new canvas can mount while the previous runtime is still retiring.
 const waitingHosts = new WeakMap<Document, Set<() => void>>();
 
+class AbortedResize extends Error {
+  constructor(readonly width: number, readonly height: number, readonly attempt: number, cause: unknown) {
+    super("WebGPU resize was interrupted", { cause });
+  }
+}
+
 export class ForgeTerrainViewport {
   #web?: Forge3DRuntime;
   private readback?: ViewportReadback;
@@ -424,6 +432,7 @@ export class ForgeTerrainViewport {
   private mounted = true;
   private failure?: { reason: string; inputs?: string; strokes?: MapStrokeLayer[]; fills?: MapFillLayer[] };
   private recovery?: string;
+  private interruptedResize?: AbortedResize;
   private scope?: ProjectScope & { preference: RendererPreference };
   private currentFrame?: ViewportFrame;
   private uploaded?: UploadedTerrain;
@@ -472,6 +481,7 @@ export class ForgeTerrainViewport {
   private shadowFar?: number;
   private shadowKey?: string;
   private maxDimension?: number;
+  private sizedFor?: { width: number; height: number };
   private depthAccounted = false;
   private status = "";
   private problem?: string;
@@ -562,20 +572,20 @@ export class ForgeTerrainViewport {
     this.waitingForReads = undefined;
     this.surfaceRetries = 0;
     if (readback) readback.overlay = readback.map = readback.grid = undefined;
-    this.materialHelpers?.dispose();
+    const errors = disposeViewportResources([
+      this.materialHelpers, this.mapPresentation, this.viewportGrid, this.hdri?.backdrop, web,
+    ]);
     this.materialHelpers = undefined;
-    this.mapPresentation?.dispose();
     this.mapPresentation = undefined;
-    this.viewportGrid?.dispose();
     this.viewportGrid = undefined;
-    this.hdri?.backdrop?.dispose();
     this.hdri = this.sky = undefined;
     this.mapScratch = undefined;
-    web?.dispose();
     this.signalRelease?.();
     this.signalRelease = undefined;
+    for (const error of errors) console.warn("WebGPU resource cleanup failed", error);
     this.lights = undefined;
     this.maxDimension = undefined;
+    this.sizedFor = undefined;
     this.depthAccounted = false;
     this.uploaded = undefined;
     this.imports.clear();
@@ -609,6 +619,15 @@ export class ForgeTerrainViewport {
     this.desiredTerrain = this.desiredMap = this.desiredFills = undefined;
   }
 
+  suspend() {
+    this.release();
+  }
+
+  private resizeAttempt(width: number, height: number) {
+    const failed = this.interruptedResize;
+    return failed && failed.width === width && failed.height === height ? failed.attempt + 1 : 0;
+  }
+
   private start(width: number, height: number) {
     const doc = this.canvas.ownerDocument;
     const waiting = waitingHosts.get(doc);
@@ -626,13 +645,21 @@ export class ForgeTerrainViewport {
       const module: WebModule = await import(/* @vite-ignore */ url);
       if (!current()) return;
       const { r, g, b } = new THREE.Color(0x14181b);
+      const initial = withFrameLimit({ width, height }, width * height, 8192,
+        { limit: this.budget.runtimeBytes, readbackBytes: readbackReserve(width, height) },
+        (size, attempt, reserved) => {
+          traceAllocation("webgpu-start", { ...size, attempt, reserved, limit: this.budget.runtimeBytes });
+          return size;
+        }, this.resizeAttempt(width, height));
       const web = await module.Forge3DRuntime.create(this.canvas, {
-        width, height, devicePixelRatio: 1, powerPreference: this.budget.power,
+        ...initial, devicePixelRatio: 1, powerPreference: this.budget.power,
         // W12 allocates full-size vector depth, colour and pick attachments.
         // A 3840 x 2160 Solid frame requires about 680 MiB before readback.
         memoryBudgetBytes: this.budget.runtimeBytes, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
         transmissionPreview: { backgroundColor: [r, g, b], exposureScale: 2 ** .75 },
       });
+      const context = this.canvas.getContext("webgpu");
+      const device = context?.getConfiguration()?.device;
       try {
         if (!current()) return;
         const caps = web.getCapabilities();
@@ -651,7 +678,7 @@ export class ForgeTerrainViewport {
           const ok = this.renderSubmitted(frame);
           if (!ok) this.retrySkippedFrame();
           return ok;
-        }, vectors => this.setVectors(web,vectors), this.canvas.getContext("webgpu")?.getConfiguration()?.device, () => {
+        }, vectors => this.setVectors(web,vectors), device, () => {
           if (this.#web === web) this.retireLostDevice("DEVICE_LOST");
         });
         const released = new Promise<void>(resolve => { this.signalRelease = resolve; });
@@ -665,8 +692,14 @@ export class ForgeTerrainViewport {
         await readback.idle;
       } finally {
         // A cancelled creation never reached release() with an adopted runtime.
-        if (!web.disposed) web.dispose();
-        this.canvas.getContext("webgpu")?.unconfigure();
+        try {
+          if (!web.disposed) web.dispose();
+        } finally {
+          // Each pinned runtime creates a dedicated device. All reads have
+          // settled and the slot still belongs to this canvas generation.
+          try { context?.unconfigure(); }
+          finally { device?.destroy(); }
+        }
       }
     };
     void run().catch(error => {
@@ -682,7 +715,7 @@ export class ForgeTerrainViewport {
     });
   }
 
-  private retireLostDevice(reason: string) {
+  private retireLostDevice(reason: string, resize?: AbortedResize) {
     if (!this.#web) return;
     this.release();
     this.onPresentationInterrupted();
@@ -691,6 +724,8 @@ export class ForgeTerrainViewport {
       this.recovery = undefined;
     } else {
       this.recovery = reason;
+      if (resize) this.interruptedResize = resize;
+      traceAllocation("webgpu-recovery", { phase: resize ? "resizing" : "device", attempt: resize?.attempt });
       this.report(`Viewport forge3d-web · Recovering WebGPU · ${reason}`);
     }
     this.invalidate();
@@ -710,6 +745,7 @@ export class ForgeTerrainViewport {
 
   retryWebGpu() {
     this.failure = undefined;
+    this.interruptedResize = undefined;
     this.surfaceRetries = 0;
     this.invalidate();
   }
@@ -778,7 +814,10 @@ export class ForgeTerrainViewport {
     const entry: DrapeLevel = {};
     source.levels.set(level, entry);
     void load().then(image => {
-      if (this.drapeCurrent(source)) entry.image = image;
+      if (this.drapeCurrent(source)) {
+        entry.image = image;
+        if (image) traceAllocation("webgpu-drape", { level, width: image.width, height: image.height, bytes: image.data.byteLength });
+      }
     }).catch(error => {
       if (this.drapeCurrent(source)) entry.error = `Imagery unavailable · ${viewportErrorReason(error)}`;
     }).finally(() => { if (this.drapeCurrent(source)) this.invalidate(); });
@@ -788,7 +827,12 @@ export class ForgeTerrainViewport {
   private retireDrape() {
     const retired = this.drape;
     this.drape = undefined;
-    retired?.abort.abort();
+    if (retired) {
+      retired.abort.abort();
+      const levels = retired.levels.size;
+      retired.levels.clear();
+      traceAllocation("webgpu-drape-dispose", { levels, retained: retired.levels.size });
+    }
   }
 
   private filterDrape(source: DrapeSource, full: TerrainMaterialImage, level: number) {
@@ -836,6 +880,7 @@ export class ForgeTerrainViewport {
       this.scope = { projectId: frame.projectId, projectGeneration: frame.projectGeneration, preference };
       this.failure = undefined;
       this.recovery = undefined;
+      this.interruptedResize = undefined;
       this.status = "";
       this.release();
     } else if (this.uploaded && !terrainRequestObject(frame, this.uploaded.terrain.request)) {
@@ -898,7 +943,7 @@ export class ForgeTerrainViewport {
     if (choice.backend !== "forge3d-web") {
       this.recovery = undefined;
       this.release();
-    } else if (!this.holdsRuntimeSlot && frame.dimensions && frame.camera) {
+    } else if (!this.holdsRuntimeSlot && frame.dimensions?.width && frame.dimensions.height && frame.camera) {
       this.start(frame.dimensions.width, frame.dimensions.height);
     }
     return { ...choice, runtime: this.readback, maxTextureDimension2D: this.maxDimension, runtimePending: this.holdsRuntimeSlot };
@@ -1336,7 +1381,7 @@ export class ForgeTerrainViewport {
       const ibl = hdri ? hdri.ibl : this.sky;
       if (skyIntensity && ibl?.error) throw new Error(ibl.error);
       const { width: requestedWidth, height: requestedHeight } = dimensions;
-      if (web.width !== requestedWidth || web.height !== requestedHeight) {
+      if (this.sizedFor?.width !== requestedWidth || this.sizedFor.height !== requestedHeight) {
         this.hide();
         // W12 checks the new depth target against the still-live old packet.
         // Release size-dependent vectors before replacing both at the new size.
@@ -1346,8 +1391,34 @@ export class ForgeTerrainViewport {
           this.mapPresentation?.dispose();
           this.mapPresentation = this.readback!.map = undefined;
         }
-        web.resize({ width: requestedWidth, height: requestedHeight, devicePixelRatio: 1 });
-        this.depthAccounted = true;
+        const report = web.getMemoryReport();
+        const liveBytes = report.currentBytes + (this.depthAccounted ? 0 : 4 * web.width * web.height);
+        const drapeBytes = [...this.drape?.levels.values() ?? []]
+          .reduce((n, entry) => n + (entry.image?.data.byteLength ?? 0), 0);
+        const scratchBytes = (this.mapPresentation?.allocationBytes ?? 0) + (this.mapScratch?.vertices.size ?? 0);
+        const limit = Math.min(this.budget.runtimeBytes, report.budgetBytes);
+        const readbackBytes = readbackReserve(requestedWidth, requestedHeight);
+        const memory = { liveBytes, limit, drapeBytes, scratchBytes, readbackBytes };
+        withFrameLimit(dimensions, requestedWidth * requestedHeight, this.maxDimension ?? 8192, memory,
+          (size, attempt, reserved) => {
+            if (web.width !== size.width || web.height !== size.height) {
+              try {
+                web.resize({ ...size, devicePixelRatio: 1 });
+              } catch (error) {
+                // The Wasm layer may replace the original allocation error
+                // with an internal error while trying to unwind. Check the
+                // runtime before classifying a failure for an in-place retry.
+                traceAllocation("webgpu-refused", { ...size, attempt });
+                try { web.getCapabilities(); }
+                catch { throw new AbortedResize(requestedWidth, requestedHeight, attempt, error); }
+                throw error;
+              }
+              this.depthAccounted = true;
+            }
+            traceAllocation("webgpu", { ...size, ...memory, attempt, reserved, report: web.getMemoryReport() });
+          }, this.resizeAttempt(requestedWidth, requestedHeight));
+        this.interruptedResize = undefined;
+        this.sizedFor = { width: requestedWidth, height: requestedHeight };
       }
       const { width, height } = web;
       const { stretchX, stretchY, fovYDegrees } = framebufferProjection({ ...dimensions, width, height }, camera.fovYDegrees);
@@ -1492,11 +1563,12 @@ export class ForgeTerrainViewport {
         this.boxKey = undefined;
       }
       const mapExposure = settings.exposure;
-      if (this.mapStrokes !== strokes || this.mapPixelRatio !== dimensions.pixelRatio || this.mapExposure !== mapExposure) {
+      const displayedPixelRatio = Math.min(width / dimensions.cssWidth, height / dimensions.cssHeight);
+      if (this.mapStrokes !== strokes || this.mapPixelRatio !== displayedPixelRatio || this.mapExposure !== mapExposure) {
         this.mapExposure = mapExposure;
         this.boxKey = undefined;
         this.mapStrokes = strokes;
-        this.mapPixelRatio = dimensions.pixelRatio;
+        this.mapPixelRatio = displayedPixelRatio;
       }
       let selection = view.selection;
       let selectionFrame: SelectionFrame | undefined;
@@ -1574,6 +1646,10 @@ export class ForgeTerrainViewport {
   }
 
   private rejectDisplay(view: View, error: unknown) {
+    if (error instanceof AbortedResize && this.#web) {
+      this.retireLostDevice("Viewport allocation failed", error);
+      return;
+    }
     const reason = viewportErrorReason(error);
     const deviceFailure = error && typeof error === "object" && "code" in error &&
       (error.code === "DEVICE_LOST" || error.code === "RUNTIME_DISPOSED");

@@ -51,6 +51,7 @@ export function RenderQueue() {
         </span>
         {!busy && (
           <button
+            data-agent-id="queue.clear"
             type="button"
             className="text-button"
             onClick={actions.clearFinishedJobs}
@@ -70,6 +71,7 @@ export function RenderQueue() {
               <span className="render-job__count mono">{headline(job)}</span>
               {canCancelJob(job) && (
                 <button
+                  data-agent-id={`job.${job.id}.cancel`}
                   type="button"
                   className="text-button"
                   onClick={() => actions.cancelRenderJob(job.id)}
@@ -106,7 +108,7 @@ export function RenderQueue() {
             )}
             {job.meshReport && job.meshReport.dispositions.some((d) => d.disposition !== "rendered") && (
               <details className="render-job__meshes" open={job.status === "failed"}>
-                <summary>
+                <summary data-agent-id={`job.${job.id}.omitted`}>
                   Omitted meshes (
                   {job.meshReport.dispositions.filter((d) => d.disposition !== "rendered").length})
                 </summary>
@@ -124,7 +126,7 @@ export function RenderQueue() {
             )}
             {!!job.outputFiles?.length && (job.status === "failed" || job.status === "cancelled") && (
               <details>
-                <summary>{job.outputFiles.length} published files</summary>
+                <summary data-agent-id={`job.${job.id}.files`}>{job.outputFiles.length} published files</summary>
                 <ul>{job.outputFiles.map(file => <li key={file}>{file}</li>)}</ul>
               </details>
             )}

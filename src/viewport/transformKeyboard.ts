@@ -70,6 +70,7 @@ export class KeyboardGrips {
       if (!button.isConnected) this.element.insertBefore(button,this.element.children[index] ?? this.help);
       button.type = "button";
       button.dataset.grip = axis;
+      button.dataset.agentId = `grip.${tool}.${axis}`;
       const name = axis === "XYZ" ? (tool === "scale" ? "uniform" : "screen plane")
         : axis === "XYZE" ? "free rotation" : axis === "E" ? "view axis" : axis;
       button.textContent = name;

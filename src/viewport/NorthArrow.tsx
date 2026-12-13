@@ -39,6 +39,7 @@ export function NorthArrow({
     : "Turn the view to face north";
   return (
     <button
+      data-agent-id="viewport.north"
       type="button"
       className="north-arrow"
       onClick={onNorth}

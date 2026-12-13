@@ -40,8 +40,8 @@ export interface CompatibilitySurface {
 
 export interface CompatibilityPickBuffer {
   owners: Uint32Array;
-  inverseDepth: Float32Array;
-  elevation: Float32Array;
+  inverseDepth: Float64Array;
+  elevation: Float64Array;
 }
 
 export interface CompatibilityBounds {
@@ -237,6 +237,7 @@ function textureCoordinate(value: number, size: number, wrap?: Wrap) {
 }
 
 interface ShadowMap {
+  bytes: number;
   project(point: Point, out?: Point): Point;
   light(x: number, y: number, z: number): number;
 }
@@ -277,7 +278,7 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
       });
     }
   }
-  return { project, light(x, y, z) {
+  return { project, bytes: depth.byteLength, light(x, y, z) {
     const tx = Math.floor(x), ty = Math.floor(y);
     if (tx < 0 || ty < 0 || tx + 1 >= size || ty + 1 >= size) return 1;
     const index = ty * size + tx;
@@ -294,14 +295,24 @@ export function rasterScratch() {
   return { world: [] as Point[], vertices: [] as Vertex[] };
 }
 
-export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, camera: ViewportCamera,
-  surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer, scratch = rasterScratch()) {
+export function trimRasterScratch(scratch: ReturnType<typeof rasterScratch>, count = 0) {
+  scratch.world.length = Math.min(scratch.world.length, count);
+  scratch.vertices.length = Math.min(scratch.vertices.length, count);
+}
+
+export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, camera: ViewportCamera,
+  surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer,
+  scratch = rasterScratch(), costs?: Record<string, number>) {
+  const start = costs ? performance.now() : 0;
   const { width, height, data } = image;
   const projection = compatibilityProjection(camera, width, height);
   depth.fill(0);
   picks?.owners.fill(0);
+  picks?.inverseDepth.fill(0);
+  picks?.elevation.fill(0);
   const background = lighting.solid ? 0xff13110e : 0xff1b1814;
   new Uint32Array(data.buffer, data.byteOffset, width * height).fill(background);
+  const cleared = costs ? performance.now() : 0;
   if (!lighting.solid && lighting.backdrop && lighting.backdropIntensity > 0) {
     const sky = lighting.backdrop;
     const { forward, up, right, focal } = projection;
@@ -323,8 +334,11 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
     }
   }
 
+  const backdrop = costs ? performance.now() : 0;
+  let verticesMs = 0;
   const translucent: { depth: number; draw(): void }[] = [];
   for (const [surfaceIndex, surface] of surfaces.entries()) {
+    const vertexStart = costs ? performance.now() : 0;
     const { geometry, material, mirrored } = surface;
     const { positions, indices, uv, colours, topology, elevations } = geometry;
     const record = surface.objectId ? picks : undefined;
@@ -354,6 +368,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
       v.a = modulated ? colours[index*4+3] : 1;
       v.elevation = elevations?.[index] ?? 0;
     }
+    if (costs) verticesMs += performance.now() - vertexStart;
     const count = indices?.length ?? n;
     const exposure = material.unlit ? 1 : lighting.exposure;
 
@@ -413,7 +428,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
         if (!material.doubleSided && edge(p, q, r.x, r.y) * (mirrored ? -1 : 1) >= 0) continue;
         const draw = () => trianglePixels(p, q, r, width, height, (pixel, w0, w1, w2) => {
           const aWeight = w0 / a.position[2], bWeight = w1 / b.position[2], cWeight = w2 / c.position[2];
-          const inverseDepth = Math.fround(aWeight + bWeight + cWeight);
+          const inverseDepth = aWeight + bWeight + cWeight;
           if (inverseDepth <= depth[pixel]) return;
           const u = aWeight / inverseDepth, v = bWeight / inverseDepth, w = cWeight / inverseDepth;
           let tr = 1, tg = 1, tb = 1, ta = 1;
@@ -446,7 +461,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
           if (record) {
             record.owners[pixel] = surfaceIndex + 1;
             record.inverseDepth[pixel] = inverseDepth;
-            if (elevations) record.elevation[pixel] = a.elevation * u + b.elevation * v + c.elevation * w;
+            record.elevation[pixel] = elevations ? a.elevation * u + b.elevation * v + c.elevation * w : 0;
           }
           if (alpha !== "blend") depth[pixel] = inverseDepth;
         });
@@ -455,7 +470,14 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float32Array, ca
       }
     }
   }
+  const opaque = costs ? performance.now() : 0;
   translucent.sort((a, b) => b.depth - a.depth);
+  const sorted = costs ? performance.now() : 0;
   for (const { draw } of translucent) draw();
+  if (costs) Object.assign(costs, {
+    clearMs: cleared - start, backdropMs: backdrop - cleared, verticesMs,
+    rasterMs: Math.max(0, opaque - backdrop - verticesMs), sortMs: sorted - opaque,
+    blendMs: performance.now() - sorted, blendedTriangles: translucent.length,
+  });
   return projection;
 }

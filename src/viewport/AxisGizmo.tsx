@@ -68,6 +68,7 @@ export function AxisGizmo({
           const dim = handle.z < -0.35;
           return (
             <g
+              data-agent-id={`axis.${handle.axis}`}
               key={handle.axis}
               className="axis-gizmo__axis"
               onClick={() => onPick(handle.axis)}

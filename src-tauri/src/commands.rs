@@ -12,6 +12,7 @@ use studio_core::autosave::RecoveryEntry;
 use studio_core::command::Command;
 use studio_core::editor::{Applied, SessionState};
 use studio_core::ids::ObjectId;
+use studio_core::local_output::DirectoryGuard;
 use studio_core::project::AssetKind;
 use tauri::State;
 
@@ -29,6 +30,15 @@ use crate::session::AppState;
 pub struct EditResult {
     pub applied: Applied,
     pub state: SessionState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<EditTiming>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EditTiming {
+    native_ms: f64,
+    commit_ms: f64,
 }
 
 /// Autosave health, shown in the status bar instead of failing silently.
@@ -90,6 +100,15 @@ fn lock_project_at(
 #[tauri::command]
 pub fn project_state(state: State<'_, AppState>) -> Result<Option<SessionState>, String> {
     Ok(lock(&state)?.state())
+}
+
+/// A reloaded WebView may be looking at a closed project. Capture that
+/// generation with the snapshot under one lock so Restore, New and Open
+/// still use the correct replacement guard.
+#[tauri::command]
+pub fn initial_session(state: State<'_, AppState>) -> Result<(u64, Option<SessionState>), String> {
+    let session = lock(&state)?;
+    Ok((session.generation(), session.state()))
 }
 
 #[derive(Deserialize)]
@@ -209,7 +228,7 @@ pub fn new_project(
 ) -> Result<SessionState, String> {
     // A new project starts from the chosen bundled DEM (Bryce by default); the
     // core falls back to the primitive starter when none can be found.
-    let seed = match preset.as_deref() {
+    let mut seed = match preset.as_deref() {
         // The dialog's "Empty scene" really is empty: no DEM.
         Some("empty") => None,
         other => forge.terrain_seed(other)?,
@@ -220,11 +239,14 @@ pub fn new_project(
     {
         return Err("The selected starter is missing required assets".into());
     }
+    if let Some(seed) = &mut seed {
+        seed.path = crate::starters::project_reference(&seed.path)?;
+    }
     let candidate = Session::prepare_project_with_recipe(name, seed, |snapshot| {
         let Some(recipe) = recipe else {
             return Ok(Vec::new());
         };
-        let commands = recipe_commands(recipe, snapshot);
+        let mut commands = recipe_commands(recipe, snapshot);
         let layers = commands
             .iter()
             .filter(|c| matches!(c, Command::AddCartographyLayer { .. }))
@@ -236,6 +258,12 @@ pub fn new_project(
             return Err(studio_core::StudioError::invalid(
                 "Starter assets or camera are unavailable",
             ));
+        }
+        for item in &mut commands {
+            if let Command::AddAsset { asset } = item {
+                asset.path = crate::starters::project_reference(&asset.path)
+                    .map_err(studio_core::StudioError::invalid)?;
+            }
         }
         Ok(commands)
     })
@@ -530,7 +558,11 @@ fn save_locked(
     path: Option<String>,
     copy_without_overwrite: bool,
 ) -> Result<SessionState, String> {
-    let exclusive = copy_without_overwrite && path.is_some();
+    // An explicit new destination is a copy. Only a normal Save may
+    // replace the same file that this session previously opened or wrote.
+    let exclusive = path
+        .as_deref()
+        .is_some_and(|p| copy_without_overwrite || session.path() != Some(Path::new(p)));
     if let Some(path) = path.as_deref().filter(|_| exclusive) {
         validate_destination_location(Path::new(path), "studio3d")?;
     }
@@ -567,7 +599,11 @@ pub fn close_project(
     Ok(with_session_id.unwrap_or(false).then_some(id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the named Tauri IPC arguments compatible with existing clients"
+)]
 pub fn apply_command(
     state: State<'_, AppState>,
     command: Command,
@@ -575,13 +611,65 @@ pub fn apply_command(
     terrain_generation: Option<u64>,
     expected_sequence: Option<u64>,
     detailed: Option<bool>,
+    expected_asset_sha256: Option<String>,
+    measure: Option<bool>,
 ) -> Result<Option<EditResult>, serde_json::Value> {
+    let started = measure.unwrap_or(false).then(std::time::Instant::now);
+    let reject = |message: String| {
+        if detailed == Some(true) {
+            serde_json::json!({"message":message,"code":"rejected"})
+        } else {
+            serde_json::Value::String(message)
+        }
+    };
+    // Keep a validated file pinned until the same-session, same-sequence
+    // history commit. The user may replace the file while previewing it.
+    let _asset = if let Command::SetAssetPath {
+        id,
+        path,
+        byte_size,
+    } = &command
+    {
+        let project = lock_project(&state, session_id)
+            .map_err(reject)?
+            .state()
+            .ok_or_else(|| reject("No project is open".into()))?
+            .project;
+        let asset = project
+            .assets
+            .iter()
+            .find(|asset| asset.id == *id)
+            .ok_or_else(|| reject("The selected asset no longer exists".into()))?;
+        if expected_asset_sha256.is_none() && (path != &asset.path || *byte_size != asset.byte_size)
+        {
+            return Err(reject(
+                "Validate the relink source before changing the project".into(),
+            ));
+        }
+        Some(
+            checked_relink(
+                path,
+                asset.kind,
+                *byte_size,
+                expected_asset_sha256.as_deref(),
+            )
+            .map_err(reject)?,
+        )
+    } else {
+        if contains_relink(&command) {
+            return Err(reject(
+                "A relink requires its own validated file operation".into(),
+            ));
+        }
+        None
+    };
     apply_project_command_inner(
         &state,
         command,
         session_id,
         terrain_generation,
         expected_sequence,
+        started,
     )
     .map_err(|error| {
         if detailed == Some(true) {
@@ -590,6 +678,88 @@ pub fn apply_command(
             serde_json::Value::String(error.message)
         }
     })
+}
+
+fn contains_relink(command: &Command) -> bool {
+    match command {
+        Command::SetAssetPath { .. } => true,
+        Command::Batch { commands } => commands.iter().any(contains_relink),
+        _ => false,
+    }
+}
+
+struct ValidatedInput {
+    _directory: DirectoryGuard,
+    _file: std::fs::File,
+    bytes: u64,
+    sha256: String,
+}
+
+fn inspect_input(path: &Path) -> Result<ValidatedInput, String> {
+    use sha2::{Digest, Sha256};
+    validate_local_path(path)?;
+    let directory =
+        DirectoryGuard::acquire(path.parent().ok_or("Missing source folder")?, false, false)
+            .map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1).custom_flags(0x0020_0000);
+    }
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file())
+        || crate::render::is_reparse_or_symlink(path)
+    {
+        return Err("Choose an existing, regular local file".into());
+    }
+    let mut file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("Choose a regular file".into());
+    }
+    let mut hash = Sha256::new();
+    let bytes = std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    if bytes == 0 {
+        return Err("The selected file is empty".into());
+    }
+    Ok(ValidatedInput {
+        _directory: directory,
+        _file: file,
+        bytes,
+        sha256: format!("{:x}", hash.finalize()),
+    })
+}
+
+#[tauri::command(async)]
+pub fn asset_fingerprint(path: String) -> Result<String, String> {
+    Ok(inspect_input(Path::new(&path))?.sha256)
+}
+
+fn checked_relink(
+    path: &str,
+    kind: AssetKind,
+    size: u64,
+    expected: Option<&str>,
+) -> Result<ValidatedInput, String> {
+    let path = Path::new(path);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let matching = if kind == AssetKind::Orthophoto {
+        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff")
+    } else {
+        AssetKind::from_path(path) == Some(kind)
+    };
+    if !matching {
+        return Err("Choose a file matching the original asset type".into());
+    }
+    let input = inspect_input(path)?;
+    if input.bytes != size || expected.is_some_and(|digest| digest != input.sha256) {
+        return Err("The relink source changed during validation. Select it again.".into());
+    }
+    Ok(input)
 }
 
 #[derive(Debug, Serialize)]
@@ -629,6 +799,7 @@ fn apply_project_command(
         session_id,
         terrain_generation,
         expected_sequence,
+        None,
     )
     .map_err(|error| error.message)
 }
@@ -639,6 +810,7 @@ fn apply_project_command_inner(
     session_id: Option<u64>,
     terrain_generation: Option<u64>,
     expected_sequence: Option<u64>,
+    started: Option<std::time::Instant>,
 ) -> Result<Option<EditResult>, EditRejection> {
     if terrain_generation.is_some() && session_id.is_none() {
         return Err("a terrain choice requires its project session ID"
@@ -656,6 +828,7 @@ fn apply_project_command_inner(
     {
         return Ok(None);
     }
+    let committing = started.map(|_| std::time::Instant::now());
     let (applied, snapshot) = session.apply(command).map_err(|error| {
         let child_index = match &error {
             studio_core::StudioError::Command(studio_core::CommandError::BatchChild {
@@ -670,9 +843,17 @@ fn apply_project_command_inner(
             child_index,
         }
     })?;
+    let timing = started.zip(committing).map(|(start, commit)| {
+        let finished = std::time::Instant::now();
+        EditTiming {
+            native_ms: finished.duration_since(start).as_secs_f64() * 1000.0,
+            commit_ms: finished.duration_since(commit).as_secs_f64() * 1000.0,
+        }
+    });
     Ok(Some(EditResult {
         applied,
         state: snapshot,
+        timing,
     }))
 }
 
@@ -684,6 +865,7 @@ pub fn undo(state: State<'_, AppState>, session_id: Option<u64>) -> Result<EditR
     Ok(EditResult {
         applied,
         state: snapshot,
+        timing: None,
     })
 }
 
@@ -695,6 +877,7 @@ pub fn redo(state: State<'_, AppState>, session_id: Option<u64>) -> Result<EditR
     Ok(EditResult {
         applied,
         state: snapshot,
+        timing: None,
     })
 }
 
@@ -2030,7 +2213,7 @@ fn validate_local_path(path: &Path) -> Result<(), String> {
     {
         return Err("Choose an absolute local path".into());
     }
-    Ok(())
+    studio_core::local_output::require_local(path).map_err(|error| error.to_string())
 }
 
 fn reserved_windows_component(name: &str) -> bool {
@@ -2450,10 +2633,80 @@ struct StillOutput {
     root: PathBuf,
     parent: PathBuf,
     parent_canonical: PathBuf,
+    parent_guard: DirectoryGuard,
+    root_guard: Option<DirectoryGuard>,
+    owned: Vec<PathBuf>,
+}
+
+struct PreparedOutput {
+    files: Vec<(PathBuf, PathBuf)>,
+    // Keep the validated files open through the last publication link.
+    pins: Vec<std::fs::File>,
+}
+
+impl PreparedOutput {
+    fn new(files: Vec<(PathBuf, PathBuf)>) -> Result<Self, OutputFailure> {
+        let mut pins = Vec::with_capacity(files.len());
+        for (source, _) in &files {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Deny mutation, delete and rename. Open the entry itself.
+                options.share_mode(1).custom_flags(0x0020_0000);
+            }
+            let pin = options
+                .open(source)
+                .map_err(|e| format!("Cannot pin {}: {e}", source.display()))?;
+            if !pin.metadata().is_ok_and(|m| m.is_file())
+                || crate::render::is_reparse_or_symlink(source)
+            {
+                return Err("Refusing redirected staged output".into());
+            }
+            pin.sync_all()
+                .map_err(|error| format!("Cannot flush {}: {error}", source.display()))?;
+            pins.push(pin);
+        }
+        Ok(Self { files, pins })
+    }
+
+    fn verify_file(pin: &std::fs::File, source: &Path) -> std::io::Result<()> {
+        let current = source.symlink_metadata()?;
+        let held = pin.metadata()?;
+        if !current.is_file() || held.len() != current.len() {
+            return Err(std::io::Error::other("Staged output changed"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                return Err(std::io::Error::other("Staged output identity changed"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl StillOutput {
+    #[cfg(test)]
     fn create(target: &Path) -> Result<Self, String> {
+        let stem = target
+            .file_stem()
+            .ok_or("Missing output name")?
+            .to_string_lossy();
+        let mut files = vec![target.to_owned(), target.with_extension("json")];
+        for suffix in ["albedo", "normal", "depth", "plate"] {
+            files.push(target.with_file_name(format!("{stem}_{suffix}.png")));
+        }
+        Self::for_manifest(&OutputManifest {
+            required: files,
+            plate: None,
+        })
+    }
+
+    fn for_manifest(manifest: &OutputManifest) -> Result<Self, String> {
+        let target = manifest.required.first().ok_or("Missing primary output")?;
         let parent = target
             .parent()
             .ok_or("Missing output folder")?
@@ -2464,18 +2717,43 @@ impl StillOutput {
                 parent.display()
             ));
         }
+        let parent_guard =
+            DirectoryGuard::acquire(&parent, false, true).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        parent_guard
+            .check_export_space()
+            .map_err(|e| format!("Cannot export to {}: {e}", parent.display()))?;
         let parent_canonical = std::fs::canonicalize(&parent)
             .map_err(|err| format!("Cannot resolve {}: {err}", parent.display()))?;
         let root = parent.join(format!(".forge-export-{}", studio_core::ids::new_id()));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let root_guard = DirectoryGuard::acquire(&root, false, true).map_err(|e| e.to_string())?;
+        let owned = manifest
+            .required
+            .iter()
+            .chain(manifest.plate.iter())
+            .filter_map(|path| path.file_name().map(|name| root.join(name)))
+            .collect();
         Ok(Self {
             root,
             parent,
             parent_canonical,
+            parent_guard,
+            root_guard: Some(root_guard),
+            owned,
         })
     }
 
     fn verify_parent_identity(&self) -> Result<(), String> {
+        self.parent_guard
+            .verify()
+            .and_then(|_| {
+                self.root_guard
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("Staging closed"))?
+                    .verify()
+            })
+            .map_err(|e| format!("stale_session_or_engine: output identity changed: {e}"))?;
         if crate::render::is_reparse_or_symlink(&self.parent) {
             return Err(format!(
                 "stale_session_or_engine: output folder became a symlink or junction before commit: {}",
@@ -2506,7 +2784,7 @@ impl StillOutput {
         &self,
         manifest: &OutputManifest,
         validation: Option<&StagedValidation<'_>>,
-    ) -> Result<Vec<(PathBuf, PathBuf)>, OutputFailure> {
+    ) -> Result<PreparedOutput, OutputFailure> {
         self.verify_parent_identity()?;
         let target = &manifest.required[0];
         let mut files = Vec::new();
@@ -2542,8 +2820,10 @@ impl StillOutput {
                 return Err(format!("Renderer did not produce {}", expected.display()).into());
             }
         }
+        files.sort_by_key(|(_, dest)| (dest == target, dest.clone()));
+        let prepared = PreparedOutput::new(files)?;
         if let Some(check) = validation {
-            for (source, dest) in &files {
+            for (source, dest) in &prepared.files {
                 let is_json = dest
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -2564,15 +2844,7 @@ impl StillOutput {
                 }
             }
         }
-        for (source, _) in &files {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(source)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| format!("Cannot flush {}: {error}", source.display()))?;
-        }
-        files.sort_by_key(|(_, dest)| (dest == target, dest.clone()));
-        Ok(files)
+        Ok(prepared)
     }
 
     /// Phase 2 (called while holding the project session lock): re-verify
@@ -2583,16 +2855,20 @@ impl StillOutput {
     /// being published (D04).
     fn commit_prepared_with_cancel_guard(
         &self,
-        files: Vec<(PathBuf, PathBuf)>,
+        prepared: PreparedOutput,
         cancel_guard: Option<(&RenderState, u64)>,
+        job: Option<&crate::render::ReceiptContext>,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<Vec<String>, OutputFailure> {
         self.verify_parent_identity()?;
         let mut published = Vec::new();
-        for (source, dest) in files {
+        let total = prepared.files.len();
+        for ((source, dest), pin) in prepared.files.into_iter().zip(&prepared.pins) {
             let _pub_gate = cancel_guard.map(|(rs, _)| rs.lock_publish_gate());
             if let Some((rs, expected_gen)) = cancel_guard {
-                if rs.current_generation() != expected_gen {
+                if rs.current_generation() != expected_gen
+                    || job.is_some_and(|ctx| rs.still_cancelled(ctx))
+                {
                     let message = if published.is_empty() {
                         "Render was cancelled before publication commit; zero files published"
                             .to_owned()
@@ -2613,7 +2889,12 @@ impl StillOutput {
                     });
                 }
             }
-            if let Err(error) = link(&source, &dest) {
+            let publication = self
+                .verify_parent_identity()
+                .map_err(std::io::Error::other)
+                .and_then(|_| PreparedOutput::verify_file(pin, &source))
+                .and_then(|_| link(&source, &dest));
+            if let Err(error) = publication {
                 let message = format!("Cannot publish {}: {error}", dest.display());
                 return Err(if published.is_empty() {
                     message.into()
@@ -2625,6 +2906,11 @@ impl StillOutput {
                 });
             }
             published.push(dest.display().to_string());
+            if published.len() == total {
+                if let (Some((rs, _)), Some(ctx)) = (cancel_guard, job) {
+                    rs.finish_still(ctx);
+                }
+            }
             #[cfg(test)]
             if let Some((render, _)) = cancel_guard {
                 if published.len() == 1 {
@@ -2638,10 +2924,10 @@ impl StillOutput {
     #[cfg(test)]
     fn commit_prepared_with(
         &self,
-        files: Vec<(PathBuf, PathBuf)>,
+        files: PreparedOutput,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<Vec<String>, OutputFailure> {
-        self.commit_prepared_with_cancel_guard(files, None, link)
+        self.commit_prepared_with_cancel_guard(files, None, None, link)
     }
 
     #[cfg(test)]
@@ -2842,7 +3128,7 @@ fn publish_under_project_lock_guarded(
         ));
     }
     if let Some((render_state, expected_gen)) = expected_render_generation {
-        if render_state.current_generation() != expected_gen {
+        if render_state.current_generation() != expected_gen || render_state.still_cancelled(ctx) {
             return Err(structured_output_failure(
                 ctx,
                 engine,
@@ -2861,22 +3147,31 @@ fn publish_under_project_lock_guarded(
     // 3. Link every validated staged file while holding `session`, re-checking
     //    `expected_render_generation` under `publish_gate` before EVERY file link
     //    so zero writes occur after `RenderState::stop()` returns (D04).
-    let published =
-        match staging.commit_prepared_with_cancel_guard(prepared, expected_render_generation, link)
-        {
-            Ok(files) => files,
-            Err(err) => return Err(map_failure(err, mesh_report)),
-        };
+    let published = match staging.commit_prepared_with_cancel_guard(
+        prepared,
+        expected_render_generation,
+        Some(ctx),
+        link,
+    ) {
+        Ok(files) => files,
+        Err(err) => return Err(map_failure(err, mesh_report)),
+    };
     drop(session);
     Ok(published)
 }
 impl Drop for StillOutput {
     fn drop(&mut self) {
-        if let Ok(entries) = std::fs::read_dir(&self.root) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+        if self.verify_parent_identity().is_err() {
+            return;
+        }
+        for path in &self.owned {
+            if path.symlink_metadata().is_ok_and(|m| m.is_file())
+                && !crate::render::is_reparse_or_symlink(path)
+            {
+                let _ = std::fs::remove_file(path);
             }
         }
+        drop(self.root_guard.take());
         let _ = std::fs::remove_dir(&self.root);
     }
 }
@@ -3020,7 +3315,7 @@ fn export_write_guard<'a>(
     capabilities: &[String],
 ) -> Result<std::sync::MutexGuard<'a, ()>, OutputFailure> {
     let gate = render.lock_publish_gate();
-    if render.cancel_epoch() != epoch {
+    if render.cancel_epoch() != epoch || render.still_cancelled(ctx) {
         return Err(structured_output_failure(
             ctx,
             engine,
@@ -3085,6 +3380,8 @@ fn render_still_inner(
     request_id: Option<String>,
 ) -> Result<RenderFrame, OutputFailure> {
     let cancellation = render.cancel_epoch();
+    let job_id = job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
+    let lease = render.begin_still(session_id, &job_id)?;
     if exclusive == Some(false) {
         return Err("Choose a new destination for the render".into());
     }
@@ -3126,7 +3423,6 @@ fn render_still_inner(
         meshes,
     )?;
 
-    let job_id = job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
     let request_id = request_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
 
     // B02: Native admission guard runs BEFORE creating directories, staging
@@ -3187,10 +3483,12 @@ fn render_still_inner(
             base.join(format!("{safe}-{stamp}.png"))
         }
     };
-    if let Some(parent) = target.parent().filter(|_| default_folder) {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
+    let _folder = DirectoryGuard::acquire(
+        target.parent().ok_or("Missing output folder")?,
+        default_folder,
+        true,
+    )
+    .map_err(|error| error.to_string())?;
 
     let manifest = OutputManifest::for_render(&target, &request, true, true)?;
     let ctx = crate::render::ReceiptContext {
@@ -3204,18 +3502,19 @@ fn render_still_inner(
         frame_index: None,
         expected_files: manifest.expected_file_strings(),
     };
-    let staging = StillOutput::create(&target)?;
+    let staging = StillOutput::for_manifest(&manifest)?;
     drop(staging_gate);
     let output = staging
         .root
         .join(target.file_name().ok_or("Missing file name")?);
     let mut payload = request.to_payload("final", Some(&output.to_string_lossy()));
-    let mut frame = match render.render_admitted(
+    let mut frame = match render.render_admitted_job(
         cancellation,
         &engine,
         &request.dem,
         &mut payload,
-        crate::render::FRAME_TIMEOUT,
+        crate::render::still_timeout(engine.software),
+        Some(&lease),
     ) {
         Ok(frame) => frame,
         Err(err) => {
@@ -3515,10 +3814,9 @@ fn render_animation_frame_inner(
 
     let target = std::path::PathBuf::from(&output);
     validate_local_path(&target)?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
+    let _folder =
+        DirectoryGuard::acquire(target.parent().ok_or("Missing output folder")?, true, true)
+            .map_err(|error| error.to_string())?;
 
     validate_destination(&target, "png")?;
     let manifest = OutputManifest::for_render(&target, &request, false, true)?;
@@ -3581,7 +3879,7 @@ fn render_animation_frame_inner(
             }
         }
     }
-    let staged = StillOutput::create(&target)?;
+    let staged = StillOutput::for_manifest(&manifest)?;
     drop(staging_gate);
     let output_path = staged
         .root
@@ -3591,7 +3889,7 @@ fn render_animation_frame_inner(
         &engine,
         &request.dem,
         &mut request.to_payload(quality, Some(&output_path.to_string_lossy())),
-        crate::render::FRAME_TIMEOUT,
+        crate::render::still_timeout(engine.software),
     ) {
         Ok(frame) => frame,
         Err(err) => {
@@ -3744,6 +4042,11 @@ pub struct WrittenFrame {
 }
 
 #[tauri::command(async)]
+pub fn cancel_still(render: State<'_, RenderState>, session_id: u64, job_id: String) -> bool {
+    render.cancel_still(session_id, &job_id)
+}
+
+#[tauri::command(async)]
 pub fn render_policy(
     render: State<'_, RenderState>,
     low_ram: bool,
@@ -3786,9 +4089,44 @@ pub fn render_stop(render: State<'_, RenderState>) -> RenderStatus {
 }
 
 #[cfg(test)]
+mod release_matrix;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use studio_core::project::{Project, Workspace};
+
+    #[test]
+    fn publication_refuses_a_replaced_parent_and_does_not_clean_a_foreign_directory() {
+        let root =
+            std::env::temp_dir().join(format!("studio-parent-{}", studio_core::ids::new_id()));
+        let parent = root.join("active");
+        let parked = root.join("parked");
+        std::fs::create_dir_all(&parent).unwrap();
+        let target = parent.join("test.png");
+        let stage = StillOutput::create(&target).unwrap();
+        let source = stage.root.join("test.png");
+        std::fs::write(&source, b"owned").unwrap();
+        let foreign = stage.root.join("external.dat");
+        let moved = std::fs::rename(&parent, &parked).is_ok();
+        if moved {
+            std::fs::create_dir_all(&stage.root).unwrap();
+            std::fs::write(&source, b"wrong source").unwrap();
+        }
+        std::fs::write(&foreign, b"not ours").unwrap();
+        let prepared = PreparedOutput::new(vec![(source, target.clone())]).unwrap();
+        let outcome = stage.commit_prepared_with(prepared, |a, b| std::fs::hard_link(a, b));
+        drop(stage);
+        let unexpected = moved && (outcome.is_ok() || target.exists());
+        let survived = std::fs::read(&foreign).ok();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!unexpected, "replacement folder accepted");
+        assert_eq!(
+            survived.as_deref(),
+            Some(b"not ours".as_slice()),
+            "foreign file removed"
+        );
+    }
 
     #[test]
     fn still_publication_protects_existing_companions() {
@@ -5043,18 +5381,18 @@ mod tests {
 
         // Simulate a parent directory identity swap by mutating parent_canonical
         // OR swapping the parent folder with a junction pointing to dir_b.
-        let swapped_stage = StillOutput {
-            root: stage.root.clone(),
-            parent: stage.parent.clone(),
-            parent_canonical: std::fs::canonicalize(&dir_b).unwrap(),
-        };
-        let err = swapped_stage.publish(&manifest).unwrap_err();
+        let mut stage = stage;
+        let original = std::mem::replace(
+            &mut stage.parent_canonical,
+            std::fs::canonicalize(&dir_b).unwrap(),
+        );
+        let err = stage.publish(&manifest).unwrap_err();
         let OutputFailure::Message(msg) = err else {
             panic!("expected stale_session_or_engine rejection on parent swap");
         };
         assert!(msg.contains("stale_session_or_engine"), "{msg}");
         assert!(!target.exists(), "no file may be written after parent swap");
-        std::mem::forget(swapped_stage);
+        stage.parent_canonical = original;
         drop(stage);
 
         // Also test actual Windows NTFS junction parent rejected at StillOutput::create
@@ -6859,8 +7197,7 @@ mod tests {
             .unwrap();
 
             let gen_at_start = render_arc.current_generation();
-            let linked_first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let linked_first_bg = linked_first.clone();
+            let (linked_first, first_link) = std::sync::mpsc::channel();
             let render_bg = render_arc.clone();
             let mid_dir_bg = mid_dir.clone();
             let files_at_cancel_ack =
@@ -6868,9 +7205,11 @@ mod tests {
             let files_at_ack_bg = files_at_cancel_ack.clone();
 
             let canceller = std::thread::spawn(move || {
-                while !linked_first_bg.load(std::sync::atomic::Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
+                // A failed first link must fail this probe instead of leaving
+                // the test suite waiting forever for a signal it cannot get.
+                first_link
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("first publication link did not succeed");
                 render_bg.stop();
                 // Snapshot destination directory IMMEDIATELY upon cancel acknowledgment!
                 let mut names: Vec<String> = std::fs::read_dir(&mid_dir_bg)
@@ -6902,13 +7241,14 @@ mod tests {
                     std::fs::hard_link(s, d)?;
                     if idx == 0 {
                         // Signal canceller while STILL inside the publish_gate for file 1!
-                        linked_first.store(true, std::sync::atomic::Ordering::SeqCst);
+                        linked_first.send(()).unwrap();
                         std::thread::sleep(std::time::Duration::from_millis(60));
                     }
                     Ok(())
                 },
             )
             .unwrap_err();
+            drop(linked_first);
             canceller.join().unwrap();
 
             let mut files_after_publish: Vec<String> = std::fs::read_dir(&mid_dir)

@@ -30,6 +30,7 @@ export function StatusBar({ viewport }: { viewport: string }) {
   return (
     <footer className="statusbar">
       <button
+        data-agent-id="status.engine"
         type="button"
         data-engine-readiness={readiness}
         className={`status-chip status-chip--button ${readiness === "verified" ? "status-chip--ready" : readiness === "limited" ? "status-chip--limited" : "status-chip--waiting"}`}
@@ -86,8 +87,9 @@ export function StatusBar({ viewport }: { viewport: string }) {
         </span>
       )}
       <details className="statusbar__compact">
-        <summary>Status</summary>
+        <summary data-agent-id="status.details">Status</summary>
         <div className="statusbar__details">
+          {state && <div>{state.project.name} · {state.path ?? "Not saved yet"}</div>}
           <div>{engineLabel(engine)} · {readiness}</div>
           {engine?.python && <div className="mono">{engine.python}</div>}
           {engine?.remediation && <div role="note">{engine.remediation}</div>}
