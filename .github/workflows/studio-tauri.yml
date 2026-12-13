@@ -96,6 +96,11 @@ jobs:
         with:
           lfs: true # the still tests read the real DEMs, not LFS pointer files
 
+      - name: Fetch the pinned rollback schema from the previous release branch
+        run: |
+          baseline=$(jq -er '.source | select(test("^[0-9a-f]{40}$"))' scripts/phase-f/f02_previous_release.json)
+          git fetch --no-tags --depth=1 origin "$baseline"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
