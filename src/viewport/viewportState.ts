@@ -215,23 +215,6 @@ export function sameCursorTerrain(a: ViewportFrame, b: ViewportFrame) {
   return true;
 }
 
-/** Repainting a playback frame alone does not move the ray through the DEM. */
-export function sameCursorView(a: ViewportFrame, b: ViewportFrame): boolean {
-  const left = a.camera, right = b.camera, before = a.dimensions, after = b.dimensions;
-  if (!left || !right || !before || !after) return false;
-  if (before !== after && (before.cssWidth !== after.cssWidth || before.cssHeight !== after.cssHeight ||
-      before.width !== after.width || before.height !== after.height || before.pixelRatio !== after.pixelRatio)) return false;
-  if (left !== right) {
-    const same = (x: Triple, y: Triple) => x.every((v, i) => v === y[i]);
-    if (left.fovYDegrees !== right.fovYDegrees || left.near !== right.near || left.far !== right.far ||
-        !same(left.eye, right.eye) || !same(left.up, right.up)) return false;
-    if ("orbitTarget" in left.aim) {
-      if (!("orbitTarget" in right.aim) || !same(left.aim.orbitTarget, right.aim.orbitTarget)) return false;
-    } else if (!("forward" in right.aim) || !same(left.aim.forward, right.aim.forward)) return false;
-  }
-  return sameCursorTerrain(a, b);
-}
-
 export function viewportCameraObject(scene?: Project["scene"]) {
   return scene?.objects.find(o => o.id === scene.activeCamera && o.kind.type === "camera")
     ?? scene?.objects.find(o => o.kind.type === "camera");
@@ -311,10 +294,29 @@ export class ViewportModel {
     }) ?? [];
     const frame = { ...this.frame, projectId, projectGeneration, terrainCompatibility, objects, assets, assetRevisions,
       settings: viewportProjectSettings(project, objects, assetRevisions) };
+    const terrains = new Map<string, ViewportTerrain>();
     for (const [id, request] of this.requests) {
-      if (!terrainRequestObject(frame, request)) this.requests.delete(id);
+      const accepted = this.frame.terrains.get(id);
+      if (terrainRequestObject(frame, request)) {
+        if (accepted) terrains.set(id, accepted);
+        continue;
+      }
+      // Vertical exaggeration is applied on upload. Keep the immutable
+      // sampled elevations for a relief-only edit, but retire the old token.
+      // Pending reads, hidden objects, replacement projects and relinks
+      // must still pass all the source/generation checks on a fresh request.
+      const kind = accepted && objects.find(o => o.id === id)?.kind;
+      if (accepted && kind?.type === "terrain" && kind.zScale !== request.zScale) {
+        const next = { ...request, zScale: kind.zScale };
+        if (terrainRequestObject(frame, next)) {
+          this.requests.set(id, next);
+          terrains.set(id, { ...accepted, request: next, zScale: next.zScale });
+          continue;
+        }
+      }
+      this.requests.delete(id);
     }
-    frame.terrains = new Map([...frame.terrains].filter(([id]) => this.requests.has(id)));
+    frame.terrains = terrains;
     this.frame = frame;
   }
 

@@ -82,7 +82,7 @@
       "sha256": "6b254585be4982ed9e8da63b8536ecc2f5fa4c64c6545db06c73eb1fe39a8f7f",
       "source": "Esri 10 m Annual Land Use/Land Cover from Sentinel-2 (Impact Observatory, Microsoft, Esri), closest match 2023",
       "license": "CC-BY-4.0",
-      "attribution": "Impact Observatory, Microsoft and Esri",
+      "attribution": "Esri 10 m Annual Land Use/Land Cover by Impact Observatory, Microsoft and Esri (CC BY 4.0). Cropped and rendered in color.",
       "note": "An RGB rendering in the dataset's exact class palette. Class agreement with the annual releases peaks at 2023 (97.3%, 2022 96.6%). CC BY 4.0 requires crediting the licensors."
     }
   },

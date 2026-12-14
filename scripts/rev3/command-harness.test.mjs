@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { registry } from "../../src/state/agentCommands.ts";
 
 const createHarness = async () => (await import("./command-harness.mjs")).createCommandHarness;
 
@@ -76,6 +77,27 @@ test("layer and job pages have independent cursors and reject a changed snapshot
   assert.deepEqual((await harness.list("layers", { cursor: layers.next })).items.map(item => item.id), ["layer"]);
 });
 
+test("operation grants apply to current paths, implicit outputs and registry names before any effect", async () => {
+  const create = await createHarness();
+  const state = makeState(), calls = [], roots = new Set(["save:C:/granted/current.studio3d"]);
+  state.session.path = "C:/outside/old.studio3d";
+  const runtime = {
+    read: () => state,
+    authorizePath: (op, file) => roots.has(op + ":" + file),
+    execute: input => { calls.push(input); },
+  };
+  const harness = create(runtime, ["mode", "render", "save", "dataset", "open", "layer"]);
+  for (const tail of ["save","render","dataset dem swiss_dem","open C:/granted/current.studio3d","layer add vector C:/outside/line.gpkg"]) {
+    await assert.rejects(harness.exec({version:1,text:"mode solid; "+tail}), {code:"permission_denied", index:1});
+  }
+  assert.deepEqual(calls, []);
+  state.session.path = "C:/granted/current.studio3d";
+  await harness.exec({version:1,text:"mode solid; save"});
+  roots.clear();
+  await assert.rejects(harness.exec({version:1,text:"mode solid; save"}), {code:"permission_denied", index:1});
+  assert.equal(calls.length, 1);
+});
+
 test("unattended replacement is refused before any effects on existing or newly dirty work", async () => {
   const create = await createHarness();
   const state = makeState();
@@ -84,4 +106,49 @@ test("unattended replacement is refused before any effects on existing or newly 
   state.session.dirty = false;
   await assert.rejects(harness.exec({ version: 1, text: "mode material; new empty" }),
     { code: "confirmation_required", index: 1 });
+});
+
+test("full help and multibyte list pagination stay bounded without duplicates", async () => {
+  const create = await createHarness();
+  const state = makeState();
+  state.session.project.scene.objects = Array.from({length: 100}, (_, i) =>
+    ({...object(i), name: "\u0001🗻;遠".repeat(900)}));
+  const harness = create({ read: () => state, execute: () => assert.fail() }, registry.map(r => r.id));
+  for (const kind of ["objects", "help"]) {
+    let cursor;
+    const seen = new Set();
+    do {
+      const page = kind === "objects" ? await harness.list(kind, { cursor }) : harness.help({ cursor });
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 2048);
+      for (const { id } of page.items ?? page.commands) {
+        assert.ok(!seen.has(id));
+        seen.add(id);
+      }
+      if (page.next) assert.equal(page.truncated, true);
+      cursor = page.next;
+    } while (cursor);
+    assert.equal(seen.size, kind === "objects" ? 100 : registry.length);
+  }
+});
+
+test("an execution in flight is separate from queue state and rejects raw payloads and ungranted paths", async () => {
+  const create = await createHarness();
+  const state = makeState(), calls = [], pending = Promise.withResolvers();
+  const harness = create({ read: () => state, authorizePath: () => false,
+    execute: input => { calls.push(input); return input.text === "mode material" ? pending.promise : {}; } },
+    ["mode","save","render","open"]);
+  await assert.rejects(harness.exec({ version: 1, text: "mode solid", commands: [] }), {code: "invalid"});
+  await assert.rejects(harness.exec({ version: 1, text: "mode solid; save" }), {code: "path_required"});
+  await assert.rejects(harness.exec({ version: 1, text: "mode solid; render C:/outside.png" }),
+    {code: "permission_denied", index: 1});
+  assert.equal(calls.length, 0);
+  const executing = harness.exec({version: 1, text: "mode material"});
+  await Promise.resolve();
+  const busy = await harness.getState();
+  assert.equal(busy.executing, 1);
+  assert.equal(busy.jobs.running, 1);
+  pending.resolve({version: 1, status: "applied"});
+  await executing;
+  assert.equal((await harness.getState()).executing, 0);
+  assert.equal(calls.length, 1);
 });

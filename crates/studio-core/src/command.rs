@@ -722,6 +722,12 @@ impl Command {
                         ))
                     }
                 }
+                if object.locked {
+                    return Err(CommandError::invalid(
+                        "sun",
+                        "the directional light is locked",
+                    ));
+                }
                 if !azimuth_deg.is_finite() || !(0.0..=360.0).contains(azimuth_deg) {
                     return Err(CommandError::invalid(
                         "sun azimuth",
@@ -786,13 +792,42 @@ impl Command {
                     _ => return Err(CommandError::invalid("camera", "object is not a camera")),
                 };
                 let camera_transform = camera.transform;
-                let sun = project
+                if object.locked || camera.locked {
+                    return Err(CommandError::invalid(
+                        "map look",
+                        "the camera or terrain is locked",
+                    ));
+                }
+                let suns: Vec<_> = project
                     .scene
                     .visible_objects()
-                    .find(|object| {
+                    .filter(|object| {
                         matches!(&object.kind, crate::scene::ObjectKind::Light(light) if light.kind == crate::scene::LightKind::Directional)
                     })
-                    .ok_or_else(|| CommandError::invalid("scene", "the scene has no sun"))?;
+                    .collect();
+                let sun =
+                    match suns.as_slice() {
+                        [] => return Err(CommandError::invalid("scene", "the scene has no sun")),
+                        [only] => *only,
+                        _ => {
+                            let mut selected = suns
+                                .into_iter()
+                                .filter(|o| project.selection.contains(&o.id));
+                            match (selected.next(), selected.next()) {
+                                (Some(one), None) => one,
+                                _ => return Err(CommandError::invalid(
+                                    "sun",
+                                    "ambiguous map lighting, select one visible directional light",
+                                )),
+                            }
+                        }
+                    };
+                if sun.locked {
+                    return Err(CommandError::invalid(
+                        "sun",
+                        "the directional light is locked",
+                    ));
+                }
                 let sun_id = sun.id;
                 let sun_transform = sun.transform;
 

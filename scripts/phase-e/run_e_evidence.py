@@ -17,6 +17,7 @@ import e04_install_lifecycle
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
+MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 REQUIREMENTS = ("E01", "E02", "E03", "E04", "E05")
 FIELD_SHELL = (MAIN_REPO / "output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z"
                / "field-control/replay/target/release/forge3d-studio-shell.exe")

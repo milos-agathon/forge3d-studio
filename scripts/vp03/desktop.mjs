@@ -4,7 +4,7 @@ import { createWriteStream } from "node:fs";
 import { mkdir, mkdtemp, readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectStudio } from "../vp01/cdp.mjs";
 import { observeContexts } from "../vp01/startup.mjs";
@@ -176,6 +176,13 @@ export async function gateStudio(origin, upstream) {
   };
 }
 
+// WebView2's data folder does not govern native recovery or starter storage.
+// The launcher creates dir before spawn. Explicit suites can share their own
+// temporary application directory across restarts.
+export function desktopProfile(dir, env, inherited = process.env) {
+  return env.FORGE3D_STUDIO_PROFILE_DIR ?? inherited.FORGE3D_STUDIO_PROFILE_DIR ?? resolve(dir);
+}
+
 export async function launchStudio({
   shell, origin, endpoint, dir, root, blocked, packaged = false,
   webviewProfile = join(dir, "webview"), deviceScaleFactor = 1, autoDebugPort = false, env = {},
@@ -198,6 +205,7 @@ export async function launchStudio({
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows");
   const child = spawn(shell, [], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
     ...process.env, ...env, TEMP: nativeTemp, TMP: nativeTemp,
+    FORGE3D_STUDIO_PROFILE_DIR: desktopProfile(dir, env),
     WEBVIEW2_USER_DATA_FOLDER: webviewProfile,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: flags.join(" "),
   } });

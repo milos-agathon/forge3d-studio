@@ -31,6 +31,7 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
+MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 
 WHEELS = {
     "pinned-control-98040910": MAIN_REPO
@@ -53,6 +54,13 @@ WHEELS = {
     / "qualification-20261207T170938732Z"
     / "forge3d-1.53.1"
     / "forge3d-1.53.1-cp310-abi3-win_amd64.whl",
+}
+
+
+EXPECTED_SHA256 = {
+    "pinned-control-98040910": "546a9f2f03054024e0a2eaa990a13333d051dd9682358be9b085ba36ab6eefc5",
+    "public-1.49.0": "ed004b31f601683edb39240e7f91976fb66aa1676a9ca5bc30a148575a42edfc",
+    "public-1.53.1": "b250fb266f7e4015df1dd5c8402761bdc55bbbdbd0d6cf5e93744f3487c99f71",
 }
 
 
@@ -159,7 +167,9 @@ def main() -> int:
         return 2
 
     run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_root = REPO / "output" / "phase-b" / run_id
+    out_root = Path(os.environ.get("FORGE3D_PHASE_B_OUT", REPO / "output" / "phase-b" / run_id)).resolve()
+    if out_root.exists() and any(out_root.iterdir()):
+        raise ValueError("Choose a fresh Phase B evidence directory")
     b01_dir = out_root / "B01"
     b02_dir = out_root / "B02"
     b03_dir = out_root / "B03"
@@ -182,8 +192,9 @@ def main() -> int:
         # Prepare wheel extraction directories
         lane_roots: dict[str, Path] = {}
         for name, whl in WHEELS.items():
-            if whl.is_file():
-                lane_roots[name] = extract_wheel(whl, lanes_root / name)
+            if not whl.is_file() or sha256_file(whl) != EXPECTED_SHA256[name]:
+                raise ValueError(f"Missing or mismatched Phase B control wheel for {name}")
+            lane_roots[name] = extract_wheel(whl, lanes_root / name)
 
         # Global shadow lane: broken/unbuilt forge3d package shadowing site-packages without native extension
         shadow_dir = lanes_root / "global-shadow"
@@ -287,8 +298,8 @@ def main() -> int:
             )
 
         b01_summary["lanes"]["proposed-wheel"] = {
-            "status": "not_yet_built_phase_c07",
-            "note": "External Phase C07 deliverable (not yet built). Matrix covers all 6 live lanes including genuine verified (exit=0, 12/12) with real OpenImageDenoise on pinned-control-98040910.",
+            "status": "qualified_separately",
+            "note": "The Phase B compatibility controls do not establish C07 acceptance. See the Phase D and E results for this candidate.",
         }
 
         # Real UI state captures via headless Chrome CDP
@@ -301,6 +312,7 @@ def main() -> int:
             timeout=120,
         )
         ui_ok = ui_proc.returncode == 0 and (ui_dir / "dom-assertions.json").is_file()
+        ledger_steps[-1]["passed"] = ui_ok
         b01_summary["uiCaptures"] = {
             "ok": ui_ok,
             "exitCode": ui_proc.returncode,
@@ -363,6 +375,8 @@ def main() -> int:
                 )
 
         dem = REPO / "assets" / "tif" / "Bryce_Canyon_1024.tif"
+        if not dem.is_file() or dem.stat().st_size < 1024:
+            raise ValueError("Phase B requires the real Bryce DEM")
         public_1531_still: dict[str, Any] | None = None
         if dem.is_file() and "public-1.53.1" in lane_roots:
             print("[B02] Verifying qualified basic terrain still on public-1.53.1 ...", flush=True)
@@ -422,6 +436,11 @@ finally:
             line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
             data = json.loads(line)
             after_out = sorted(p.name for p in b02_out.iterdir())
+            ledger_steps[-1]["passed"] &= (
+                data.get("decodedDims") == [128, 96] and data.get("ok") is True
+                and after_out == sorted([*before_out, still_png.name])
+                and (b02_out / "preexisting.txt").read_bytes() == b"keep"
+            )
             public_1531_still = {
                 "exitCode": proc.returncode,
                 "beforeDir": before_out,
@@ -752,6 +771,22 @@ print(json.dumps({{
                     and data.get("afterClose") == ["sentinel-keep.txt"],
                     "stderr": proc.stderr[-500:] if proc.stderr else "",
                 }
+                inventory = b04_results[lane_name]
+                outcomes = inventory.get("cycleOutcomes") or []
+                ledger_steps[-1]["passed"] &= (
+                    inventory["zeroAbandonedAfterNormalTeardown"]
+                    and len(outcomes) == inventory["cycles"] == 20
+                    and all(item["cycle"] == i for i, item in enumerate(outcomes))
+                    and all(item["ok"] for item in outcomes[::5])
+                    and all(
+                        item["ok"] if lane_name == "pinned-control-98040910" else
+                        not item["ok"] and item.get("error", "").startswith(code + ":")
+                        for n, code in enumerate(("aov_unavailable", "denoise_unavailable", "plate_depth_unavailable"), 1)
+                        for item in outcomes[n::5]
+                    )
+                    and all(not item["ok"] and "injected throw after EXR" in item.get("error", "")
+                            for item in outcomes[4::5])
+                )
                 print(
                     f"      exit={proc.returncode} cycles={data.get('cycles')} "
                     f"zeroAbandoned={b04_results[lane_name]['zeroAbandonedAfterNormalTeardown']}",
@@ -796,54 +831,15 @@ print(json.dumps({{
                 }
             )
             release_a_flag = cancel_root / "release_a.flag"
-            worker_code = f"""
-import importlib.util, json, os, sys, time
-from pathlib import Path
-sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
-os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{cancel_scratch}"
-spec = importlib.util.spec_from_file_location("sr", r"{REPO / 'src-tauri' / 'src' / 'studio_render.py'}")
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-out_path = Path(sys.argv[1])
-req = json.loads(sys.argv[2])
-role = sys.argv[3]
-req["output"] = str(out_path)
-orig_write_bytes = Path.write_bytes
-def _instrumented_write_bytes(self, data):
-    if self == out_path and role in ("survivor", "cancel"):
-        mid = max(1, len(data) // 2)
-        with self.open("wb") as fh:
-            fh.write(data[:mid])
-            fh.flush()
-            print(f"WRITING_START {{time.time_ns()}}", flush=True)
-            if role == "survivor":
-                flag = Path(r"{release_a_flag}")
-                deadline = time.time() + 30.0
-                while not flag.exists() and time.time() < deadline:
-                    time.sleep(0.02)
-            else:
-                time.sleep(30.0)
-            fh.write(data[mid:])
-            fh.flush()
-        print(f"WRITING_END {{time.time_ns()}}", flush=True)
-        return len(data)
-    return orig_write_bytes(self, data)
-Path.write_bytes = _instrumented_write_bytes
-r = mod.StudioRenderer(r"{dem}", z_scale=1.0)
-print("STARTED", r._scratch_session.dir, flush=True)
-try:
-    r.render(req)
-    print("DONE", flush=True)
-finally:
-    r.close()
-"""
+            worker = [py, str(REPO / "scripts/phase-b/write_worker.py"),
+                      str(dem), str(cancel_scratch), str(release_a_flag)]
             ctrl_png = ctrl_dir / "map.png"
             out_a = dir_a / "map.png"
             out_b = dir_b / "map.png"
             run_logged(
                 ledger_steps,
                 "B04 control render (pinned-control-98040910)",
-                [py, "-c", worker_code, str(ctrl_png), req_json, "control"],
+                [*worker, str(ctrl_png), req_json, "control"],
                 requirement="B04",
                 fixture="Bryce_Canyon_1024.tif",
                 env=env_ctrl,
@@ -852,14 +848,14 @@ finally:
             ctrl_hash = sha256_file(ctrl_png)
 
             pa = subprocess.Popen(
-                [py, "-c", worker_code, str(out_a), req_json, "survivor"],
+                [*worker, str(out_a), req_json, "survivor"],
                 env=env_ctrl,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
             pb = subprocess.Popen(
-                [py, "-c", worker_code, str(out_b), req_json, "cancel"],
+                [*worker, str(out_b), req_json, "cancel"],
                 env=env_ctrl,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -878,11 +874,15 @@ finally:
                     raise RuntimeError(f"Expected WRITING_START from both concurrent workers: wa={wa!r} wb={wb!r}")
                 t_a_start_ns = int(wa.split(" ", 1)[1])
                 pb_pid = pb.pid
+                if not all(0 < path.stat().st_size < ctrl_png.stat().st_size for path in (out_a, out_b)):
+                    raise RuntimeError("Both workers must have written partial PNG bytes before cancellation")
                 # Hold briefly so both processes are unambiguously mid-write, then kill proc_b
                 time.sleep(0.05)
                 t_kill_b_ns = time.time_ns()
                 pb.kill()
                 pb.wait(timeout=10)
+                if pb.returncode == 0 or not 0 < out_b.stat().st_size < ctrl_png.stat().st_size:
+                    raise RuntimeError("The cancelled process did not leave its partial write")
                 time.sleep(0.05)
                 release_a_flag.write_text("go", encoding="utf-8")
                 pa_out, pa_err = pa.communicate(timeout=120)
@@ -915,12 +915,14 @@ outside.mkdir(exist_ok=True)
 (outside / "precious.txt").write_text("never-delete", encoding="utf-8")
 junc = scratch / "session-88888888-junction"
 if os.name == "nt":
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], check=False, capture_output=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], check=True, capture_output=True)
+    assert junc.is_junction() and junc.resolve() == outside.resolve()
 rep = mod.reclaim_abandoned_scratch_dirs(scratch)
 precious_intact = (outside / "precious.txt").read_text(encoding="utf-8") == "never-delete"
 if junc.exists():
     if os.name == "nt":
-        subprocess.run(["cmd", "/c", "rmdir", str(junc)], check=False, capture_output=True)
+        assert junc.is_junction() and junc.resolve() == outside.resolve()
+        junc.rmdir()
     else:
         junc.unlink()
 print(json.dumps({{
@@ -937,6 +939,12 @@ print(json.dumps({{
             )
             rec_line = next((ln for ln in reversed(rec_proc.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
             rec_data = json.loads(rec_line)
+            ledger_steps[-1]["passed"] &= (
+                rec_data.get("preciousOutsideIntact") is True
+                and len(rec_data.get("reclamation", {}).get("reclaimed", [])) >= 1
+                and len(rec_data.get("reclamation", {}).get("skippedRedirected", [])) == 1
+                and rec_data.get("remainingScratchEntries") == [scratch_sentinel.name]
+            )
 
             cancel_log = {
                 "runId": run_id,
@@ -1103,6 +1111,7 @@ print(json.dumps({
             "shellExe": str(shell_exe),
             "shellExeSha256": sha256_file(shell_exe),
             "pythonExecutable": py,
+            "wheels": {key: {"path": str(path), "sha256": sha256_file(path)} for key, path in WHEELS.items()},
             "steps": ledger_steps,
             "artifacts": artifacts,
         }
@@ -1110,7 +1119,7 @@ print(json.dumps({
             json.dumps(ledger, indent=2), encoding="utf-8"
         )
         print(f"Evidence written to {out_root}")
-        return 0
+        return 0 if all(step["passed"] for step in ledger_steps) else 1
     finally:
         shutil.rmtree(lanes_root, ignore_errors=True)
 

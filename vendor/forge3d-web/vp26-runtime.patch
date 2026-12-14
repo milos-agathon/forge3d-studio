@@ -2604,7 +2604,7 @@ index f32def33..67cc7134 100644
  
      let overlay_writes = timestamp_slot.and_then(|slot| {
 diff --git a/crates/forge3d-web/src/runtime/ibl.rs b/crates/forge3d-web/src/runtime/ibl.rs
-index d3bd69db..825ad7f9 100644
+index d3bd69db..1167567c 100644
 --- a/crates/forge3d-web/src/runtime/ibl.rs
 +++ b/crates/forge3d-web/src/runtime/ibl.rs
 @@ -16,7 +16,9 @@ use crate::error::{Forge3DErrorCode, WebError};
@@ -2712,7 +2712,25 @@ index d3bd69db..825ad7f9 100644
          ),
          shadows,
      ))
-@@ -1905,6 +1923,7 @@ pub(super) fn build_ibl_resources(
+@@ -1363,6 +1381,17 @@ fn store_brdf_lut(device: &wgpu::Device, size: u32, samples: u32, texture: &wgpu
+     });
+ }
+ 
++// Retire only the matching cache entry. Other contexts own their own LUT
++// handles. Dropping this extra reference must not destroy a shared texture.
++pub(super) fn retire_brdf_lut(device: &wgpu::Device) {
++    BRDF_LUT_CACHE.with(|cache| {
++        let mut entry = cache.borrow_mut();
++        if entry.as_ref().is_some_and(|lut| lut.device == *device) {
++            entry.take();
++        }
++    });
++}
++
+ pub(super) fn clear_brdf_lut_cache() {
+     BRDF_LUT_CACHE.with(|cache| cache.borrow_mut().take());
+ }
+@@ -1905,6 +1934,7 @@ pub(super) fn build_ibl_resources(
                          selection.spec.specular_mips,
                          ibl.intensity,
                          ibl.rotation_degrees,
@@ -2720,7 +2738,7 @@ index d3bd69db..825ad7f9 100644
                      ),
                      shadows,
                  ))
-@@ -2255,6 +2274,7 @@ pub(super) async fn precompute_ibl_runtime(
+@@ -2255,6 +2285,7 @@ pub(super) async fn precompute_ibl_runtime(
              selection.spec.specular_mips,
              parsed.intensity,
              parsed.rotation_degrees,
@@ -3647,7 +3665,7 @@ index e3d65f06..81cba709 100644
      // #endif
      return n;
 diff --git a/crates/forge3d-web/src/runtime/mod.rs b/crates/forge3d-web/src/runtime/mod.rs
-index f53ed5f0..1fff8349 100644
+index f53ed5f0..5c9a5d15 100644
 --- a/crates/forge3d-web/src/runtime/mod.rs
 +++ b/crates/forge3d-web/src/runtime/mod.rs
 @@ -90,6 +90,7 @@ pub struct Forge3DRuntime {
@@ -3658,7 +3676,17 @@ index f53ed5f0..1fff8349 100644
      diagnostics_enabled: bool,
      disposed: bool,
      max_texture_dimension_2d: u32,
-@@ -223,6 +224,7 @@ impl Forge3DRuntime {
+@@ -211,6 +212,9 @@ impl Forge3DRuntime {
+             context.health.unsubscribe(listener_id);
+         }
+         self.device_lost_callback = None;
++        if let Some(context) = self.context.as_ref() {
++            ibl::retire_brdf_lut(&context.device);
++        }
+         self.surface_state = None;
+         self.context = None;
+         self.gpu_runtime = None;
+@@ -223,6 +227,7 @@ impl Forge3DRuntime {
          self.postfx = None;
          self.vectors = None;
          self.scatter = None;
@@ -3666,7 +3694,17 @@ index f53ed5f0..1fff8349 100644
          self.lighting = None;
          self.textures = None;
          self.ibl = None;
-@@ -1128,6 +1130,7 @@ mod tests {
+@@ -233,6 +238,9 @@ impl Forge3DRuntime {
+         self.vt_registry.clear();
+         self.disposed = true;
+         self.memory.clear();
++        // Vector pipeline handles retain the browser device even after destroy.
++        // Reclaim expired entries now while preserving shared, live contexts.
++        vector::prune_cache();
+     }
+ 
+     /// Renders one display frame. While an offline session is open the display
+@@ -1128,6 +1136,7 @@ mod tests {
              width: 1,
              height: 1,
              clear_color: [0.0, 0.0, 0.0, 1.0],
@@ -3687,7 +3725,7 @@ index 513c3d8e..98e71c4a 100644
      }
      rgb=clamp(rgb,vec3<f32>(0.),vec3<f32>(1.));
 diff --git a/crates/forge3d-web/src/runtime/postfx/mod.rs b/crates/forge3d-web/src/runtime/postfx/mod.rs
-index 18854ae7..447beba6 100644
+index 18854ae7..020b16bf 100644
 --- a/crates/forge3d-web/src/runtime/postfx/mod.rs
 +++ b/crates/forge3d-web/src/runtime/postfx/mod.rs
 @@ -22,6 +22,7 @@ pub(super) const KEY: &str = "postfx:resources";
@@ -3707,7 +3745,29 @@ index 18854ae7..447beba6 100644
      );
      let mut memory = runtime.memory.clone();
      memory.replace(KEY, MemoryCategory::Textures, bytes)?;
-@@ -334,7 +335,7 @@ pub(super) fn prepare_resize(
+@@ -148,6 +149,21 @@ pub(super) fn set_config(
+     Ok(())
+ }
+ impl Resources {
++    pub(super) fn retire_resize_targets(self) {
++        if let Some(capture) = self.capture {
++            capture.retire_resize_targets();
++        }
++        for target in [self.hzb, self.old_depth, self.old_id] {
++            target.texture.destroy();
++        }
++        for stage in self.stages {
++            stage.output.texture.destroy();
++            if let Some(history) = stage.history {
++                history.texture.destroy();
++            }
++        }
++    }
++
+     fn new(
+         runtime: &Forge3DRuntime,
+         context: &GpuContext,
+@@ -334,7 +350,7 @@ pub(super) fn prepare_resize(
          width,
          height,
          runtime.environment.is_some(),
@@ -3716,7 +3776,7 @@ index 18854ae7..447beba6 100644
      );
      Resources::with_size(
          runtime,
-@@ -349,9 +350,10 @@ pub(super) fn prepare_resize(
+@@ -349,9 +365,10 @@ pub(super) fn prepare_resize(
  }
  pub(super) fn report(runtime: &Forge3DRuntime) -> Result<JsValue, WebError> {
      let fx = runtime.postfx.as_ref();
@@ -3728,7 +3788,7 @@ index 18854ae7..447beba6 100644
      serde::Serialize::serialize(&value, &serde_wasm_bindgen::Serializer::json_compatible())
          .map_err(|e| invalid(e.to_string()))
  }
-@@ -367,7 +369,9 @@ pub(super) fn prepare_scene(
+@@ -367,7 +384,9 @@ pub(super) fn prepare_scene(
          return Ok(None);
      };
      config.validate().map_err(map_core_error)?;
@@ -4920,10 +4980,83 @@ index 33f03dd1..ea1267d6 100644
          forge3d_shadow_compare,
          shadow_uv,
 diff --git a/crates/forge3d-web/src/runtime/terrain.rs b/crates/forge3d-web/src/runtime/terrain.rs
-index 89f7a3f4..d1c1631f 100644
+index 89f7a3f4..ba702160 100644
 --- a/crates/forge3d-web/src/runtime/terrain.rs
 +++ b/crates/forge3d-web/src/runtime/terrain.rs
-@@ -1068,7 +1068,9 @@ pub(super) struct TerrainPipelineCache {
+@@ -862,6 +862,7 @@ pub(super) fn resize_runtime(runtime: &mut Forge3DRuntime, size: JsValue) -> Res
+             "Runtime surface state is not available",
+         )
+     })?;
++    let resized_depth = DepthAttachment::new(&context, width, height);
+     runtime.canvas.set_width(width);
+     runtime.canvas.set_height(height);
+     surface_state
+@@ -871,9 +872,14 @@ pub(super) fn resize_runtime(runtime: &mut Forge3DRuntime, size: JsValue) -> Res
+     runtime.height = height;
+     runtime.memory = resized_memory;
+     runtime.environment = resized_environment;
+-    runtime.postfx = resized_postfx;
+-    runtime.vectors = resized_vectors;
+-    runtime.depth_attachment = Some(DepthAttachment::new(&context, width, height));
++    let retired_postfx = std::mem::replace(&mut runtime.postfx, resized_postfx);
++    let retired_vectors = std::mem::replace(&mut runtime.vectors, resized_vectors);
++    let retired_depth = runtime.depth_attachment.replace(resized_depth);
++    // Future frames and picks now use the replacement targets. Destroy the
++    // old owned textures without waiting for their JS wrappers to be collected.
++    retire_resize_target(retired_postfx, super::postfx::Resources::retire_resize_targets);
++    retire_resize_target(retired_vectors, super::vector::Resources::retire_resize_targets);
++    retire_resize_target(retired_depth, |depth| depth.texture.destroy());
+     runtime
+         .memory
+         .replace(DEPTH_TEXTURE_KEY, MemoryCategory::Textures, depth_bytes)?;
+@@ -894,6 +900,46 @@ pub(super) fn resize_runtime(runtime: &mut Forge3DRuntime, size: JsValue) -> Res
+     Ok(())
+ }
+ 
++fn retire_resize_target<T>(retired: Option<T>, destroy: impl FnOnce(T)) {
++    if let Some(retired) = retired {
++        destroy(retired);
++    }
++}
++
++#[cfg(test)]
++mod resize_retirement_tests {
++    use super::retire_resize_target;
++    use std::cell::Cell;
++
++    struct MockTarget<'a> {
++        destroyed: &'a Cell<usize>,
++        shared: &'a Cell<usize>,
++    }
++
++    impl MockTarget<'_> {
++        fn destroy(self) {
++            assert_eq!(self.destroyed.replace(1), 0);
++            assert_eq!(self.shared.get(), 0);
++        }
++    }
++
++    #[test]
++    fn retires_each_replaced_target_once_and_preserves_current_and_shared_targets() {
++        let a = Cell::new(0);
++        let b = Cell::new(0);
++        let c = Cell::new(0);
++        let shared = Cell::new(0);
++        let mut current = None;
++        for destroyed in [&a, &b, &c] {
++            let retired = current.replace(MockTarget { destroyed, shared: &shared });
++            retire_resize_target(retired, MockTarget::destroy);
++            assert_eq!(destroyed.get(), 0);
++        }
++        assert_eq!([a.get(), b.get(), c.get(), shared.get()], [1, 1, 0, 0]);
++        assert!(std::ptr::eq(current.unwrap().destroyed, &c));
++    }
++}
++
+ #[repr(C)]
+ #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+ pub(super) struct TerrainVertex {
+@@ -1068,7 +1114,9 @@ pub(super) struct TerrainPipelineCache {
      probe_pipeline_layout: wgpu::PipelineLayout,
      probe_textured_pipeline_layout: wgpu::PipelineLayout,
      masked_layouts: Vec<wgpu::PipelineLayout>,
@@ -4934,7 +5067,7 @@ index 89f7a3f4..d1c1631f 100644
      /// Offline capture pipelines keyed by capture-specialized features.
      capture_variants:
          std::collections::HashMap<(u64, super::offline::CapturePass, bool), wgpu::RenderPipeline>,
-@@ -4026,6 +4028,16 @@ fn vs_main(input: VertexInput) -> VertexOutput {
+@@ -4026,6 +4074,16 @@ fn vs_main(input: VertexInput) -> VertexOutput {
  
  @fragment
  fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
@@ -4951,7 +5084,7 @@ index 89f7a3f4..d1c1631f 100644
      if ((camera.camera_position.w == -1.0 || camera.camera_position.w == -3.0) && input.world_position.y < camera.camera_forward.w) { discard; }
      if ((camera.camera_position.w == -2.0 || camera.camera_position.w == -4.0) && input.world_position.z < camera.camera_forward.w) { discard; }
      if (params.debug_view == 1u) {
-@@ -4519,7 +4531,7 @@ fn terrain_screen_sample(input: VertexOutput) -> TerrainSample {
+@@ -4519,7 +4577,7 @@ fn terrain_screen_sample(input: VertexOutput) -> TerrainSample {
      // #endif
  }
  
@@ -4960,7 +5093,7 @@ index 89f7a3f4..d1c1631f 100644
      var result: TerrainSample;
      result.radiance = color_ramp.clear_color.xyz;
      result.albedo = vec3<f32>(0.0);
-@@ -4543,11 +4555,11 @@ fn terrain_capture_sample(input: VertexOutput) -> TerrainSample {
+@@ -4543,11 +4601,11 @@ fn terrain_capture_sample(input: VertexOutput) -> TerrainSample {
  
  @fragment
  fn fs_radiance(input: VertexOutput) -> @location(0) vec4<f32> {
@@ -4974,7 +5107,7 @@ index 89f7a3f4..d1c1631f 100644
  }
  
  // #if capture
-@@ -4596,7 +4608,7 @@ fn fs_capture_depth(input: VertexOutput) -> CapturePrimaryOutput {
+@@ -4596,7 +4654,7 @@ fn fs_capture_depth(input: VertexOutput) -> CapturePrimaryOutput {
          && all(input.uv <= vec2<f32>(1.0));
      // #endif
      if (params.render_mode == 1u) {
@@ -4983,7 +5116,7 @@ index 89f7a3f4..d1c1631f 100644
      }
      var output: CapturePrimaryOutput;
      output.color = vec4<f32>(0.0);
-@@ -4608,9 +4620,9 @@ fn fs_capture_depth(input: VertexOutput) -> CapturePrimaryOutput {
+@@ -4608,9 +4666,9 @@ fn fs_capture_depth(input: VertexOutput) -> CapturePrimaryOutput {
  
  @fragment
  fn fs_capture_primary(input: VertexOutput) -> CapturePrimaryOutput {
@@ -4995,7 +5128,7 @@ index 89f7a3f4..d1c1631f 100644
      output.depth = select(1.0, capture_linear_depth(input.world_position), shaded.covered);
      output.id = select(0u, camera.capture_ids.x, shaded.covered);
      // Screen mode covers fixed NDC; only perspective terrain moves on screen.
-@@ -4624,7 +4636,7 @@ fn fs_capture_primary(input: VertexOutput) -> CapturePrimaryOutput {
+@@ -4624,7 +4682,7 @@ fn fs_capture_primary(input: VertexOutput) -> CapturePrimaryOutput {
  
  @fragment
  fn fs_capture_surface(input: VertexOutput) -> CaptureSurfaceOutput {
@@ -7120,3 +7253,95 @@ index 00000000..7036f547
 +        label: Some("forge3d-optical-material-maps"), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::STORAGE,
 +    })))
 +}
+diff --git a/crates/forge3d-web/src/runtime/vector/gpu.rs b/crates/forge3d-web/src/runtime/vector/gpu.rs
+index 81ba8e31..7af61345 100644
+--- a/crates/forge3d-web/src/runtime/vector/gpu.rs
++++ b/crates/forge3d-web/src/runtime/vector/gpu.rs
+@@ -18,10 +18,14 @@ thread_local! { static CACHES: RefCell<HashMap<usize, Cache>> = RefCell::new(Has
+ fn key(device: &wgpu::Device) -> usize {
+     device as *const wgpu::Device as usize
+ }
++pub(super) fn prune() {
++    CACHES.with(|all| all.borrow_mut().retain(|_, c| c.device.strong_count() > 0));
++}
++
+ pub(super) fn register(device: &Rc<wgpu::Device>) {
++    prune();
+     CACHES.with(|all| {
+         let mut all = all.borrow_mut();
+-        all.retain(|_, c| c.device.strong_count() > 0);
+         all.entry(key(device)).or_insert_with(|| Cache {
+             device: Rc::downgrade(device),
+             ..Default::default()
+diff --git a/crates/forge3d-web/src/runtime/vector/mod.rs b/crates/forge3d-web/src/runtime/vector/mod.rs
+index 39d0173b..5ec3d5d4 100644
+--- a/crates/forge3d-web/src/runtime/vector/mod.rs
++++ b/crates/forge3d-web/src/runtime/vector/mod.rs
+@@ -12,6 +12,10 @@ pub(super) use picking::{read_pick_map, read_projection};
+ pub(super) use render::{encode, encode_capture};
+ use serde::Deserialize;
+ use wgpu::BindingResource as B;
++pub(super) fn prune_cache() {
++    gpu::prune();
++}
++
+ pub(super) const KEY: &str = "vectors:textures";
+ pub(super) const BUFFER_KEY: &str = "vectors:buffers";
+ #[derive(Clone, Debug, Deserialize, PartialEq)]
+@@ -261,6 +265,23 @@ pub(super) fn prepare_resize(
+     )
+ }
+ impl Resources {
++    pub(super) fn retire_resize_targets(self) {
++        for target in [
++            self.accum,
++            self.opaque,
++            self.reveal,
++            self.id,
++            self.depth,
++            self.world,
++            self.background,
++            self.background16,
++            self.highlight_overlay,
++            self.highlight_tint,
++        ] {
++            target.texture.destroy();
++        }
++    }
++
+     pub(super) fn packet(&self) -> &Packet {
+         &self.packet
+     }
+diff --git a/crates/forge3d-web/src/runtime/postfx/capture.rs b/crates/forge3d-web/src/runtime/postfx/capture.rs
+index 29be477f..c1bd2bfe 100644
+--- a/crates/forge3d-web/src/runtime/postfx/capture.rs
++++ b/crates/forge3d-web/src/runtime/postfx/capture.rs
+@@ -18,6 +18,28 @@ pub(in crate::runtime) struct CaptureFrame {
+     surface: bool,
+ }
+ impl CaptureFrame {
++    pub(super) fn retire_resize_targets(self) {
++        let targets = self.targets;
++        for target in [
++            targets.color,
++            targets.depth,
++            targets.id,
++            targets.motion,
++            targets.albedo,
++            targets.normal,
++            targets.overlay,
++            targets.depth_stencil,
++            targets.depth_ref,
++            targets.id_ref,
++            targets.motion_ref,
++        ] {
++            target.texture.destroy();
++        }
++        if let Some(source) = self.environment_source {
++            source.texture.destroy();
++        }
++    }
++
+     pub fn new(runtime: &mut Forge3DRuntime, context: &GpuContext) -> Result<Self, WebError> {
+         Self::create(runtime, context, true)
+     }

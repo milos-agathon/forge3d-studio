@@ -62,6 +62,16 @@ impl Session {
             .map(|editor| editor.state_for_session(self.session_id))
     }
 
+    /// Borrow the current document for native preflight under the session
+    /// lock. Building a full UI snapshot for every batch child is expensive.
+    pub fn project(&self) -> Option<&Project> {
+        self.editor.as_ref().map(Editor::project)
+    }
+
+    pub fn save_requires_copy(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::save_requires_copy)
+    }
+
     /// Identifies this open editor even when the same project file is reopened.
     pub fn active_id(&self) -> Option<u64> {
         self.editor.as_ref().map(|_| self.session_id)
@@ -153,8 +163,7 @@ impl Session {
 
     /// Load a project file. The current session is only replaced on success.
     pub fn open_project(&mut self, path: &Path) -> Result<SessionState, StudioError> {
-        let project = load(path)?;
-        Ok(self.publish_project(Editor::opened(project, path)))
+        Ok(self.publish_project(Editor::open(path)?))
     }
 
     /// Save to `path`, or to the session's path when omitted.
@@ -177,11 +186,12 @@ impl Session {
                 StudioError::invalid("this project has no path yet; choose a location first")
             })?;
         editor.check_save_target(&target)?;
-        crate::persist::save_with_check(&target, editor.project(), exclusive, || {
-            editor.check_save_target(&target)
-        })?;
+        let location =
+            crate::persist::save_with_check(&target, editor.project(), exclusive, || {
+                editor.check_save_target(&target)
+            })?;
 
-        editor.set_path(Some(target));
+        editor.published(target, location);
         editor.mark_saved();
         let state = editor.state_for_session(self.session_id);
         self.last_snapshot_revision = None;
@@ -351,6 +361,62 @@ mod tests {
     use crate::command::Command;
     use crate::math::Vec3;
     use crate::scene::ObjectKind;
+
+    #[test]
+    fn publication_remembers_the_opened_or_saved_file_across_a_dirty_decision() {
+        for scenario in ["new", "opened", "resaved", "parent", "missing"] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join("live");
+            let path = parent.join("edited.studio3d");
+            let mut session = Session::new();
+            session.new_project(None);
+            session.save_project(Some(path.clone())).unwrap();
+            match scenario {
+                "opened" => {
+                    session.open_project(&path).unwrap();
+                }
+                "resaved" => {
+                    session.save_project(None).unwrap();
+                }
+                _ => {}
+            }
+            let original = std::fs::read(&path).unwrap();
+            let cube = cube_id(&session);
+            session
+                .apply(Command::SetVisibility {
+                    id: cube,
+                    visible: false,
+                })
+                .unwrap();
+            let before = serde_json::to_value(session.state()).unwrap();
+            let retained = dir.path().join("previous");
+            if scenario == "parent" {
+                std::fs::rename(&parent, &retained).unwrap();
+                std::fs::create_dir(&parent).unwrap();
+                std::fs::hard_link(retained.join("edited.studio3d"), &path).unwrap();
+            } else {
+                std::fs::rename(&path, &retained).unwrap();
+                if scenario != "missing" {
+                    std::fs::write(&path, b"other project").unwrap();
+                }
+            }
+            let other = std::fs::read(&path).ok();
+            let error = session.save_project(None).expect_err(scenario);
+            assert!(error.to_string().contains("Save As"), "{scenario}: {error}");
+            assert_eq!(std::fs::read(&path).ok(), other);
+            assert_eq!(before, serde_json::to_value(session.state()).unwrap());
+            let source = if scenario == "parent" {
+                retained.join("edited.studio3d")
+            } else {
+                retained
+            };
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            let copy = dir.path().join("safe.studio3d");
+            session.save_with_policy(Some(copy), true).unwrap();
+            session.save_project(None).unwrap();
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+        }
+    }
 
     #[test]
     fn exclusive_save_keeps_existing_file_and_starter_failure_keeps_active_session() {

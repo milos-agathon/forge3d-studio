@@ -2,6 +2,8 @@ import { referenceHardwareMatches } from "./e05_host.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { accessibilityPassed } from "./e05_accessibility_requirements.mjs";
+import { desktopProfile } from "../vp03/desktop.mjs";
+import { resolve } from "node:path";
 import {
   applicationMemory,
   contrastRatio,
@@ -21,6 +23,49 @@ test("only observed external interruptions can invalidate a timed take", () => {
   assert.equal(interruptionReason([{ kind: "focus" }, { kind: "resize" },
     { kind: "pointercancel" }, { kind: "lostpointercapture" }], true), null);
   assert.equal(interruptionReason([], true), null);
+});
+
+test("VP-34 rejects partial, failed or mismatched packaged fallback evidence", async () => {
+  const { vp34Verdict } = await import("./vp34.mjs");
+  const shell = "e".repeat(64), wheel = "c".repeat(64);
+  const input = { executableSha256: shell, passed: true, replay: "vp36", cases: {} };
+  const verdict = () => vp34Verdict(input, shell, wheel);
+  assert.equal(verdict().passed, false);
+  assert.equal(Object.keys(verdict().checks).length, 17);
+  input.cases["missing-empty"] = {
+    passed: true, candidateShell: { sha256: shell },
+    candidateTrace: { rendererTransitions: [{ active: [], visible: [] }], contexts: [],
+      imports: [], network: [], errors: [], uncaught: [] },
+    sourceSha256: "f".repeat(64), frames: { empty: { sha256: "f".repeat(64) } },
+    startup: { coldOpen: [], rejectedRetry: [] },
+    transitions: [{ text: "Viewport compatibility editor · WebGPU unavailable" },
+      { text: "Viewport forge3d-web · WebGPU available" }],
+  };
+  const lane = input.cases["missing-empty"];
+  const status = () => verdict().checks["missing-empty"].passed;
+  assert.equal(status(), true);
+  assert.equal(verdict().passed, false);
+  lane.passed = false;
+  assert.equal(status(), false);
+  lane.passed = true;
+  lane.candidateShell.sha256 = "x".repeat(64);
+  assert.equal(status(), false);
+  lane.candidateShell.sha256 = shell;
+  lane.candidateTrace.errors.push("unrelated device");
+  assert.equal(status(), false);
+  lane.candidateTrace.errors.length = 0;
+  lane.transitions.pop();
+  assert.equal(status(), false);
+});
+
+test("standalone packaged replays isolate native recovery as well as WebView", () => {
+  const explicit = resolve("isolated", "application");
+  const inherited = resolve("isolated", "qualification");
+  assert.equal(desktopProfile("a", {}, {}), resolve("a"));
+  assert.notEqual(desktopProfile("b", {}, {}), desktopProfile("a", {}, {}));
+  assert.equal(desktopProfile("a", {}, { FORGE3D_STUDIO_PROFILE_DIR: inherited }), inherited);
+  assert.equal(desktopProfile("a", { FORGE3D_STUDIO_PROFILE_DIR: explicit },
+    { FORGE3D_STUDIO_PROFILE_DIR: inherited }), explicit);
 });
 
 test("accessibility accepts DPI transitions within one Studio window", () => {

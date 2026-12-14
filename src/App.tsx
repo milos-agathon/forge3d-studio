@@ -98,7 +98,7 @@ export default function App() {
       >
         {state ? (
           <>
-            <aside className={"workspace__panel workspace__panel--left" + (compactTreeOpen ? " workspace__panel--compact-open" : "")}
+            <aside data-agent-id="workspace.tree" className={"workspace__panel workspace__panel--left" + (compactTreeOpen ? " workspace__panel--compact-open" : "")}
               id="workspace-panel" role="tabpanel" aria-labelledby={"workspace-tab-" + workspace}>
               {cartography ? <LayerStack /> : <SceneTree />}
             </aside>
@@ -176,7 +176,7 @@ function useKeyboardShortcuts({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing ||
-          document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
+          document.querySelector('dialog[open], [aria-modal="true"], [role="menu"], :popover-open')) return;
       const editing = isEditable(event.target);
       if (!event.altKey && !event.shiftKey && ((event.ctrlKey || event.metaKey)
           ? event.key.toLowerCase() === "k" : !editing && event.key === "/")) {

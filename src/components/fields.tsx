@@ -38,6 +38,8 @@ export function NumberField({
   }, [value]);
 
   const commit = () => {
+    // Escape clears ownership before blur, which runs synchronously while
+    // React still has the previous draft.
     if (!focused.current) return;
     focused.current = false;
     const parsed = Number.parseFloat(draft);
@@ -230,15 +232,14 @@ export function TextField({ agentId, label, value, disabled, onCommit }: TextFie
  * sections forget their state is a settings sidebar you re-open by hand).
  */
 export function Section({
-  agentId,
   title,
   children,
   actions,
   id,
+  agentId,
   defaultOpen = true,
   summary,
 }: {
-  agentId: string;
   title: string;
   /** The section's current value, shown in the header while it is collapsed
    *  (an instrument reads at a glance without opening every row). */
@@ -247,6 +248,8 @@ export function Section({
   actions?: ReactNode;
   /** Stable key for the remembered open/closed state. */
   id?: string;
+  /** Entity identity can change without changing the remembered layout. */
+  agentId?: string;
   defaultOpen?: boolean;
 }) {
   const storageKey = id ? `studio.section.${id}` : null;
@@ -278,7 +281,7 @@ export function Section({
     <section className={`inspector-section${open ? "" : " is-collapsed"}`}>
       <header className="inspector-section__header">
         <button
-          data-agent-id={agentId}
+          data-agent-id={agentId ?? (id ? "section." + id : undefined)}
           type="button"
           className="inspector-section__toggle"
           aria-expanded={open}

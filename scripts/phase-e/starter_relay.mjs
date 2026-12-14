@@ -5,10 +5,12 @@ export async function throttledGitHubProxy() {
   const pauseAfterBytes = 1024 * 1024;
   const peers = new Set();
   const traffic = { tunneledBytes: 0, paused: false, released: false, connectRequests: 0 };
+  const streams = new Set();
   let closed;
   const server = createServer(client => {
-    let upstream;
-    let received = 0;
+    // Each retry must transfer its own first MiB. A cancelled connection
+    // cannot pause or close a subsequent curl process's TLS stream.
+    let upstream, paused = false, received = 0;
     peers.add(client);
     client.on("error", () => {});
     client.once("close", () => { peers.delete(client); upstream?.destroy(); });
@@ -29,17 +31,19 @@ export async function throttledGitHubProxy() {
         client.pipe(upstream);
       });
       peers.add(upstream);
+      streams.add(upstream);
       upstream.on("error", error => { traffic.upstreamError = error.code; client.destroy(); });
       upstream.once("end", () => client.end());
-      upstream.once("close", () => peers.delete(upstream));
+      upstream.once("close", () => { peers.delete(upstream); streams.delete(upstream); });
       upstream.on("data", bytes => {
-        received += bytes.length;
         traffic.tunneledBytes += bytes.length;
+        received += bytes.length;
         if (!client.write(bytes)) {
           upstream.pause();
-          client.once("drain", () => { if (!traffic.paused || traffic.released) upstream.resume(); });
+          client.once("drain", () => { if (!paused || traffic.released) upstream.resume(); });
         }
         if (!traffic.released && received >= pauseAfterBytes) {
+          paused = true;
           traffic.paused = true;
           upstream.pause();
         }
@@ -50,7 +54,7 @@ export async function throttledGitHubProxy() {
   await new Promise((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
   return {
     address: `http://127.0.0.1:${server.address().port}`, traffic,
-    release() { traffic.released = true; for (const peer of peers) peer.resume(); },
+    release() { traffic.released = true; for (const stream of streams) stream.resume(); },
     async close() {
       closed ??= new Promise(ok => {
         for (const socket of peers) socket.destroy();

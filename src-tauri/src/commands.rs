@@ -12,8 +12,8 @@ use studio_core::autosave::RecoveryEntry;
 use studio_core::command::Command;
 use studio_core::editor::{Applied, SessionState};
 use studio_core::ids::ObjectId;
-use studio_core::local_output::DirectoryGuard;
 use studio_core::project::AssetKind;
+use studio_core::publication::{DirectoryGuard, StagedFile};
 use tauri::State;
 
 use studio_core::{
@@ -23,6 +23,8 @@ use studio_core::{
 use crate::forge3d::{EngineStatus, Forge3dState};
 use crate::render::{RenderFrame, RenderRequest, RenderState, RenderStatus, RenderView};
 use crate::session::AppState;
+
+mod inputs;
 
 /// Edit result: what the command did, plus the new snapshot.
 #[derive(Debug, Clone, Serialize)]
@@ -97,9 +99,47 @@ fn lock_project_at(
     Ok(session)
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum SessionRead {
+    Open(Box<SessionState>),
+    Closed {
+        #[serde(rename = "sessionId")]
+        session_id: u64,
+    },
+}
+
 #[tauri::command]
-pub fn project_state(state: State<'_, AppState>) -> Result<Option<SessionState>, String> {
-    Ok(lock(&state)?.state())
+pub fn project_state(
+    state: State<'_, AppState>,
+    with_session_id: Option<bool>,
+) -> Result<Option<SessionRead>, String> {
+    let session = lock(&state)?;
+    // A null response alone cannot order a delayed close against a reopen.
+    // Keep the original null wire result for consumers that don't need ordering.
+    Ok(match session.state() {
+        Some(snapshot) => Some(SessionRead::Open(Box::new(snapshot))),
+        None if with_session_id == Some(true) => Some(SessionRead::Closed {
+            session_id: session.generation(),
+        }),
+        None => None,
+    })
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ReplacementTarget {
+    New {
+        name: Option<String>,
+        preset: Option<String>,
+    },
+    Open {
+        path: String,
+    },
+    Restore {
+        id: String,
+    },
+    Close,
 }
 
 /// A reloaded WebView may be looking at a closed project. Capture that
@@ -112,10 +152,23 @@ pub fn initial_session(state: State<'_, AppState>) -> Result<(u64, Option<Sessio
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ReplacementDecision {
-    Discard,
-    Save { path: Option<String> },
+    Discard {
+        target: ReplacementTarget,
+    },
+    Save {
+        path: Option<String>,
+        target: ReplacementTarget,
+    },
+}
+
+impl ReplacementDecision {
+    fn target(&self) -> &ReplacementTarget {
+        match self {
+            Self::Discard { target } | Self::Save { target, .. } => target,
+        }
+    }
 }
 
 // A confirmation applies only to the snapshot the user actually saw.
@@ -124,6 +177,7 @@ fn lock_replacement<'a>(
     expected: Option<u64>,
     sequence: Option<u64>,
     decision: Option<&ReplacementDecision>,
+    target: ReplacementTarget,
 ) -> Result<std::sync::MutexGuard<'a, Session>, String> {
     let session = lock(state)?;
     if expected.is_some_and(|id| session.generation() != id)
@@ -132,7 +186,9 @@ fn lock_replacement<'a>(
         return Err(format!("{SESSION_MISMATCH}: project changed, please retry"));
     }
     if (session.is_dirty() && decision.is_none())
-        || (decision.is_some() && (expected.is_none() || sequence.is_none()))
+        || decision.is_some_and(|choice| {
+            expected.is_none() || sequence.is_none() || choice.target() != &target
+        })
     {
         return Err("studio.confirmation_required: Save or discard the current edits first".into());
     }
@@ -144,7 +200,7 @@ fn save_before_replacement(
     session: &mut Session,
     decision: Option<ReplacementDecision>,
 ) -> Result<(), String> {
-    if let Some(ReplacementDecision::Save { path }) = decision {
+    if let Some(ReplacementDecision::Save { path, .. }) = decision {
         save_locked(state, session, path, true)?;
     }
     Ok(())
@@ -242,6 +298,10 @@ pub fn new_project(
     if let Some(seed) = &mut seed {
         seed.path = crate::starters::project_reference(&seed.path)?;
     }
+    let target = ReplacementTarget::New {
+        name: name.clone(),
+        preset,
+    };
     let candidate = Session::prepare_project_with_recipe(name, seed, |snapshot| {
         let Some(recipe) = recipe else {
             return Ok(Vec::new());
@@ -273,6 +333,7 @@ pub fn new_project(
         expected_session,
         expected_sequence,
         decision.as_ref(),
+        target,
     )?;
     save_before_replacement(&state, &mut session, decision)?;
     Ok(session.publish_project(candidate))
@@ -509,15 +570,17 @@ fn open_replacement(
 ) -> Result<SessionState, String> {
     let path = Path::new(path);
     validate_local_path(path)?;
-    let opened = studio_core::load(path).map_err(|error| error.to_string())?;
-    let candidate = studio_core::Editor::opened(opened, path);
+    let candidate = studio_core::Editor::open(path).map_err(|error| error.to_string())?;
     let mut session = lock_replacement(
         state,
         expected_session,
         expected_sequence,
         decision.as_ref(),
+        ReplacementTarget::Open {
+            path: path.to_string_lossy().into_owned(),
+        },
     )?;
-    let reopen_after_save = matches!(decision, Some(ReplacementDecision::Save { path: None }))
+    let reopen_after_save = matches!(decision, Some(ReplacementDecision::Save { path: None, .. }))
         && session.path().is_some_and(|source| {
             source == path
                 || source
@@ -558,12 +621,11 @@ fn save_locked(
     path: Option<String>,
     copy_without_overwrite: bool,
 ) -> Result<SessionState, String> {
-    // An explicit new destination is a copy. Only a normal Save may
-    // replace the same file that this session previously opened or wrote.
-    let exclusive = path
-        .as_deref()
-        .is_some_and(|p| copy_without_overwrite || session.path() != Some(Path::new(p)));
-    if let Some(path) = path.as_deref().filter(|_| exclusive) {
+    // A caller cannot turn a supplied path into overwrite permission by
+    // omitting the optional flag. Saving in place uses the session path.
+    let exclusive = path.is_some()
+        && (copy_without_overwrite || session.path() != path.as_deref().map(Path::new));
+    if let Some(path) = path.as_deref() {
         validate_destination_location(Path::new(path), "studio3d")?;
     }
     let saved = session
@@ -592,6 +654,7 @@ pub fn close_project(
         expected_session,
         expected_sequence,
         decision.as_ref(),
+        ReplacementTarget::Close,
     )?;
     save_before_replacement(&state, &mut session, decision)?;
     let id = session.close_project();
@@ -698,15 +761,19 @@ struct ValidatedInput {
 fn inspect_input(path: &Path) -> Result<ValidatedInput, String> {
     use sha2::{Digest, Sha256};
     validate_local_path(path)?;
-    let directory =
-        DirectoryGuard::acquire(path.parent().ok_or("Missing source folder")?, false, false)
-            .map_err(|e| e.to_string())?;
+    let directory = DirectoryGuard::open(path.parent().ok_or("Missing source folder")?)
+        .map_err(|e| e.to_string())?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(1).custom_flags(0x0020_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     if !path.symlink_metadata().is_ok_and(|m| m.is_file())
         || crate::render::is_reparse_or_symlink(path)
@@ -719,8 +786,22 @@ fn inspect_input(path: &Path) -> Result<ValidatedInput, String> {
     }
     let mut hash = Sha256::new();
     let bytes = std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
     if bytes == 0 {
         return Err("The selected file is empty".into());
+    }
+    directory.verify().map_err(|e| e.to_string())?;
+    validate_local_path(path)?;
+    if bytes != metadata.len() {
+        return Err("The selected file changed during validation".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = path.symlink_metadata().map_err(|e| e.to_string())?;
+        if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) {
+            return Err("The selected file changed during validation".into());
+        }
     }
     Ok(ValidatedInput {
         _directory: directory,
@@ -828,6 +909,9 @@ fn apply_project_command_inner(
     {
         return Ok(None);
     }
+    let _inputs = inputs::check_command(&session, &command)?;
+    let start =
+        log::log_enabled!(target: "studio_commit", log::Level::Debug).then(std::time::Instant::now);
     let committing = started.map(|_| std::time::Instant::now());
     let (applied, snapshot) = session.apply(command).map_err(|error| {
         let child_index = match &error {
@@ -850,6 +934,10 @@ fn apply_project_command_inner(
             commit_ms: finished.duration_since(commit).as_secs_f64() * 1000.0,
         }
     });
+    if let Some(start) = start {
+        log::debug!(target: "studio_commit", "session={} sequence={} commit_ns={}",
+            snapshot.session_id, snapshot.project_sequence, start.elapsed().as_nanos());
+    }
     Ok(Some(EditResult {
         applied,
         state: snapshot,
@@ -985,30 +1073,16 @@ pub fn set_sun_from_solar(
     };
     let engine = forge.solar_engine()?;
     let solar = crate::forge3d::solar_position(&engine, latitude, longitude, datetime_utc)?;
-    let rotation = studio_core::workspace::sun_rotation(solar.direction);
-
     let mut session = lock_project(&state, Some(issuing_session))?;
     if expected_sequence.is_some_and(|seq| !session.matches_project_snapshot(seq)) {
         return Err(format!(
             "{SESSION_MISMATCH}: project changed during solar placement"
         ));
     }
-    let snapshot = session
-        .state()
+    let project = session
+        .project()
         .ok_or_else(|| "no project is open".to_owned())?;
-    let object = snapshot
-        .project
-        .scene
-        .object(id)
-        .ok_or_else(|| format!("object {id} does not exist"))?;
-    match &object.kind {
-        ObjectKind::Light(light) if light.kind == LightKind::Directional => {}
-        _ => return Err("solar placement needs a directional light".to_owned()),
-    }
-    let transform = Transform {
-        rotation_deg: rotation,
-        ..object.transform
-    };
+    let transform = solar_transform(project, id, solar.direction)?;
     let (_applied, snapshot) = session
         .apply(Command::SetTransform { id, transform })
         .map_err(|error| error.to_string())?;
@@ -1017,8 +1091,31 @@ pub fn set_sun_from_solar(
         azimuth_deg: solar.azimuth_deg,
         elevation_deg: solar.elevation_deg,
         daytime: solar.daytime,
-        rotation_deg: rotation,
+        rotation_deg: transform.rotation_deg,
         state: snapshot,
+    })
+}
+
+fn solar_transform(
+    project: &studio_core::Project,
+    id: ObjectId,
+    direction: [f32; 3],
+) -> Result<Transform, String> {
+    let object = project
+        .scene
+        .object(id)
+        .ok_or_else(|| format!("object {id} does not exist"))?;
+    match &object.kind {
+        ObjectKind::Light(light) if light.kind == LightKind::Directional => {}
+        _ => return Err("solar placement needs a directional light".to_owned()),
+    }
+    if object.locked {
+        return Err("The directional light is locked".to_owned());
+    }
+    Ok(Transform {
+        rotation_deg: studio_core::workspace::local_sun_rotation(&project.scene, object, direction)
+            .ok_or_else(|| "The parent transform or sun's forward axis is singular".to_owned())?,
+        ..object.transform
     })
 }
 
@@ -1071,6 +1168,7 @@ pub fn restore_recovery(
         expected_session,
         expected_sequence,
         decision.as_ref(),
+        ReplacementTarget::Restore { id: id.clone() },
     )?;
     let project = state
         .autosave
@@ -1199,6 +1297,7 @@ where
     F: FnOnce(std::fs::File, u64) -> std::io::Result<Vec<u8>>,
 {
     let file = PathBuf::from(path);
+    validate_local_path(&file)?;
     let handle = open_for_read(&file).map_err(|error| format!("could not read {path}: {error}"))?;
     let metadata = handle
         .metadata()
@@ -1279,6 +1378,7 @@ pub fn terrain_preview(
     path: String,
     resolution: Option<u32>,
 ) -> Result<serde_json::Value, String> {
+    validate_local_path(Path::new(&path))?;
     let engine = forge.data_engine();
     crate::forge3d::sample_terrain(&engine, &path, resolution.unwrap_or(96))
 }
@@ -1297,7 +1397,7 @@ pub fn add_polygon_layer(
         .state()
         .ok_or_else(|| "no project is open".to_owned())?;
     let path = path.ok_or_else(|| "no file was chosen".to_owned())?;
-    let metadata = std::fs::metadata(&path).map_err(|error| format!("{path}: {error}"))?;
+    let source = inputs::open(&path, AssetKind::Vector, None)?;
     let existing = snapshot
         .project
         .assets
@@ -1312,7 +1412,7 @@ pub fn add_polygon_layer(
             .unwrap_or_else(|| "polygons.gpkg".to_owned()),
         path: path.clone(),
         kind: studio_core::AssetKind::Vector,
-        byte_size: metadata.len(),
+        byte_size: source.size,
     });
     let mut commands = Vec::new();
     if !snapshot
@@ -1356,6 +1456,8 @@ pub fn vector_geometry(
     label_field: Option<String>,
     legend_field: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    validate_local_path(Path::new(&vector_path))?;
+    validate_local_path(Path::new(&dem_path))?;
     let engine = forge.data_engine();
     crate::forge3d::vector_geometry(
         &engine,
@@ -1375,6 +1477,8 @@ pub fn polygon_geometry(
     dem_path: String,
     vector_path: String,
 ) -> Result<serde_json::Value, String> {
+    validate_local_path(Path::new(&vector_path))?;
+    validate_local_path(Path::new(&dem_path))?;
     let engine = forge.data_engine();
     crate::forge3d::polygon_geometry(&engine, &dem_path, &vector_path)
 }
@@ -1531,6 +1635,7 @@ pub fn import_terrain_dem(
     expected_sequence: Option<u64>,
 ) -> Result<Option<SessionState>, String> {
     validate_local_path(Path::new(&path))?;
+    let _source = inputs::open(&path, AssetKind::Dem, None)?;
     import_dem_with_snapshot(
         &state,
         path,
@@ -1684,6 +1789,7 @@ fn import_dem_with_snapshot(
 /// validates that files are non-empty (`byte_size == 0` reads as "empty file").
 #[tauri::command]
 pub fn file_size(path: String) -> Result<u64, String> {
+    validate_local_path(Path::new(&path))?;
     let metadata = std::fs::metadata(&path).map_err(|error| format!("{path}: {error}"))?;
     if metadata.is_dir() {
         return Err(format!("{path} is a directory, not a file"));
@@ -1710,7 +1816,7 @@ pub fn add_imagery_layer(
     let opacity = opacity.unwrap_or(0.82).clamp(0.0, 1.0);
     let path = path.ok_or_else(|| "no file was chosen".to_owned())?;
 
-    let metadata = std::fs::metadata(&path).map_err(|error| format!("{path}: {error}"))?;
+    let source = inputs::open(&path, AssetKind::Orthophoto, None)?;
     let existing = snapshot
         .project
         .assets
@@ -1725,7 +1831,7 @@ pub fn add_imagery_layer(
             .unwrap_or_else(|| "overlay.tif".to_owned()),
         path: path.clone(),
         kind: studio_core::AssetKind::Orthophoto,
-        byte_size: metadata.len(),
+        byte_size: source.size,
     });
     let mut commands = Vec::new();
     if !snapshot
@@ -1777,7 +1883,7 @@ pub fn add_vector_layer(
         .state()
         .ok_or_else(|| "no project is open".to_owned())?;
     let path = path.ok_or_else(|| "no file was chosen".to_owned())?;
-    let metadata = std::fs::metadata(&path).map_err(|error| format!("{path}: {error}"))?;
+    let source = inputs::open(&path, AssetKind::Vector, None)?;
     let existing = snapshot
         .project
         .assets
@@ -1792,7 +1898,7 @@ pub fn add_vector_layer(
             .unwrap_or_else(|| "vector.gpkg".to_owned()),
         path: path.clone(),
         kind: studio_core::AssetKind::Vector,
-        byte_size: metadata.len(),
+        byte_size: source.size,
     });
     let mut commands = Vec::new();
     if !snapshot
@@ -1873,6 +1979,7 @@ pub fn raster_preview(
     path: String,
     width: Option<u32>,
 ) -> Result<MeshFilePayload, String> {
+    validate_local_path(Path::new(&path))?;
     let engine = forge.data_engine();
     let width = width.unwrap_or(2048).clamp(64, 4096);
     let bytes = crate::forge3d::raster_preview_png(&engine, &path, width)?;
@@ -1971,7 +2078,9 @@ pub fn check_render_admission(
     expected_engine_fingerprint: Option<String>,
     job_id: Option<String>,
     request_id: Option<String>,
+    reserve: Option<bool>,
 ) -> Result<crate::render::RenderAdmissionResult, String> {
+    let _admitting = render.admission()?;
     let (handoff, settings, meshes, revision, sequence) = {
         let session = lock_project(&state, Some(session_id))?;
         if expected_sequence.is_some_and(|seq| !session.matches_project_snapshot(seq)) {
@@ -2033,14 +2142,51 @@ pub fn check_render_admission(
             ));
         }
     };
-    Ok(crate::render::admit_render_request(
+    let admission = crate::render::admit_render_request(
         &engine,
         &request,
         &kind,
         quality,
         expected_engine_fingerprint.as_deref(),
         &ctx,
-    ))
+    );
+    if reserve == Some(true) && admission.admitted {
+        let session = lock_project(&state, Some(session_id))?;
+        if !session.matches_project_snapshot(sequence) {
+            return Err(format!(
+                "{SESSION_MISMATCH}: project changed during admission"
+            ));
+        }
+        let last = session
+            .state()
+            .ok_or("Project closed")?
+            .project
+            .timeline
+            .length;
+        render.reserve_job(
+            &ctx,
+            admission
+                .engine_fingerprint
+                .as_deref()
+                .ok_or("Missing verified engine identity")?,
+            last.into(),
+        )?;
+    }
+    Ok(admission)
+}
+
+#[tauri::command(async)]
+pub fn render_job_control(
+    render: State<'_, RenderState>,
+    session_id: u64,
+    job_id: String,
+    action: String,
+) -> Result<bool, String> {
+    match action.as_str() {
+        "cancel" => render.cancel_job(session_id, &job_id),
+        "release" => render.release_job(session_id, &job_id),
+        _ => Err("Invalid render job action".into()),
+    }
 }
 
 /// One render request from a handoff — the single place the payload's camera,
@@ -2083,6 +2229,7 @@ fn render_frame_inner(
     view: Option<RenderView>,
 ) -> Result<RenderFrame, String> {
     let cancellation = render.cancel_epoch();
+    let _admitting = render.admission()?;
     let (handoff, settings, meshes, source, session_id, revision, sequence) = {
         let session = lock(state)?;
         let snapshot = session
@@ -2213,7 +2360,9 @@ fn validate_local_path(path: &Path) -> Result<(), String> {
     {
         return Err("Choose an absolute local path".into());
     }
-    studio_core::local_output::require_local(path).map_err(|error| error.to_string())
+    studio_core::publication::check_components(path)
+        .and_then(|_| studio_core::local_output::require_local(path))
+        .map_err(|e| e.to_string())
 }
 
 fn reserved_windows_component(name: &str) -> bool {
@@ -2384,6 +2533,7 @@ impl OutputManifest {
 struct StagedValidation<'a> {
     expected_width: u32,
     expected_height: u32,
+    returned_frame: Option<&'a RenderFrame>,
     expected_job_id: &'a str,
     expected_request_id: &'a str,
     expected_session_id: u64,
@@ -2410,10 +2560,19 @@ fn validate_png_artifact(
     path: &Path,
     expected_dims: Option<(u32, u32)>,
     allow_grayscale: bool,
+    reported: Option<&str>,
 ) -> Result<(), String> {
     const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
     let bytes = std::fs::read(path)
         .map_err(|err| format!("Cannot read staged PNG {}: {err}", path.display()))?;
+    if let Some(reported) = reported {
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(reported)
+            .map_err(|_| "malformed_reply: invalid PNG payload".to_owned())?;
+        if bytes != payload {
+            return Err("malformed_reply: staged beauty differs from the returned image".into());
+        }
+    }
     if bytes.len() < 33 || bytes[..8] != PNG_SIG {
         return Err(format!(
             "Malformed PNG signature in staged file {}",
@@ -2466,9 +2625,9 @@ fn validate_png_artifact(
             saw_idat = true;
         }
         if kind == b"IEND" {
-            if len != 0 {
+            if len != 0 || next != bytes.len() {
                 return Err(format!(
-                    "Malformed non-empty PNG IEND chunk in {}",
+                    "Malformed or non-terminal PNG IEND chunk in {}",
                     path.display()
                 ));
             }
@@ -2539,7 +2698,10 @@ fn validate_png_artifact(
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| format!("Invalid PNG output buffer size in {}", path.display()))?;
-    let mut buf = vec![0u8; buf_size];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(buf_size)
+        .map_err(|_| format!("Cannot allocate PNG decoder for {}", path.display()))?;
+    buf.resize(buf_size, 0);
     let frame_info = reader.next_frame(&mut buf).map_err(|err| {
         format!(
             "Corrupt or truncated PNG image data in {}: {err}",
@@ -2636,56 +2798,13 @@ struct StillOutput {
     parent_guard: DirectoryGuard,
     root_guard: Option<DirectoryGuard>,
     owned: Vec<PathBuf>,
+    changed: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
 }
 
 struct PreparedOutput {
-    files: Vec<(PathBuf, PathBuf)>,
-    // Keep the validated files open through the last publication link.
-    pins: Vec<std::fs::File>,
-}
-
-impl PreparedOutput {
-    fn new(files: Vec<(PathBuf, PathBuf)>) -> Result<Self, OutputFailure> {
-        let mut pins = Vec::with_capacity(files.len());
-        for (source, _) in &files {
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                // Deny mutation, delete and rename. Open the entry itself.
-                options.share_mode(1).custom_flags(0x0020_0000);
-            }
-            let pin = options
-                .open(source)
-                .map_err(|e| format!("Cannot pin {}: {e}", source.display()))?;
-            if !pin.metadata().is_ok_and(|m| m.is_file())
-                || crate::render::is_reparse_or_symlink(source)
-            {
-                return Err("Refusing redirected staged output".into());
-            }
-            pin.sync_all()
-                .map_err(|error| format!("Cannot flush {}: {error}", source.display()))?;
-            pins.push(pin);
-        }
-        Ok(Self { files, pins })
-    }
-
-    fn verify_file(pin: &std::fs::File, source: &Path) -> std::io::Result<()> {
-        let current = source.symlink_metadata()?;
-        let held = pin.metadata()?;
-        if !current.is_file() || held.len() != current.len() {
-            return Err(std::io::Error::other("Staged output changed"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-                return Err(std::io::Error::other("Staged output identity changed"));
-            }
-        }
-        Ok(())
-    }
+    source: PathBuf,
+    dest: PathBuf,
+    file: StagedFile,
 }
 
 impl StillOutput {
@@ -2717,17 +2836,15 @@ impl StillOutput {
                 parent.display()
             ));
         }
-        let parent_guard =
-            DirectoryGuard::acquire(&parent, false, true).map_err(|e| e.to_string())?;
-        #[cfg(windows)]
+        let parent_guard = DirectoryGuard::open(&parent).map_err(|e| e.to_string())?;
         parent_guard
-            .check_export_space()
-            .map_err(|e| format!("Cannot export to {}: {e}", parent.display()))?;
+            .check_publication(true)
+            .map_err(|e| e.to_string())?;
         let parent_canonical = std::fs::canonicalize(&parent)
             .map_err(|err| format!("Cannot resolve {}: {err}", parent.display()))?;
         let root = parent.join(format!(".forge-export-{}", studio_core::ids::new_id()));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
-        let root_guard = DirectoryGuard::acquire(&root, false, true).map_err(|e| e.to_string())?;
+        let root_guard = Some(DirectoryGuard::open(&root).map_err(|e| e.to_string())?);
         let owned = manifest
             .required
             .iter()
@@ -2739,8 +2856,9 @@ impl StillOutput {
             parent,
             parent_canonical,
             parent_guard,
-            root_guard: Some(root_guard),
+            root_guard,
             owned,
+            changed: Default::default(),
         })
     }
 
@@ -2784,7 +2902,7 @@ impl StillOutput {
         &self,
         manifest: &OutputManifest,
         validation: Option<&StagedValidation<'_>>,
-    ) -> Result<PreparedOutput, OutputFailure> {
+    ) -> Result<Vec<PreparedOutput>, OutputFailure> {
         self.verify_parent_identity()?;
         let target = &manifest.required[0];
         let mut files = Vec::new();
@@ -2813,17 +2931,32 @@ impl StillOutput {
             {
                 return Err(format!("Cannot publish output: {}", destination.display()).into());
             }
-            files.push((staged_path, destination));
+            let file = StagedFile::open(&staged_path, false)
+                .map_err(|e| format!("Cannot pin staged output: {e}"))?;
+            files.push(PreparedOutput {
+                source: staged_path,
+                dest: destination,
+                file,
+            });
         }
         for expected in &manifest.required {
-            if !files.iter().any(|(_, dest)| dest == expected) {
+            if !files.iter().any(|item| &item.dest == expected) {
                 return Err(format!("Renderer did not produce {}", expected.display()).into());
             }
         }
-        files.sort_by_key(|(_, dest)| (dest == target, dest.clone()));
-        let prepared = PreparedOutput::new(files)?;
         if let Some(check) = validation {
-            for (source, dest) in &prepared.files {
+            if check.returned_frame.is_some_and(|frame| {
+                frame.width != check.expected_width
+                    || frame.height != check.expected_height
+                    || !frame.ms.is_finite()
+                    || frame.ms < 0.
+                    || frame.plate_composited != manifest.plate.is_some()
+            }) {
+                return Err(
+                    "malformed_reply: dimensions, time or plate disagree with the request".into(),
+                );
+            }
+            for PreparedOutput { source, dest, .. } in &files {
                 let is_json = dest
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -2831,20 +2964,31 @@ impl StillOutput {
                     validate_sidecar_artifact(source, check)?;
                 } else {
                     let is_plate = manifest.plate.as_ref() == Some(dest);
-                    let is_depth = dest
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_depth.png"));
+                    let is_depth = dest != target
+                        && dest
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().ends_with("_depth.png"));
                     let expected_dims = if is_plate {
                         None
                     } else {
                         Some((check.expected_width, check.expected_height))
                     };
-                    validate_png_artifact(source, expected_dims, is_depth)?;
+                    let reported = check
+                        .returned_frame
+                        .filter(|_| dest == target)
+                        .map(|frame| frame.png.as_str());
+                    validate_png_artifact(source, expected_dims, is_depth, reported)?;
                 }
             }
         }
-        Ok(prepared)
+        for PreparedOutput { source, file, .. } in &files {
+            file.verify(source)
+                .and_then(|_| file.file().sync_all())
+                .map_err(|error| format!("Cannot flush {}: {error}", source.display()))?;
+        }
+        files.sort_by_key(|item| (&item.dest == target, item.dest.clone()));
+        Ok(files)
     }
 
     /// Phase 2 (called while holding the project session lock): re-verify
@@ -2855,19 +2999,22 @@ impl StillOutput {
     /// being published (D04).
     fn commit_prepared_with_cancel_guard(
         &self,
-        prepared: PreparedOutput,
+        files: Vec<PreparedOutput>,
         cancel_guard: Option<(&RenderState, u64)>,
-        job: Option<&crate::render::ReceiptContext>,
+        job: Option<&crate::render::OfflineJob>,
+        frame: Option<u64>,
+        still: Option<&crate::render::ReceiptContext>,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<Vec<String>, OutputFailure> {
         self.verify_parent_identity()?;
         let mut published = Vec::new();
-        let total = prepared.files.len();
-        for ((source, dest), pin) in prepared.files.into_iter().zip(&prepared.pins) {
+        let total = files.len();
+        for PreparedOutput { source, dest, file } in files {
             let _pub_gate = cancel_guard.map(|(rs, _)| rs.lock_publish_gate());
             if let Some((rs, expected_gen)) = cancel_guard {
                 if rs.current_generation() != expected_gen
-                    || job.is_some_and(|ctx| rs.still_cancelled(ctx))
+                    || job.is_some_and(|job| job.cancelled())
+                    || still.is_some_and(|ctx| rs.still_cancelled(ctx))
                 {
                     let message = if published.is_empty() {
                         "Render was cancelled before publication commit; zero files published"
@@ -2889,12 +3036,14 @@ impl StillOutput {
                     });
                 }
             }
-            let publication = self
+            let verified = self
                 .verify_parent_identity()
                 .map_err(std::io::Error::other)
-                .and_then(|_| PreparedOutput::verify_file(pin, &source))
-                .and_then(|_| link(&source, &dest));
-            if let Err(error) = publication {
+                .and_then(|_| file.verify(&source));
+            if verified.is_err() {
+                self.changed.borrow_mut().insert(source.clone());
+            }
+            if let Err(error) = verified.and_then(|_| link(&source, &dest)) {
                 let message = format!("Cannot publish {}: {error}", dest.display());
                 return Err(if published.is_empty() {
                     message.into()
@@ -2907,7 +3056,10 @@ impl StillOutput {
             }
             published.push(dest.display().to_string());
             if published.len() == total {
-                if let (Some((rs, _)), Some(ctx)) = (cancel_guard, job) {
+                if let Some(job) = job {
+                    job.finish_frame(frame);
+                }
+                if let (Some((rs, _)), Some(ctx)) = (cancel_guard, still) {
                     rs.finish_still(ctx);
                 }
             }
@@ -2924,10 +3076,10 @@ impl StillOutput {
     #[cfg(test)]
     fn commit_prepared_with(
         &self,
-        files: PreparedOutput,
+        files: Vec<PreparedOutput>,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<Vec<String>, OutputFailure> {
-        self.commit_prepared_with_cancel_guard(files, None, None, link)
+        self.commit_prepared_with_cancel_guard(files, None, None, None, None, link)
     }
 
     #[cfg(test)]
@@ -3072,6 +3224,11 @@ fn publish_under_project_lock_guarded(
     };
 
     // 1. Validate PNGs/sidecar and fsync staged files before acquiring the lock.
+    let job = if let Some((render, _)) = expected_render_generation {
+        render.find_job(ctx.session_id, &ctx.job_id)?
+    } else {
+        None
+    };
     let prepared = match staging.prepare_staged(manifest, Some(validation)) {
         Ok(files) => files,
         Err(err) => return Err(map_failure(err, mesh_report)),
@@ -3128,7 +3285,10 @@ fn publish_under_project_lock_guarded(
         ));
     }
     if let Some((render_state, expected_gen)) = expected_render_generation {
-        if render_state.current_generation() != expected_gen || render_state.still_cancelled(ctx) {
+        if render_state.current_generation() != expected_gen
+            || render_state.still_cancelled(ctx)
+            || job.as_ref().is_some_and(|job| job.cancelled())
+        {
             return Err(structured_output_failure(
                 ctx,
                 engine,
@@ -3150,6 +3310,8 @@ fn publish_under_project_lock_guarded(
     let published = match staging.commit_prepared_with_cancel_guard(
         prepared,
         expected_render_generation,
+        job.as_deref(),
+        ctx.frame_index,
         Some(ctx),
         link,
     ) {
@@ -3165,7 +3327,8 @@ impl Drop for StillOutput {
             return;
         }
         for path in &self.owned {
-            if path.symlink_metadata().is_ok_and(|m| m.is_file())
+            if !self.changed.get_mut().contains(path)
+                && path.symlink_metadata().is_ok_and(|m| m.is_file())
                 && !crate::render::is_reparse_or_symlink(path)
             {
                 let _ = std::fs::remove_file(path);
@@ -3314,8 +3477,12 @@ fn export_write_guard<'a>(
     engine: &crate::forge3d::EngineStatus,
     capabilities: &[String],
 ) -> Result<std::sync::MutexGuard<'a, ()>, OutputFailure> {
+    let job = render.find_job(ctx.session_id, &ctx.job_id)?;
     let gate = render.lock_publish_gate();
-    if render.cancel_epoch() != epoch || render.still_cancelled(ctx) {
+    if render.cancel_epoch() != epoch
+        || render.still_cancelled(ctx)
+        || job.is_some_and(|j| j.cancelled())
+    {
         return Err(structured_output_failure(
             ctx,
             engine,
@@ -3381,7 +3548,7 @@ fn render_still_inner(
 ) -> Result<RenderFrame, OutputFailure> {
     let cancellation = render.cancel_epoch();
     let job_id = job_id.unwrap_or_else(|| studio_core::ids::new_id().to_string());
-    let lease = render.begin_still(session_id, &job_id)?;
+    let _admitting = render.admission()?;
     if exclusive == Some(false) {
         return Err("Choose a new destination for the render".into());
     }
@@ -3440,6 +3607,12 @@ fn render_still_inner(
     };
     #[cfg(test)]
     render.test_boundary("admission");
+    let bound = render.bind_job(&pre_ctx, expected_engine_fingerprint.as_deref())?;
+    let direct = if bound.is_none() {
+        Some(render.begin_still(session_id, &job_id)?)
+    } else {
+        None
+    };
     let (engine, _quality, required_capabilities) = admit_export_for_session(
         forge,
         render,
@@ -3486,7 +3659,6 @@ fn render_still_inner(
     let _folder = DirectoryGuard::acquire(
         target.parent().ok_or("Missing output folder")?,
         default_folder,
-        true,
     )
     .map_err(|error| error.to_string())?;
 
@@ -3514,7 +3686,8 @@ fn render_still_inner(
         &request.dem,
         &mut payload,
         crate::render::still_timeout(engine.software),
-        Some(&lease),
+        bound.as_ref().map(|lease| &lease.job),
+        direct.as_ref(),
     ) {
         Ok(frame) => frame,
         Err(err) => {
@@ -3640,13 +3813,28 @@ fn render_still_inner(
         .map_err(|error| format!("Could not encode render metadata: {error}"))?;
     let metadata_gate =
         export_write_guard(render, cancellation, &ctx, &engine, &required_capabilities)?;
-    std::fs::write(&sidecar, bytes)
-        .map_err(|error| format!("Could not write render metadata: {error}"))?;
+    std::fs::File::create_new(&sidecar)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .map_err(|error| {
+            structured_output_failure(
+                &ctx,
+                &engine,
+                required_capabilities.clone(),
+                "failed",
+                "publication_io_error",
+                format!("Could not write render metadata: {error}"),
+                Vec::new(),
+                Vec::new(),
+                None,
+                frame.mesh_report.clone(),
+            )
+        })?;
     drop(metadata_gate);
 
     let validation = StagedValidation {
         expected_width: request.width,
         expected_height: request.height,
+        returned_frame: Some(&frame),
         expected_job_id: &ctx.job_id,
         expected_request_id: &ctx.request_id,
         expected_session_id: ctx.session_id,
@@ -3747,7 +3935,7 @@ fn render_animation_frame_inner(
     total_frames: Option<u32>,
 ) -> Result<WrittenFrame, OutputFailure> {
     let cancellation = render.cancel_epoch();
-    let _ = total_frames;
+    let _admitting = render.admission()?;
     let (mut project, revision, sequence) = {
         let session = lock_project(state, Some(session_id))?;
         if expected_sequence.is_some_and(|seq| !session.matches_project_snapshot(seq)) {
@@ -3795,6 +3983,10 @@ fn render_animation_frame_inner(
     };
     #[cfg(test)]
     render.test_boundary("admission");
+    let bound = render.bind_job(&pre_ctx, expected_engine_fingerprint.as_deref())?;
+    if bound.is_some() && total_frames != Some(project.timeline.length + 1) {
+        return Err("stale_session_or_engine: sequence length changed".into());
+    }
     let (engine, quality, required_capabilities) = admit_export_for_session(
         forge,
         render,
@@ -3814,9 +4006,8 @@ fn render_animation_frame_inner(
 
     let target = std::path::PathBuf::from(&output);
     validate_local_path(&target)?;
-    let _folder =
-        DirectoryGuard::acquire(target.parent().ok_or("Missing output folder")?, true, true)
-            .map_err(|error| error.to_string())?;
+    let _folder = DirectoryGuard::acquire(target.parent().ok_or("Missing output folder")?, true)
+        .map_err(|error| error.to_string())?;
 
     validate_destination(&target, "png")?;
     let manifest = OutputManifest::for_render(&target, &request, false, true)?;
@@ -3890,6 +4081,7 @@ fn render_animation_frame_inner(
         &request.dem,
         &mut request.to_payload(quality, Some(&output_path.to_string_lossy())),
         crate::render::still_timeout(engine.software),
+        bound.as_ref().map(|lease| &lease.job),
     ) {
         Ok(frame) => frame,
         Err(err) => {
@@ -3985,6 +4177,7 @@ fn render_animation_frame_inner(
     let validation = StagedValidation {
         expected_width: request.width,
         expected_height: request.height,
+        returned_frame: Some(&written),
         expected_job_id: &ctx.job_id,
         expected_request_id: &ctx.request_id,
         expected_session_id: ctx.session_id,
@@ -4114,7 +4307,12 @@ mod tests {
             std::fs::write(&source, b"wrong source").unwrap();
         }
         std::fs::write(&foreign, b"not ours").unwrap();
-        let prepared = PreparedOutput::new(vec![(source, target.clone())]).unwrap();
+        let file = StagedFile::open(&source, false).unwrap();
+        let prepared = vec![PreparedOutput {
+            source,
+            dest: target.clone(),
+            file,
+        }];
         let outcome = stage.commit_prepared_with(prepared, |a, b| std::fs::hard_link(a, b));
         drop(stage);
         let unexpected = moved && (outcome.is_ok() || target.exists());
@@ -4203,7 +4401,7 @@ mod tests {
     }
 
     fn terrain_import_fixture() -> (AppState, SessionState, String, String) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let state = AppState::new(PathBuf::new());
         let original = lock(&state)
             .unwrap()
@@ -4240,6 +4438,155 @@ mod tests {
     }
 
     #[test]
+    fn asset_edits_reject_unsafe_missing_malformed_and_changed_inputs_without_mutation() {
+        let root =
+            std::env::temp_dir().join(format!("studio-inputs-{}", studio_core::ids::new_id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut rejected = vec![];
+        for variant in [
+            "missing",
+            "traversal",
+            "mismatched",
+            "wrong_kind",
+            "malformed",
+            "device",
+            "network",
+        ] {
+            let (app, before, valid, _) = terrain_import_fixture();
+            let id = before
+                .project
+                .terrain_object()
+                .unwrap()
+                .terrain()
+                .unwrap()
+                .asset;
+            let alias = root.join("alias.tif");
+            let wrong = root.join("other.hdr");
+            std::fs::write(&alias, b"bad").unwrap();
+            std::fs::write(&wrong, b"hdr").unwrap();
+            let path = match variant {
+                "missing" => root.join("absent.tif"),
+                "traversal" => root.join("x/../alias.tif"),
+                "mismatched" => PathBuf::from(valid),
+                "wrong_kind" => wrong,
+                "malformed" => alias,
+                "device" => PathBuf::from(r"C:\CON.tif"),
+                _ => PathBuf::from(r"\\example.invalid\data\bad.tif"),
+            };
+            let result = apply_project_command_inner(
+                &app,
+                Command::Batch {
+                    commands: vec![
+                        Command::RenameObject {
+                            id: before.project.scene.active_camera.unwrap(),
+                            name: "Discard me".into(),
+                        },
+                        Command::SetAssetPath {
+                            id,
+                            path: path.display().to_string(),
+                            byte_size: 3,
+                        },
+                    ],
+                },
+                Some(before.session_id),
+                None,
+                Some(before.project_sequence),
+                None,
+            );
+            if let Err(e) = result {
+                assert_eq!(e.child_index, Some(1));
+                assert_eq!(
+                    serde_json::to_value(lock(&app).unwrap().state()).unwrap(),
+                    serde_json::to_value(&before).unwrap()
+                );
+                rejected.push(variant);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(rejected.len(), 7, "rejected cases: {rejected:?}");
+    }
+
+    #[test]
+    fn local_asset_reader_refuses_traversal_and_preserves_a_regular_file() {
+        let root = std::env::temp_dir().join(format!("studio-read-{}", studio_core::ids::new_id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let asset = root.join("map.png");
+        let bytes = make_valid_png(4, 4, 2, 8);
+        std::fs::write(&asset, &bytes).unwrap();
+        let traversal = root.join("sub/../map.png").display().to_string();
+        let result = read_image_asset(traversal);
+        assert!(read_image_asset(asset.display().to_string()).is_ok());
+        assert_eq!(std::fs::read(asset).unwrap(), bytes);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(result.is_err(), "read a path containing parent traversal");
+    }
+
+    #[test]
+    fn locked_or_protected_objects_cannot_be_deleted_or_duplicated_through_ipc() {
+        for layout in [None, Some("A"), Some("B")] {
+            let protected = layout.is_some();
+            for duplicate in [false, true] {
+                let (app, initial, _, _) = terrain_import_fixture();
+                let mut session = lock(&app).unwrap();
+                let id = if let Some(layout) = layout {
+                    let a = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .unwrap()
+                        .join(format!("docs/vp18-fixtures/{layout}.studio3d"));
+                    let snap = session.open_project(&a).unwrap();
+                    assert!(snap.terrain_compatibility.unwrap().save_requires_copy);
+                    snap.project
+                        .scene
+                        .objects
+                        .iter()
+                        .find(|o| o.terrain().is_some())
+                        .unwrap()
+                        .id
+                } else {
+                    let camera = initial.project.scene.active_camera.unwrap();
+                    session
+                        .apply(Command::SetLocked {
+                            id: camera,
+                            locked: true,
+                        })
+                        .unwrap();
+                    camera
+                };
+                let before = session.state().unwrap();
+                drop(session);
+                let command = if duplicate {
+                    Command::DuplicateObject { id, name: None }
+                } else {
+                    Command::DeleteObject { id }
+                };
+                let result = apply_project_command_inner(
+                    &app,
+                    command,
+                    Some(before.session_id),
+                    None,
+                    Some(before.project_sequence),
+                    None,
+                );
+                assert!(
+                    result.is_err(),
+                    "protected={protected} duplicate={duplicate}"
+                );
+                let error = result.err().unwrap();
+                if protected && duplicate {
+                    assert!(
+                        error.message.contains("use Change DEM to replace it"),
+                        "{layout:?} lost terrain guidance: {error:?}"
+                    );
+                }
+                assert_eq!(
+                    serde_json::to_value(lock(&app).unwrap().state()).unwrap(),
+                    serde_json::to_value(&before).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn concurrent_groups_commit_once_and_redo_preserves_duplicate_and_relink() {
         let (state, first, _, path) = terrain_import_fixture();
         let dem = first
@@ -4254,8 +4601,8 @@ mod tests {
             commands: vec![
                 Command::SetAssetPath {
                     id: dem,
+                    byte_size: std::fs::metadata(&path).unwrap().len(),
                     path,
-                    byte_size: 37088,
                 },
                 Command::DuplicateObject {
                     id: camera,
@@ -4303,6 +4650,22 @@ mod tests {
         assert_eq!(committed.state.revision, first.revision + 1);
         assert_eq!(committed.state.history_len, first.history_len + 1);
         assert_eq!(committed.state.project_sequence, first.project_sequence + 1);
+        let prior = snapshot(&committed.state);
+        let generation = lock(&state).unwrap().terrain_source_generation();
+        assert!(apply_project_command(
+            &state,
+            batch,
+            Some(first.session_id),
+            None,
+            Some(first.project_sequence)
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(snapshot(&lock(&state).unwrap().state().unwrap()), prior);
+        assert_eq!(
+            lock(&state).unwrap().terrain_source_generation(),
+            generation
+        );
         let mut session = lock(&state).unwrap();
         let generation = session.terrain_source_generation().unwrap();
         let (_, undone) = session.undo().unwrap();
@@ -4325,18 +4688,102 @@ mod tests {
             })
             .unwrap()
             .1;
-        assert!(lock_replacement(&state, None, None, None).is_err());
+        assert!(lock_replacement(&state, None, None, None, ReplacementTarget::Close).is_err());
         assert!(lock_replacement(
             &state,
             Some(dirty.session_id),
             Some(dirty.project_sequence),
-            None
+            None,
+            ReplacementTarget::Close
         )
         .is_err());
         assert_eq!(
             serde_json::to_value(lock(&state).unwrap().state().unwrap()).unwrap(),
             serde_json::to_value(dirty).unwrap()
         );
+    }
+
+    #[test]
+    fn a_close_decision_cannot_authorize_open_or_another_destination() {
+        let (state, first, _, _) = terrain_import_fixture();
+        let before = lock(&state)
+            .unwrap()
+            .apply(Command::RenameObject {
+                id: first.project.scene.active_camera.unwrap(),
+                name: "Keep unsaved work".into(),
+            })
+            .unwrap()
+            .1;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("samples/cube-animation.studio3d");
+        validate_local_path(&path).unwrap();
+        studio_core::load(&path).unwrap();
+        for target in [
+            serde_json::json!({"action":"close"}),
+            serde_json::json!({"action":"open","path":"C:/another.studio3d"}),
+            serde_json::json!({"action":"restore","id":"another"}),
+            serde_json::json!({"action":"new","preset":"empty"}),
+        ] {
+            let decision =
+                serde_json::from_value(serde_json::json!({"kind":"discard","target":target}))
+                    .unwrap();
+            let result = open_replacement(
+                &state,
+                path.to_str().unwrap(),
+                Some(before.session_id),
+                Some(before.project_sequence),
+                Some(decision),
+            );
+            let reason = result.expect_err("accepted a decision for a different operation");
+            assert!(
+                reason.starts_with("studio.confirmation_required:"),
+                "{reason}"
+            );
+            assert_eq!(
+                serde_json::to_value(lock(&state).unwrap().state()).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn solar_placement_matches_world_direction_under_a_reflected_parent_and_honors_locks() {
+        use studio_core::{workspace::sun_angles, Project, Vec3};
+        let mut project = Project::new("Solar");
+        let id = project
+            .scene
+            .objects
+            .iter()
+            .find(|o| {
+                matches!(&o.kind,
+            ObjectKind::Light(light) if light.kind == LightKind::Directional)
+            })
+            .unwrap()
+            .id;
+        let parent = project.scene.active_camera.unwrap();
+        let direction = [0.0, 0.5, -(3.0_f32).sqrt() / 2.0];
+        let camera = project.scene.object_mut(parent).unwrap();
+        camera.transform.rotation_deg = Vec3::new(21., -75., -4.);
+        camera.transform.scale = Vec3::new(-1., 2., 3.);
+        let light = project.scene.object_mut(id).unwrap();
+        light.parent = Some(parent);
+        light.transform.scale.z = -1.;
+        let transform = solar_transform(&project, id, direction).unwrap();
+        project.scene.object_mut(id).unwrap().transform = transform;
+        let observed = sun_angles(&project).unwrap();
+        assert!((observed.azimuth_deg - 90.).abs() < 0.001, "{observed:?}");
+        assert!((observed.elevation_deg - 30.).abs() < 0.001, "{observed:?}");
+        project.scene.object_mut(id).unwrap().locked = true;
+        assert!(solar_transform(&project, id, direction)
+            .unwrap_err()
+            .contains("locked"));
+        project.scene.object_mut(id).unwrap().locked = false;
+        project.scene.object_mut(parent).unwrap().transform.scale.x = 0.;
+        assert!(solar_transform(&project, id, direction)
+            .unwrap_err()
+            .contains("singular"));
     }
 
     #[test]
@@ -4365,7 +4812,12 @@ mod tests {
                 target,
                 Some(dirty.session_id),
                 Some(dirty.project_sequence),
-                Some(ReplacementDecision::Save { path: save_path }),
+                Some(ReplacementDecision::Save {
+                    path: save_path,
+                    target: ReplacementTarget::Open {
+                        path: target.to_owned(),
+                    },
+                }),
             )
         };
         assert!(open(root.join("missing.studio3d").to_str().unwrap(), None).is_err());
@@ -4410,8 +4862,8 @@ mod tests {
         };
         let relink = |path| Command::SetAssetPath {
             id: dem,
+            byte_size: std::fs::metadata(&path).unwrap().len(),
             path,
-            byte_size: 37088,
         };
 
         // A reservation supersedes older choices even while its own file stat is pending.
@@ -5049,6 +5501,30 @@ mod tests {
     }
 
     #[test]
+    fn publication_rejects_trailing_data_or_reply_pixels_inconsistent_with_staging() {
+        let root =
+            std::env::temp_dir().join(format!("studio-pixels-{}", studio_core::ids::new_id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("image.png");
+        let image = make_valid_png(32, 24, 2, 8);
+        std::fs::write(&path, &image).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&image);
+        assert!(validate_png_artifact(&path, Some((32, 24)), false, Some(&encoded)).is_ok());
+        for bad in ["***", "eA==", ""] {
+            assert!(validate_png_artifact(&path, Some((32, 24)), false, Some(bad)).is_err());
+        }
+        let mut tainted = image.clone();
+        tainted.extend_from_slice(b"trailing bytes");
+        std::fs::write(&path, &tainted).unwrap();
+        let rejected = validate_png_artifact(&path, Some((32, 24)), false, None);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            rejected.is_err(),
+            "unvalidated bytes were accepted after IEND"
+        );
+    }
+
+    #[test]
     fn b05_manifest_validates_png_sidecar_and_injects_collisions_at_every_index() {
         let root = std::env::temp_dir().join(format!(
             "studio-b05-manifest-{}",
@@ -5076,6 +5552,7 @@ mod tests {
         let validation = StagedValidation {
             expected_width: 32,
             expected_height: 24,
+            returned_frame: None,
             expected_job_id: "job-b05",
             expected_request_id: "req-b05",
             expected_session_id: 7,
@@ -5197,6 +5674,8 @@ mod tests {
         for (mode, err_kind) in [
             ("collision", std::io::ErrorKind::AlreadyExists),
             ("io-denied", std::io::ErrorKind::PermissionDenied),
+            ("disk-full", std::io::ErrorKind::StorageFull),
+            ("unsupported", std::io::ErrorKind::Unsupported),
         ] {
             for fail_idx in 0..6usize {
                 let sub = root.join(format!("{mode}-idx-{fail_idx}"));
@@ -5418,6 +5897,188 @@ mod tests {
                 .status();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn by_id_stop_waits_for_the_current_link_and_prevents_every_later_link() {
+        use std::{
+            sync::{mpsc, Arc},
+            time::{Duration, Instant},
+        };
+        let names = [
+            "beauty.png",
+            "beauty.json",
+            "beauty_albedo.png",
+            "beauty_normal.png",
+            "beauty_depth.png",
+            "beauty_plate.png",
+        ];
+        for prefix in 1..=names.len() {
+            let root =
+                std::env::temp_dir().join(format!("studio-stop-{}", studio_core::ids::new_id()));
+            std::fs::create_dir(&root).unwrap();
+            let stage = StillOutput::create(&root.join(names[0])).unwrap();
+            for name in names {
+                std::fs::write(stage.root.join(name), name).unwrap();
+            }
+            let manifest = OutputManifest {
+                required: names[..5].iter().map(|name| root.join(name)).collect(),
+                plate: Some(root.join(names[5])),
+            };
+            let prepared = stage.prepare_staged(&manifest, None).unwrap();
+            let order: Vec<_> = prepared
+                .iter()
+                .map(|p| p.dest.display().to_string())
+                .collect();
+            assert_eq!(
+                order.last(),
+                Some(&root.join(names[0]).display().to_string())
+            );
+            let render = Arc::new(RenderState::new());
+            let ctx = crate::render::ReceiptContext {
+                session_id: 1,
+                revision: 0,
+                sequence: 0,
+                kind: "still".into(),
+                job_id: "A".into(),
+                request_id: "R".into(),
+                sequence_id: None,
+                frame_index: None,
+                expected_files: order.clone(),
+            };
+            render.reserve_job(&ctx, "engine", 0).unwrap();
+            render
+                .reserve_job(
+                    &crate::render::ReceiptContext {
+                        job_id: "B".into(),
+                        ..ctx.clone()
+                    },
+                    "engine",
+                    0,
+                )
+                .unwrap();
+            let bound = render.bind_job(&ctx, Some("engine")).unwrap().unwrap();
+            let (send, recv) = mpsc::channel::<()>();
+            let stop = render.clone();
+            let targets = order.clone();
+            let worker = std::thread::spawn(move || {
+                recv.recv_timeout(Duration::from_secs(10)).unwrap();
+                let accepted = stop.cancel_job(1, "A").unwrap();
+                (
+                    accepted,
+                    targets
+                        .into_iter()
+                        .filter(|p| Path::new(p).exists())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let count = std::cell::Cell::new(0);
+            let waiting = std::cell::Cell::new(false);
+            let result = stage.commit_prepared_with_cancel_guard(
+                prepared,
+                Some((&render, render.current_generation())),
+                Some(&bound.job),
+                None,
+                None,
+                |src, dst| {
+                    std::fs::hard_link(src, dst)?;
+                    count.set(count.get() + 1);
+                    if count.get() == prefix {
+                        send.send(()).unwrap();
+                        // Hold this link until cancellation intent is visible.
+                        // The cancelling thread must not acknowledge it yet.
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while !bound.job.cancelled() && Instant::now() < deadline {
+                            std::thread::yield_now();
+                        }
+                        waiting.set(bound.job.cancelled() && !worker.is_finished());
+                    }
+                    Ok(())
+                },
+            );
+            let (accepted, at_ack) = worker.join().unwrap();
+            assert!(
+                waiting.get(),
+                "job cancellation must be visible while waiting for the publication gate"
+            );
+            let durable = &order[..prefix];
+            assert_eq!(at_ack, durable);
+            if prefix == names.len() {
+                assert!(!accepted && !bound.job.cancelled());
+                assert_eq!(result.unwrap(), durable);
+            } else {
+                assert!(accepted && bound.job.cancelled());
+                match result.unwrap_err() {
+                    OutputFailure::Partial {
+                        message,
+                        output_files,
+                    } => {
+                        assert!(message.starts_with("cancelled:"));
+                        assert_eq!(output_files, durable);
+                    }
+                    other => panic!("expected a cancelled prefix: {other:?}"),
+                }
+            }
+            assert!(!render.find_job(1, "B").unwrap().unwrap().cancelled());
+            drop(bound);
+            assert!(render.release_job(1, "A").unwrap());
+            assert!(render.release_job(1, "B").unwrap());
+            drop(stage);
+            for name in names {
+                let file = root.join(name);
+                assert_eq!(file.exists(), durable.contains(&file.display().to_string()));
+                if file.exists() {
+                    assert_eq!(std::fs::read_to_string(file).unwrap(), name);
+                }
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn publication_rejects_replaced_parent_stage_and_validated_files() {
+        for swap in ["parent", "stage", "file"] {
+            let root = std::env::temp_dir()
+                .join(format!("studio-publication-{}", studio_core::ids::new_id()));
+            let parent = root.join("output");
+            std::fs::create_dir_all(&parent).unwrap();
+            let target = parent.join("scene.png");
+            let manifest = OutputManifest {
+                required: vec![target.clone()],
+                plate: None,
+            };
+            let stage = StillOutput::create(&target).unwrap();
+            let file = stage.root.join("scene.png");
+            std::fs::write(&file, b"checked").unwrap();
+            let prepared = stage.prepare_staged(&manifest, None).unwrap();
+            let replace = match swap {
+                "stage" => &stage.root,
+                "parent" => &parent,
+                _ => &file,
+            };
+            let swapped = std::fs::rename(replace, root.join("original")).is_ok();
+            if swapped {
+                std::fs::create_dir_all(&stage.root).unwrap();
+                std::fs::write(&file, b"foreign").unwrap();
+            }
+            let result =
+                stage.commit_prepared_with(prepared, |src, dst| std::fs::hard_link(src, dst));
+            drop(stage);
+            if swapped {
+                assert!(result.is_err(), "published from a replaced {swap}");
+                assert!(!target.exists());
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    b"foreign",
+                    "cleaned a foreign {swap}"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(&target).unwrap(), b"checked");
+                assert!(!file.exists());
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]
@@ -5997,6 +6658,7 @@ mod tests {
             let validation = StagedValidation {
                 expected_width: 32,
                 expected_height: 24,
+                returned_frame: None,
                 expected_job_id: &ctx.job_id,
                 expected_request_id: &ctx.request_id,
                 expected_session_id: ctx.session_id,
@@ -6047,6 +6709,7 @@ mod tests {
             let validation = StagedValidation {
                 expected_width: 32,
                 expected_height: 24,
+                returned_frame: None,
                 expected_job_id: &ctx.job_id,
                 expected_request_id: &ctx.request_id,
                 expected_session_id: ctx.session_id,
@@ -6101,6 +6764,7 @@ mod tests {
             let validation = StagedValidation {
                 expected_width: 32,
                 expected_height: 24,
+                returned_frame: None,
                 expected_job_id: &ctx.job_id,
                 expected_request_id: &ctx.request_id,
                 expected_session_id: ctx.session_id,
@@ -6183,6 +6847,7 @@ mod tests {
             let validation = StagedValidation {
                 expected_width: 32,
                 expected_height: 24,
+                returned_frame: None,
                 expected_job_id: &ctx.job_id,
                 expected_request_id: &ctx.request_id,
                 expected_session_id: ctx.session_id,
@@ -6251,6 +6916,7 @@ mod tests {
             let validation = StagedValidation {
                 expected_width: 32,
                 expected_height: 24,
+                returned_frame: None,
                 expected_job_id: &ctx.job_id,
                 expected_request_id: &ctx.request_id,
                 expected_session_id: ctx.session_id,
@@ -6960,6 +7626,7 @@ mod tests {
         let validation = StagedValidation {
             expected_width: 64,
             expected_height: 48,
+            returned_frame: None,
             expected_job_id: &ctx.job_id,
             expected_request_id: &ctx.request_id,
             expected_session_id: ctx.session_id,
@@ -7133,6 +7800,7 @@ mod tests {
         let validation = StagedValidation {
             expected_width: 32,
             expected_height: 24,
+            returned_frame: None,
             expected_job_id: &ctx.job_id,
             expected_request_id: &ctx.request_id,
             expected_session_id: ctx.session_id,
@@ -7384,7 +8052,7 @@ for line in sys.stdin:
         )
         .unwrap();
         let py = [
-            r"D:\forge3d\cache\phase-c-envs\candidate-final2\Scripts\python.exe",
+            r"D:\forge3d\cache\phase-c-envs\candidate-c07r2\Scripts\python.exe",
             r"D:\forge3d\.venv\Scripts\python.exe",
             "python",
             "python3",

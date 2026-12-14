@@ -13,27 +13,53 @@ function surface(z,id,color,alpha = "opaque",elevation = 0) {
 }
 const image = (width,height) => ({width,height,data:new Uint8ClampedArray(width*height*4)});
 test("6.4 playback preserves stationary elevation unless the camera, mapping or ground changes",async()=>{
-  const { sameCursorView } = await import("../../src/viewport/viewportState.ts");
-  const first={camera,projectId:"scope",projectGeneration:1,terrains:new Map(),objects:[],
-    dimensions:{cssWidth:800,cssHeight:600,width:1600,height:1200,pixelRatio:2}};
-  const next=structuredClone(first);
-  assert.ok(sameCursorView(first,next));
+  const {displayMapping, sameHoverProjection}=await import("../../src/viewport/presentation.ts");
+  const owner={};
+  const dimensions={cssWidth:800,cssHeight:600,width:1600,height:1200,pixelRatio:2};
+  const display=(frame,revision,renderer=owner,left=32,top=24)=>{
+    const d=frame.dimensions;
+    return {frame,mapping:d ? displayMapping({left,top,width:d.cssWidth,height:d.cssHeight},
+      {width:d.width,height:d.height},d.pixelRatio,renderer,revision) : undefined};
+  };
+  const makeFrame=()=>({camera:structuredClone(camera),projectId:"scope",projectGeneration:1,
+    terrains:new Map(),objects:[],dimensions:{...dimensions}});
+  const before=makeFrame(), next=makeFrame();
+  const first=display(before,1);
+  assert.ok(sameHoverProjection(first,display(next,2)));
   for(const key of ["fovYDegrees","near","far"]) {
-    assert.ok(!sameCursorView(first,{...next,camera:{...camera,[key]:camera[key]+.001}}));
+    assert.ok(!sameHoverProjection(first,display({...next,camera:{...camera,[key]:camera[key]+.001}},2)),key);
   }
   for(const aim of [{orbitTarget:[0,1,0]},{forward:[0,0,-1]}]) {
-    assert.ok(!sameCursorView(first,{...next,camera:{...camera,aim}}));
+    assert.ok(!sameHoverProjection(first,display({...next,camera:{...camera,aim}},2)));
   }
   for(const key of ["eye","up"]) {
-    assert.ok(!sameCursorView(first,{...next,camera:{...camera,[key]:[1,2,3]}}));
+    assert.ok(!sameHoverProjection(first,display({...next,camera:{...camera,[key]:[1,2,3]}},2)),key);
   }
-  for(const key of Object.keys(first.dimensions)) {
-    const dimensions={...next.dimensions,[key]:next.dimensions[key]+.01};
-    assert.ok(!sameCursorView(first,{...next,dimensions}));
+  for(const key of Object.keys(dimensions)) {
+    assert.ok(!sameHoverProjection(first,display({...next,dimensions:{...dimensions,[key]:dimensions[key]+.01}},2)),key);
   }
-  for(const change of [{camera:null},{dimensions:null},{projectGeneration:2},{terrains:new Map([["dem",{}]])}]) {
-    assert.ok(!sameCursorView(first,{...next,...change}));
+  for(const change of [{camera:null},{dimensions:null},{projectId:"another"},{projectGeneration:2},{terrains:new Map([["dem",{}]])}]) {
+    assert.ok(!sameHoverProjection(first,display({...next,...change},2)));
   }
+  assert.ok(!sameHoverProjection(display({...before,dimensions:null},1),display(next,2)));
+  assert.ok(!sameHoverProjection(first,display(next,2,{})));
+  assert.ok(!sameHoverProjection(first,display(next,2,owner,32.125,24)));
+  assert.ok(!sameHoverProjection(first,display(next,2,owner,32,24.125)));
+
+  const fly={...camera,aim:{forward:[0,0,-1]}};
+  const airborne=display({...before,camera:fly},1);
+  assert.ok(sameHoverProjection(airborne,display({...next,camera:structuredClone(fly)},2)));
+  assert.ok(!sameHoverProjection(airborne,display({...next,camera:{...fly,aim:{forward:[0,.01,-1]}}},2)));
+  assert.ok(!sameHoverProjection(airborne,display(next,2)));
+
+  const ground={visible:true,kind:{type:"terrain"},translation:[0,0,0],rotationDeg:[0,0,0],scale:[1,1,1]};
+  const a={...ground,id:"a"}, b={...ground,id:"b"};
+  const terrains=new Map([["a",{}],["b",{}]]);
+  const withTerrain={...before,terrains,objects:[a,b]};
+  const firstGround=display(withTerrain,1);
+  assert.ok(sameHoverProjection(firstGround,display({...next,terrains,objects:[{...a},{...b}]},2)));
+  // A new draw order changes the first visible terrain with unchanged DEMs and transforms.
+  assert.ok(!sameHoverProjection(firstGround,display({...withTerrain,objects:[b,a]},2)));
 });
 function reference(width,height) {
   const count = width*height;

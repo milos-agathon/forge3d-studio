@@ -70,6 +70,14 @@ export class SessionSnapshots {
     if (this.sessionId === 0) this.replace(snapshot ?? { sessionId: generation });
   }
 
+  async reconcile(reply: SessionState | ClosedSession, replace: (reply: SessionState | ClosedSession) => boolean) {
+    if (reply.sessionId > this.sessionId) replace(reply);
+    else if ("project" in reply && reply.sessionId === this.sessionId) {
+      await this.forSession(reply.sessionId)(async () => reply);
+    }
+    return this.snapshot ?? null;
+  }
+
   replace(reply: SessionState | ClosedSession): boolean {
     if (reply.sessionId <= this.sessionId) return false;
     const snapshot = "project" in reply ? reply : null;
@@ -102,7 +110,9 @@ export class SessionSnapshots {
   }
 
   async projectAfterHistory(sessionId: number) {
-    await this.historyTail;
+    // A second queued edit can replace the tail while a confirmation waits.
+    // Never follow a different session's queue after a replacement.
+    while (this.owns(sessionId) && this.historyTail) await this.historyTail;
     return this.owns(sessionId) ? this.snapshot : undefined;
   }
 

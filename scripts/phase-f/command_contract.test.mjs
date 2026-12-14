@@ -171,7 +171,10 @@ test("1.5 multi-job receipts preserve per-job outputs, failures and independent 
   assert.equal(r.failedIndex,0);
   assert.equal(r.code,"io");
   assert.match(r.message,/Step 1.*sidecar failed/);
-  assert.deepEqual(r.steps.map(s=>s.status),["failed","applied","applied"]);
+  assert.deepEqual(r.steps.map(s=>s.status),["failed","applied","completed"]);
+  assert.deepEqual(r.steps[2].publishedFiles,["last.png"]);
+  assert.deepEqual(r.publishedFiles,["first.png","last.png"]);
+  assert.equal(r.steps[0].partial,true);
   assert.deepEqual(r.steps[0].outputFiles,["first.png"]);
   assert.deepEqual(r.steps[2].outputFiles,["last.png"]);
   assert.deepEqual(receipt.steps.map(s=>s.status),["queued","applied","queued"]);

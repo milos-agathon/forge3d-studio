@@ -527,6 +527,54 @@ boundary_group!(
     "publication"
 );
 
+#[test]
+fn retirement_cannot_win_during_offline_admission_before_the_child_starts() {
+    let root =
+        std::env::temp_dir().join(format!("studio-admission-{}", studio_core::ids::new_id()));
+    fs::create_dir_all(&root).unwrap();
+    let app = AppState::new(root.join("autosave"));
+    let snapshot = lock(&app)
+        .unwrap()
+        .publish_project(studio_core::Editor::new(fixture()));
+    let render = Arc::new(RenderState::new());
+    let epoch = render.configure(true, false).unwrap();
+    let (arrive, arrived) = mpsc::sync_channel(0);
+    let (release, resume) = mpsc::sync_channel(0);
+    *render.boundary.lock().unwrap() = Some(("admission", arrive));
+    *render.resume.lock().unwrap() = Some(resume);
+    let job = QueuedJob {
+        kind: "still",
+        dir: root.clone(),
+        session: snapshot.session_id,
+        sequence: snapshot.project_sequence,
+        fingerprint: "changed-engine".to_owned(),
+    };
+    let process = Arc::clone(&render);
+    let thread = std::thread::spawn(move || {
+        let forge = Forge3dState::new();
+        forge.set_cached_engine_for_test(crate::forge3d::engine_status_from_probe(
+            "missing-python",
+            None,
+            &json!({"ok":false,"detail":"offline"}),
+        ));
+        job.dispatch(&process, &forge, &app)
+    });
+    arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+    render.expire_idle_window();
+    let automatic = render.hibernate(epoch, false).unwrap();
+    let manual = render.hibernate(epoch, true).unwrap();
+    release.send(()).unwrap();
+    assert!(thread.join().unwrap().is_err());
+    assert!(!root.join("still.png").exists());
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        (automatic, manual),
+        (false, false),
+        "admission must hold retirement"
+    );
+    assert!(render.hibernate(epoch, true).unwrap());
+}
+
 fn run_boundary_group(kind: &'static str, boundary: &'static str) {
     let root = env_path("STUDIO_D_RUN").join("D04");
     let scratch = env_path("FORGE3D_STUDIO_SCRATCH_DIR");
@@ -662,7 +710,10 @@ fn run_boundary_group(kind: &'static str, boundary: &'static str) {
                 } else {
                     render_hibernate_inner(&render, &app, epoch, action == "manual").unwrap()
                 };
-                assert_eq!(retired, boundary == "admission");
+                assert!(
+                    !retired,
+                    "in-flight {kind} must reserve the renderer during {boundary}"
+                );
             }
             "tier" => {
                 low_ram = !low_ram;

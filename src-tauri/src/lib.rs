@@ -165,6 +165,7 @@ pub fn run() {
             commands::cancel_still,
             commands::render_status,
             commands::render_stop,
+            commands::render_job_control,
             commands::render_policy,
             commands::render_hibernate,
             commands::shell_info,

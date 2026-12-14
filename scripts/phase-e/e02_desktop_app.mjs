@@ -74,7 +74,7 @@ async function discardClose(cdp) {
     withSessionId: true,
     expectedSession: cur.sessionId,
     expectedSequence: cur.projectSequence,
-    decision: { kind: "discard" },
+    decision: { kind: "discard", target: { action: "close" } },
   });
 }
 

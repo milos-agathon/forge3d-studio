@@ -218,6 +218,75 @@ fn fit_relief_adopts_the_dems_default_and_undo_restores_true_scale() {
 }
 
 #[test]
+fn map_look_respects_all_three_locks_and_leaves_other_lights_alone() {
+    let asset = dem_asset("switzerland_dem.tif");
+    let mut scene = Project::starter("Alps", Some(seed(&asset, SWISS_RANGE, SWISS_SPAN)));
+    let id = scene.terrain_object().unwrap().id;
+    let camera = scene.scene.camera().unwrap().id;
+    let mut extra = scene
+        .scene
+        .objects
+        .iter()
+        .find(|o| matches!(o.kind, studio_core::ObjectKind::Light(_)))
+        .unwrap()
+        .clone();
+    let sun = extra.id;
+    extra.id = studio_core::ids::new_id();
+    extra.name = "Unrelated light".into();
+    extra.visible = false;
+    extra.locked = true;
+    scene.scene.objects.push(extra.clone());
+    let mut ambiguous = scene.clone();
+    let second = ambiguous.scene.object_mut(extra.id).unwrap();
+    second.visible = true;
+    second.locked = false;
+    let mut ambiguous_editor = Editor::new(ambiguous.clone());
+    let error = ambiguous_editor
+        .apply(Command::ApplyMapLook { id })
+        .expect_err("ambiguous sun");
+    assert!(error.to_string().contains("ambiguous"));
+    assert_eq!(ambiguous_editor.project(), &ambiguous);
+    ambiguous.selection = vec![extra.id];
+    let mut selected = Editor::new(ambiguous.clone());
+    selected.apply(Command::ApplyMapLook { id }).unwrap();
+    assert_eq!(
+        selected.project().scene.object(sun),
+        ambiguous.scene.object(sun)
+    );
+    assert_ne!(
+        selected.project().scene.object(extra.id),
+        ambiguous.scene.object(extra.id)
+    );
+    let applied = selected.project().clone();
+    selected.undo().unwrap();
+    // Every successful edit, undo and redo stamps a new modification time.
+    // Rejections above compare the full project including that timestamp.
+    ambiguous.updated_unix_ms = selected.project().updated_unix_ms;
+    assert_eq!(selected.project(), &ambiguous);
+    selected.redo().unwrap();
+    let mut applied = applied;
+    applied.updated_unix_ms = selected.project().updated_unix_ms;
+    assert_eq!(selected.project(), &applied);
+    for protected in [camera, sun, id] {
+        let mut locked = scene.clone();
+        locked.scene.object_mut(protected).unwrap().locked = true;
+        let mut editor = Editor::new(locked.clone());
+        let error = editor
+            .apply(Command::ApplyMapLook { id })
+            .expect_err("must not edit a locked target");
+        assert!(error.to_string().contains("locked"));
+        assert_eq!(editor.project(), &locked);
+        assert!(!editor.can_undo());
+    }
+    let mut editor = Editor::new(scene.clone());
+    editor.apply(Command::ApplyMapLook { id }).unwrap();
+    assert_eq!(editor.project().scene.object(extra.id), Some(&extra));
+    editor.undo().unwrap();
+    scene.updated_unix_ms = editor.project().updated_unix_ms;
+    assert_eq!(editor.project(), &scene);
+}
+
+#[test]
 fn the_map_look_sets_relief_camera_sun_and_hillshade_and_undo_restores_them() {
     // One command, one undo: the whole cartography setup.
     let asset = dem_asset("switzerland_dem.tif");

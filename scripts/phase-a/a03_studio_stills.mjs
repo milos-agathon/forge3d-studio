@@ -159,8 +159,8 @@ try {
     };
     if (currentState) {
       newArgs.expectedSession = currentState.sessionId;
-      newArgs.expectedSequence = currentState.snapshotSequence;
-      newArgs.decision = { kind: "discard" };
+      newArgs.expectedSequence = currentState.projectSequence;
+      newArgs.decision = { kind: "discard", target: { action: "new", name: newArgs.name, preset } };
     }
     const created = await invoke("new_project", newArgs);
     assert.ok(created && created.sessionId, `new_project failed for ${preset}`);

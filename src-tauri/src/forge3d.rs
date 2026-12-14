@@ -188,11 +188,14 @@ fn read_probe_output(reader: impl Read, software: &std::sync::atomic::AtomicBool
 /// Versioned Studio <-> Forge3D engine adapter contract (D01).
 pub const ENGINE_ADAPTER_VERSION: &str = "1.0.0";
 
-/// Expected Phase C07 candidate wheel & native extension digests (C07 / D01).
+/// C07 candidate archive and native module: Forge3D PR 369 plus the local
+/// C07 defect fix 32ccbde3 (ORBIS prefill, single-encoded albedo, OIDN flat
+/// C API). The earlier final, final2 and final3 wheels share the version but
+/// predate those fixes, so they are rejected.
 pub const C07_CANDIDATE_WHEEL_SHA256: &str =
-    "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b";
+    "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb";
 pub const C07_CANDIDATE_NATIVE_SHA256: &str =
-    "26333f2001cd03fe0e1899335f3fc9be8c83c838d62f2599cd6b6f6fa3aee268";
+    "a8c9cb9976a9862ca49c06e36f8329555452c3a8d4a5177c8c580ffd22b9c526";
 pub const PINNED_CONTROL_WHEEL_SHA256: &str =
     "546a9f2f03054024e0a2eaa990a13333d051dd9682358be9b085ba36ab6eefc5";
 pub const PINNED_CONTROL_NATIVE_SHA256: &str =
@@ -437,7 +440,7 @@ CONTRACT_VERSION = "1.0.0"
 ADAPTER_VERSION = "1.0.0"
 EXPECTED_FRAME_RESULT_VERSION = "forge3d.mapscene.frame/1"
 REQUIRED_NATIVE_CONTRACTS = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
-C07_CANDIDATE_NATIVE_SHA256 = "26333f2001cd03fe0e1899335f3fc9be8c83c838d62f2599cd6b6f6fa3aee268"
+C07_CANDIDATE_NATIVE_SHA256 = "a8c9cb9976a9862ca49c06e36f8329555452c3a8d4a5177c8c580ffd22b9c526"
 
 def _sha256_file(path_str):
     if not path_str:
@@ -1442,14 +1445,34 @@ fn default_unknown_capabilities(reason: &str) -> BTreeMap<String, CapabilityProb
     caps
 }
 
+#[cfg(windows)]
+fn windows_engine_guidance() -> String {
+    // The public and qualified wheels share a version. Only a verified archive
+    // identifies the build whose native extension Studio expects.
+    format!(
+        "Ask the release owner for forge3d-1.53.1-cp310-abi3-win_amd64.whl. \
+         Verify SHA-256 {C07_CANDIDATE_WHEEL_SHA256} before installing that file \
+         with rasterio and Pillow in a dedicated Python environment. \
+         Set FORGE3D_STUDIO_PYTHON to its python.exe and FORGE3D_VERIFY_WHEEL \
+         to the full path of the verified .whl. From the Studio folder, run \
+         .\\forge3d-studio-shell.exe --engine-check and restart Studio."
+    )
+}
+
 fn default_remediation_for(readiness: EngineReadiness, detail: &str) -> Option<String> {
     match readiness {
         EngineReadiness::Verified => None,
-        EngineReadiness::Missing | EngineReadiness::Incompatible => Some(format!(
-            "{detail}. Install the Windows x64 wheel forge3d-1.53.1-cp310-abi3-win_amd64.whl \
-             (SHA-256 {C07_CANDIDATE_WHEEL_SHA256}) with rasterio and Pillow in a dedicated Python \
-             environment. Set FORGE3D_STUDIO_PYTHON to its python.exe and FORGE3D_VERIFY_WHEEL to \
-             the full path of that same .whl file. Restart Studio and check the engine status."
+        #[cfg(windows)]
+        EngineReadiness::Missing | EngineReadiness::Incompatible => {
+            Some(format!("{detail}. {}", windows_engine_guidance()))
+        }
+        #[cfg(not(windows))]
+        EngineReadiness::Missing => Some(format!(
+            "{detail}. Install forge3d, rasterio and Pillow in a dedicated Python environment and set FORGE3D_STUDIO_PYTHON to that interpreter."
+        )),
+        #[cfg(not(windows))]
+        EngineReadiness::Incompatible => Some(format!(
+            "{detail}. Select a compatible Forge3D wheel (not an unbuilt folder or corrupt native binary) via FORGE3D_STUDIO_PYTHON."
         )),
         EngineReadiness::Limited => Some(
             "Basic terrain stills are supported on this engine, but unverified advanced features (meshes, HDRI backdrop, non-default IBL, AOVs, denoise, or map plates) are blocked until a qualified Forge3D engine build is selected.".to_owned(),
@@ -1805,7 +1828,7 @@ impl Forge3dState {
     }
 
     /// A starter DEM by preset id ("bryce" | "swiss" | "dataset:<name>" | "url:<url>"),
-    /// or the default only if no id was requested. Dataset names resolve (and download, if need be)
+    /// or the default only if omitted. Dataset names resolve (and download, if need be)
     /// through the engine's own registry; the registry is the allow-list.
     /// Errors are returned, not swallowed: a failed remote fetch must reach
     /// the user as an error, not as an empty scene.
@@ -1814,6 +1837,7 @@ impl Forge3dState {
         preset: Option<&str>,
     ) -> Result<Option<studio_core::TerrainSeed>, String> {
         if let Some(url) = preset.and_then(|id| id.strip_prefix("url:")) {
+            validate_remote_url(url).map_err(|reason| format!("Unknown starter: {reason}"))?;
             // Keep the URL, actual byte length and full-source footprint.
             // Only the metadata and a coarse overview are read here.
             let engine = self.probe(false);
@@ -1854,6 +1878,9 @@ impl Forge3dState {
             }));
         }
         if let Some(name) = preset.and_then(|id| id.strip_prefix("dataset:")) {
+            if name.trim().is_empty() {
+                return Err("Unknown starter: missing dataset name".into());
+            }
             let engine = self.probe(false);
             let title = dataset_list(&engine)
                 .ok()
@@ -1863,8 +1890,12 @@ impl Forge3dState {
             return Ok(self.seed_for_absolute(PathBuf::from(path), title));
         }
         let relative = match preset {
-            Some(id) => self.scene_recipe(Some(id)).ok_or("Unknown starter")?.dem,
             None => DEFAULT_DEM_RELATIVE,
+            Some(id) => {
+                self.scene_recipe(Some(id))
+                    .ok_or("Unknown starter preset")?
+                    .dem
+            }
         };
         Ok(self.seed_for_relative(relative))
     }
@@ -2244,7 +2275,7 @@ except Exception as exc:
 /// Ask the engine where the sun is for a UTC timestamp and a place.
 ///
 /// The engine owns the astronomy (SIDERA); Studio only turns the returned
-/// direction into the light's rotation (`workspace::sun_rotation`). The
+/// direction into the light's rotation (`workspace::local_sun_rotation`). The
 /// direction is in MapScene axes, so no azimuth conversion happens here.
 pub fn solar_position(
     engine: &EngineStatus,
@@ -2456,7 +2487,7 @@ const RASTER_PREVIEW_SCRIPT: &str = r#"
 import base64, io, json, sys
 
 path = sys.argv[1]
-width = max(64, min(4096, int(sys.argv[2])))
+limit = max(64, min(4096, int(sys.argv[2])))
 try:
     import numpy as np
     import rasterio
@@ -2469,7 +2500,10 @@ except Exception as exc:
 try:
     with rasterio.open(path) as src:
         bands = min(3, src.count)
-        height = max(1, int(round(width * src.height / max(1, src.width))))
+        # Bound both axes before the first read, including portrait rasters.
+        extent = max(1, src.width, src.height)
+        width = max(1, round(limit * src.width / extent))
+        height = max(1, round(limit * src.height / extent))
         planes = [
             src.read(b + 1, out_shape=(height, width), resampling=Resampling.average, masked=True)
             for b in range(bands)
@@ -3051,15 +3085,19 @@ fn same_python_path(left: &Path, right: &Path) -> bool {
 }
 
 pub(crate) fn configure_python_command(command: &mut Command, python_path: Option<&str>) {
-    // Probes, preview jobs and the render service communicate over pipes.
-    // Creating a terminal for each worker can take focus from the editor
-    // and block the Windows launcher before Python starts.
+    // This is a GUI process. Inheriting its lack of a console would make
+    // Windows create a new foreground console for each python.exe worker.
+    // The engine protocol uses redirected pipes, including for diagnostics.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    // NumPy reserves an OpenBLAS pool during import, even for the short
+    // capability probe. Its nested renderer check inherits this child-only
+    // budget. The native renderer and GPU remain independently threaded.
+    command.env("OPENBLAS_NUM_THREADS", "1");
     match python_path {
         Some(path) => {
             command.env("PYTHONPATH", path);
@@ -3443,11 +3481,18 @@ pub fn engine_check() -> i32 {
 
 fn print_engine_check_remedies() {
     println!("remedies:");
-    println!("  python3 -m venv \"$HOME/forge3d-studio-venv\"");
-    println!("  \"$HOME/forge3d-studio-venv/bin/python\" -m pip install forge3d rasterio pillow");
-    println!("  export FORGE3D_STUDIO_PYTHON=\"$HOME/forge3d-studio-venv/bin/python\"");
-    println!("  or point the shell at an existing working interpreter:");
-    println!("  FORGE3D_STUDIO_PYTHON=/path/to/python forge3d-studio-shell --engine-check");
+    #[cfg(windows)]
+    println!("  {}", windows_engine_guidance());
+    #[cfg(not(windows))]
+    {
+        println!("  python3 -m venv \"$HOME/forge3d-studio-venv\"");
+        println!(
+            "  \"$HOME/forge3d-studio-venv/bin/python\" -m pip install forge3d rasterio pillow"
+        );
+        println!("  export FORGE3D_STUDIO_PYTHON=\"$HOME/forge3d-studio-venv/bin/python\"");
+        println!("  or point the shell at an existing working interpreter:");
+        println!("  FORGE3D_STUDIO_PYTHON=/path/to/python forge3d-studio-shell --engine-check");
+    }
 }
 
 /// The PYTHONPATH value the probe hands to the interpreter: the checkout's
@@ -3877,6 +3922,51 @@ mod tests {
         assert!(
             matches!(forge.terrain_seed(Some("not-in-registry")), Err(e) if e.contains("Unknown starter"))
         );
+    }
+
+    #[test]
+    fn probes_and_renderers_bound_blas_workers_before_python_starts() {
+        for path in [None, Some("isolated-engine")] {
+            let mut command = std::process::Command::new("python");
+            super::configure_python_command(&mut command, path);
+            let setting = |name: &str| {
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == name)
+                    .and_then(|(_, value)| value)
+                    .and_then(|value| value.to_str())
+            };
+            assert_eq!(setting("OPENBLAS_NUM_THREADS"), Some("1"));
+            assert_eq!(setting("PYTHONPATH"), path);
+            #[cfg(windows)]
+            {
+                let mut worker = std::process::Command::new(studio_python());
+                super::configure_python_command(&mut worker, path);
+                let output = worker
+                    .args([
+                        "-I",
+                        "-S",
+                        "-c",
+                        "import ctypes, sys; print(ctypes.windll.kernel32.GetConsoleWindow()); print('diagnostic', file=sys.stderr)",
+                    ])
+                    .output()
+                    .expect("run engine child with redirected pipes");
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
+                assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "diagnostic");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_starter_never_resolves_to_the_default_dem() {
+        let forge = super::Forge3dState::new();
+        for id in ["", "bryce ", "unknown", "dataset:", "url:"] {
+            assert!(
+                matches!(forge.terrain_seed(Some(id)), Err(reason) if reason.contains("Unknown starter")),
+                "an invalid starter must fail before any engine request: {id:?}"
+            );
+        }
     }
 
     impl Drop for TempDir {
@@ -4372,17 +4462,15 @@ fn a_failed_probe_stays_unavailable() {
     assert_eq!(status.readiness, EngineReadiness::Missing);
     assert_eq!(status.detail, "import forge3d failed: no module");
     assert!(status.verified_capabilities().is_empty());
-    let guidance = status.remediation.expect("missing engine guidance");
-    for required in [
-        "forge3d-1.53.1-cp310-abi3-win_amd64.whl",
-        C07_CANDIDATE_WHEEL_SHA256,
-        "FORGE3D_STUDIO_PYTHON",
-        "FORGE3D_VERIFY_WHEEL",
+    #[cfg(windows)]
+    for guidance in [
+        status.remediation.unwrap(),
+        default_remediation_for(EngineReadiness::Incompatible, "wrong archive").unwrap(),
     ] {
-        assert!(
-            guidance.contains(required),
-            "missing {required} in {guidance}"
-        );
+        assert!(guidance.contains("forge3d-1.53.1-cp310-abi3-win_amd64.whl"));
+        assert!(guidance.contains(C07_CANDIDATE_WHEEL_SHA256));
+        assert!(guidance.contains("FORGE3D_STUDIO_PYTHON"));
+        assert!(guidance.contains("FORGE3D_VERIFY_WHEEL"));
     }
 }
 
@@ -4828,11 +4916,22 @@ fn d01_mismatched_wheel_and_native_digest_are_strictly_rejected() {
         r"D:\forge3d-studio\.worktrees\review-wheels-98040910\forge3d-1.49.0-cp310-abi3-win_amd64.whl",
     );
     let c07_whl = Path::new(
-        r"D:\forge3d\cache\phase-c-envs\wheels\final2\forge3d-1.53.1-cp310-abi3-win_amd64.whl",
+        r"D:\forge3d\cache\phase-c-envs\wheels\c07r2\forge3d-1.53.1-cp310-abi3-win_amd64.whl",
     );
     let superseded = Path::new(
         r"D:\forge3d\cache\phase-c-envs\wheels\final\forge3d-1.53.1-cp310-abi3-win_amd64.whl",
     );
+    let final2 = Path::new(
+        r"D:\forge3d\cache\phase-c-envs\wheels\final2\forge3d-1.53.1-cp310-abi3-win_amd64.whl",
+    );
+    let final3 = Path::new(
+        r"D:\forge3d\cache\phase-c-envs\wheels\final3\forge3d-1.53.1-cp310-abi3-win_amd64.whl",
+    );
+    for retired in [final2, final3] {
+        if retired.is_file() {
+            assert!(verify_known_wheel(retired).is_err());
+        }
+    }
     if superseded.is_file() {
         assert!(verify_known_wheel(superseded).is_err());
     }

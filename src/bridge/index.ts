@@ -41,6 +41,7 @@ export interface StudioBridge {
   capabilityTable(): Promise<CapabilityTable | null>;
   state(): Promise<SessionState | null>;
   initialSession(): Promise<[generation: number, snapshot: SessionState | null]>;
+  sessionSnapshot(): Promise<SessionState | Pick<SessionState, "sessionId">>;
   newProject(name?: string | null, preset?: string | null, guard?: ReplacementGuard): Promise<SessionState>;
   scenePresets(availabilityOnly?: boolean): Promise<ScenePreset[]>;
   downloadStarter(id: string, requestId: string): Promise<void>;
@@ -158,7 +159,9 @@ export interface StudioBridge {
     expectedEngineFingerprint?: string | null,
     jobId?: string | null,
     requestId?: string | null,
+    reserve?: boolean,
   ): Promise<RenderAdmissionResult>;
+  renderJobControl(sessionId:number, jobId:string, action:"cancel"|"release"): Promise<boolean>;
 
   // Embedded renderer (Rendered viewport mode)
   renderFrame(
@@ -187,8 +190,11 @@ export interface StudioBridge {
 
 export type { Project };
 
-interface ReplacementGuard {
+export type ReplacementTarget = { action: "close" } | { action: "new"; name: string | null; preset: string | null }
+  | { action: "open"; path: string } | { action: "restore"; id: string };
+
+export interface ReplacementGuard {
   expectedSession: number;
   expectedSequence?: number;
-  decision?: { kind: "discard" } | { kind: "save"; path: string | null };
+  decision?: { target: ReplacementTarget } & ({ kind: "discard" } | { kind: "save"; path: string | null });
 }

@@ -42,6 +42,7 @@ pub mod local_output;
 pub mod math;
 pub mod persist;
 pub mod project;
+pub mod publication;
 pub mod renderer_contract;
 pub mod scene;
 pub mod session;

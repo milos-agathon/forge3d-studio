@@ -1,6 +1,12 @@
 name: Studio Tauri
 
 on:
+  workflow_dispatch:
+    inputs:
+      release_replay:
+        description: Run the complete private Windows qualification and packaged desktop replay
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -11,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - uses: actions/setup-node@v4
         with:
@@ -64,6 +72,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -123,7 +133,104 @@ jobs:
 
       - name: pytest (render service, mesh composite, Phase B safeguards, Phase D integration, Phase E qualification)
         run: |
+          "$HOME/studio-venv/bin/python" -m pytest -q tests/test_phase_a_contract_conformance.py tests/test_rev3_checks.py
           "$HOME/studio-venv/bin/python" -m pytest tests/ -q --junitxml=pytest-studio-python.xml
+
+  studio-contract-gpu:
+    # Private wheels stay on the reference host. Never execute pull request code on it.
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Windows, X64, studio-qualification]
+    permissions:
+      contents: read
+    timeout-minutes: 360
+    env:
+      FORGE3D_STUDIO_QUALIFICATION_ROOT: ${{ vars.STUDIO_QUALIFICATION_ROOT }}
+      EVIDENCE: output/qualification/${{ github.run_id }}-${{ github.run_attempt }}/rev3/6.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.4.0"
+      - name: Check the release inputs and C07, control and negative compatibility lanes
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/phase-e/e01_matrix.py "$env:EVIDENCE" --studio-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/rev3/verify_ci.py "$env:EVIDENCE" "${{ github.sha }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-contract-${{ github.sha }}
+          if-no-files-found: error
+          # A digest-only receipt includes the hash of wheel-manifest.json.
+          path: ${{ env.EVIDENCE }}/verified-inputs.json
+
+  studio-release-replay:
+    # Requires an interactive, private, owner-provisioned desktop with the
+    # pinned control, engine fixtures, installer tools and guest receipts.
+    needs: studio-contract-gpu
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.ref == 'refs/heads/main' && inputs.release_replay
+    runs-on: [self-hosted, Windows, X64, studio-qualification]
+    permissions:
+      contents: read
+    timeout-minutes: 2160
+    env:
+      FORGE3D_STUDIO_QUALIFICATION_ROOT: ${{ vars.STUDIO_QUALIFICATION_ROOT }}
+      FORGE3D_STUDIO_C07_TEST_SOURCE: ${{ vars.STUDIO_C07_TEST_SOURCE }}
+      BASELINE: ${{ vars.STUDIO_BASELINE_DIR }}
+      FIELD: ${{ vars.STUDIO_FIELD_DIR }}
+      FIELD_SHELL: ${{ vars.STUDIO_FIELD_SHELL }}
+      VM_RECEIPTS: ${{ vars.STUDIO_VM_RECEIPTS }}
+      READER_EVIDENCE: ${{ vars.STUDIO_READER_EVIDENCE }}
+      EVIDENCE: output/qualification/${{ github.run_id }}-${{ github.run_attempt }}-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.4.0"
+      - name: Prepare the locked shell and desktop dependencies
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked -p forge3d-studio-shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+      - name: Replay compatibility controls and GPU scratch containment
+        shell: pwsh
+        run: |
+          $env:FORGE3D_PHASE_B_OUT = "$env:EVIDENCE/rev3/1.8/phase-b"
+          & 'D:\forge3d\.venv\Scripts\python.exe' scripts/phase-b/run_b_evidence.py
+      - name: Replay native compatibility, publication and renderer lifecycle
+        if: "!cancelled()"
+        shell: pwsh
+        run: |
+          $env:FORGE3D_PHASE_D_OUT = "$env:EVIDENCE/rev3/1.8/phase-d"
+          & 'D:\forge3d\.venv\Scripts\python.exe' scripts/phase-d/run_d_evidence.py
+      - name: Run the full Phase E collector
+        id: qualification
+        if: "!cancelled()"
+        shell: pwsh
+        run: |
+          $options = @()
+          if ($env:VM_RECEIPTS) { $options += @('--vm-receipts', $env:VM_RECEIPTS) }
+          if ($env:READER_EVIDENCE) { $options += @('--reader-evidence', $env:READER_EVIDENCE) }
+          if ($env:FIELD) { $options += @('--field', $env:FIELD) }
+          if ($env:FIELD_SHELL) { $options += @('--field-shell', $env:FIELD_SHELL) }
+          python scripts/phase-e/run_e_evidence.py --out "$env:EVIDENCE/rev3/6.1/phase-e" @options
+      - name: Replay both verified packages with isolated desktop profiles
+        if: "!cancelled() && steps.qualification.outcome != 'skipped'"
+        shell: pwsh
+        run: |
+          python scripts/rev3/desktop_matrix.py --out "$env:EVIDENCE" --e02 "$env:EVIDENCE/rev3/6.1/phase-e/E02" --baseline "$env:BASELINE" --field "$env:FIELD" --field-shell "$env:FIELD_SHELL"
 
   studio-python-gpu:
     name: Trusted GPU — Python render suites (NVIDIA Vulkan)

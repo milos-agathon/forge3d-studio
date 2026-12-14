@@ -719,7 +719,7 @@ fn parent_linear(
     Some(linear)
 }
 
-pub(crate) fn local_sun_rotation(
+pub fn local_sun_rotation(
     scene: &crate::scene::Scene,
     object: &crate::scene::SceneObject,
     scene_direction: [f32; 3],
@@ -1604,6 +1604,18 @@ mod tests {
         }
         .label(&project);
         assert_eq!(label, "Aim the sun");
+
+        project.scene.object_mut(sun_id).unwrap().locked = true;
+        let before = project.clone();
+        let error = Command::SetSunAngles {
+            id: sun_id,
+            azimuth_deg: 230.,
+            elevation_deg: 41.,
+        }
+        .apply(&mut project)
+        .expect_err("locked sun must not move");
+        assert!(error.to_string().contains("locked"));
+        assert_eq!(project, before);
 
         let error = Command::SetSunAngles {
             id: project

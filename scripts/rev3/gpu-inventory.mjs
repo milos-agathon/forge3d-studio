@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 export function inventoryGpu(run = execFileSync, platform = process.platform) {
   const options = { encoding: "utf8", windowsHide: true, timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] };
@@ -25,4 +26,14 @@ export function inventoryGpu(run = execFileSync, platform = process.platform) {
     }
   }
   return { windows, nvidia };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const {windows, nvidia} = inventoryGpu();
+  console.log(JSON.stringify({windows, nvidia}, null, 2));
+  if (process.argv.includes("--nvidia-control")) {
+    const detected = windows.adapters.some(adapter => /nvidia/i.test(adapter.Name) &&
+      nvidia.details?.toLowerCase().includes(adapter.Name.toLowerCase()));
+    if (!detected || nvidia.status !== "available") process.exitCode = 1;
+  }
 }

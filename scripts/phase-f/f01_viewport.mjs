@@ -15,7 +15,7 @@ import { resolveBudget } from "../../src/state/performanceProfile.ts";
 
 function instrument(){
   const marks=window.__plane={
-    requests:0,losses:[],rejections:0,devices:[],released:0,refuse:0,refusals:[],
+    requests:0,losses:[],rejections:0,devices:[],released:0,
     copies:[], latestPointer:null, completed:[], turn:0, cpu:[], refusedAt:null
   };
   window.forge3dTraceViewportFrames=true;
@@ -47,13 +47,6 @@ function instrument(){
   const make=CanvasRenderingContext2D.prototype.createImageData;
   CanvasRenderingContext2D.prototype.createImageData=function(w,h,...other){
     const watched=this.canvas.matches(".viewport-canvas");
-    if(watched&&marks.refuse>0&&marks.refuseSize[0]===w&&marks.refuseSize[1]===h
-        &&marks.refuseViewport[0]===innerWidth&&marks.refuseViewport[1]===innerHeight){
-      --marks.refuse;
-      marks.refusals.push({w,h,ms:time(),viewport:[innerWidth,innerHeight]});
-      marks.refuseSize=[Math.floor(w/2),Math.floor(h/2)];
-      throw new RangeError("F01 allocation refusal");
-    }
     const result=make.apply(this,arguments);
     if(watched)marks.cpu.push({w,h,bytes:result.data.byteLength,ms:time()});
     return result;
@@ -66,12 +59,12 @@ function instrument(){
       throw new Error("F01 recovery refusal");
     }
     const device=await request.apply(this,args);
-    const index=marks.devices.push(device)-1;
+    const index=marks.devices.push(new WeakRef(device))-1;
     device.lost.then(info=>marks.losses.push({index,reason:info.reason,ms:time()}));
     return device;
   };
   window.__planeLoss=()=>{
-    const device=marks.devices.at(-1);
+    const device=marks.devices.at(-1)?.deref();
     if(!device)throw Error("No GPU device");
     const onResize=()=>{
       window.removeEventListener("resize",onResize);
@@ -114,8 +107,8 @@ export async function settled(api,backend,tier,terrain=true){
   const {ev,wait}=api;
   const ready=async()=>{
     const s=await ev(screenData),f=await displayed(api);
-    const surface=terrain ? s.ready==="true"&&f?.grids?.some(g=>!api.data.plane||g.id===api.data.plane.id)
-      : f?.grids?.length===0;
+    const surface=terrain ? s.ready==="true"&&f?.terrainGrids?.some(g=>!api.data.plane||g.id===api.data.plane.id)
+      : f?.terrainGrids?.length===0;
     return surface&&s.size&&s.size[0]>0&&s.size[1]>0&&f&&f.renderer===backend
       &&(!tier||s.tier===effective(tier))&&!f.moving&&f.dpr===s.dpr&&
       f.dimensions.cssWidth===s.width&&f.dimensions.cssHeight===s.height&&

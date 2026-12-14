@@ -1,13 +1,14 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { commandTiming } from "../state/commandTiming";
 import { cycleDialog } from "./ModalBackdrop";
 import {
-  CommandFailure, commandMatches, completionStart, expandEditGroup, parsePipeline,
+  CommandFailure, commandMatches, completionStart, expandEditGroup, parsePipeline, registry,
   resolveNamedTarget, resolveSelectedTarget, type Edit, type Step,
 } from "../state/agentCommands";
 import { reconcileCommandReceiptWithJobs } from "../state/renderQueue";
 import {
-  completedMessage, identify, inProgress, isEditRejection, newReceipt, recordFailure, verifyBarrierReply, type Receipt,
+  completedMessage, confirmationReceipt, identify, inProgress, isEditRejection, newReceipt, recordFailure, verifyBarrierReply, type Receipt,
 } from "../state/commandReceipt";
 import { useSession } from "../state/session-context";
 import { viewStore } from "../viewport/viewStore";
@@ -40,14 +41,18 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
       else document.querySelector<HTMLElement>(".command-trigger")?.focus();
     };
   }, []);
-  const active = pending && receipt ? inProgress(receipt, receipt.steps.findIndex(s => s.status === "running"),
-    session.awaitingReplacementDecision) : receipt;
+  const activeIndex = receipt?.steps.findIndex(step => step.status === "running") ?? -1;
+  const confirming = pending && !!receipt && session.awaitingReplacementDecision;
+  const active = pending && receipt ? (confirming
+    ? confirmationReceipt(receipt, activeIndex, session.state)
+    : inProgress(receipt, activeIndex, false)) : receipt;
   const displayedReceipt = reconcileCommandReceiptWithJobs(active, session.renderJobs);
   const hasResult = !pending && submitted === text && !!displayedReceipt;
   const commandFailed = hasResult && displayedReceipt.status === "failed";
   const start = completionStart(text);
   const matches = commandMatches(text);
   function suggest(id: string) {
+    setReceipt(undefined);
     setText(text.slice(0,start) + (start ? " " : "") + id+" ");
     setIndex(-1);
     input.current?.focus();
@@ -66,16 +71,34 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
     let i = 0;
     let groupEnd = 0;
     let synchronizing = false;
-    // Replacing a project or changing a budget can retire a working GPU
-    // surface. The next camera operation must wait for its replacement.
-    let waitingForSurface = false;
+    // Installing a project or changing the renderer budget retires the
+    // displayed surface. Give its replacement the same bounded wait as Fit.
+    let awaitingSurface = false;
+    const cameraDeadline = (fit = false) => {
+      // Loading can span multiple separate command submissions. Never reset
+      // the deadline each time the viewport reports it is still preparing.
+      const loading = fit || awaitingSurface || viewStore.loadingCamera?.();
+      return performance.now() + (loading ? 35_000 : 4_000);
+    };
     try {
       const start = performance.now();
       const steps = parsePipeline(text,atomic);
       commandTiming("parsed", { requestId, parseMs: performance.now() - start, steps: steps.length });
       result.steps = steps.map(s=>({id:s.id,status:"skipped"}));
+      let presets = current.current.presets;
       for (const [position, step] of steps.entries()) {
-        if (step.id === "new" && step.value !== "empty" && !current.current.presets.some(p=>p.id === step.value && p.available)) {
+        if (step.id !== "new" || step.value === "empty") continue;
+        // A fast launch can submit a pipeline before the local file check
+        // finishes. Share that check before committing any earlier steps.
+        if (!presets.length) {
+          try {
+            presets = await current.current.starterAvailability();
+          } catch {
+            i = position;
+            throw new CommandFailure("unavailable", "Could not inspect starter data. Open New project to retry.");
+          }
+        }
+        if (!presets.some(p=>p.id === step.value && p.available)) {
           i = position;
           throw new CommandFailure("unavailable", "Starter unavailable. Open New project to download or check data for "+step.value);
         }
@@ -85,7 +108,7 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         const {actions,state,setTier,hibernate} = current.current;
         if (expected?.sessionId !== state?.sessionId || expected?.projectSequence !== state?.projectSequence)
           throw new CommandFailure("stale", "Project changed. Retry with the current state.");
-        if (!state && !["new","open","perf","hibernate"].includes(step.id)) throw new CommandFailure("unavailable", "Open a project first");
+        if (!state && registry.find(r => r.id === step.id)?.requiresProject) throw new CommandFailure("unavailable", "Open a project first");
         let end = i+1;
         if (step.effect === "edit") {
           while (steps[end]?.effect === "edit") end++;
@@ -106,7 +129,7 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         } else if (step.effect === "project") {
           setReceipt(inProgress(identify(result, state), i, false));
           expected = await actions.commandProject(step.id,step.value);
-          if (step.id === "new" || step.id === "open") waitingForSurface = true;
+          if (step.id === "new" || step.id === "open") awaitingSurface = true;
         } else if (step.id === "import") {
           expected = await actions.commandImport(step.value.kind, step.value.path, state!.projectSequence);
         } else if (step.id === "relink") {
@@ -120,8 +143,12 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         } else if (step.id === "select") {
           if (step.value.kind === "layer") {
             const layer = resolveNamedTarget(state!.project.cartography, step.value.target, "Layer");
-            actions.selectCartographyLayer(layer.id);
-            selectTab("map");
+            flushSync(() => {
+              actions.selectCartographyLayer(layer.id);
+              selectTab("map");
+            });
+            if (current.current.selectedLayerId !== layer.id)
+              throw new CommandFailure("stale", "Layer selection changed. Review the current layer.");
           } else {
             const object = resolveNamedTarget(state!.project.scene.objects, step.value.target, "Object");
             await actions.select([object.id]);
@@ -152,14 +179,18 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
           if (step.value && !scene.objects.some(object => object.id === scene.activeCamera && object.kind.type === "camera")) {
             throw new CommandFailure("unavailable", "Set an active scene camera first.");
           }
-          current.current.setCameraView(step.value);
+          // These barriers have no native sequence change. Commit the new
+          // owner before the next command reads React or navigates the view.
+          flushSync(() => current.current.setCameraView(step.value));
+          if (current.current.cameraView !== step.value)
+            throw new CommandFailure("busy", "Finish the active camera operation first.");
         } else if (step.id === "camera-capture") {
-          const deadline = performance.now() + (waitingForSurface ? 35_000 : 4_000);
+          const deadline = cameraDeadline();
           for (;;) {
             const capture = viewStore.capture?.(state!.sessionId, state!.projectSequence);
             if (capture) {
               expected = await capture;
-              waitingForSurface = false;
+              awaitingSurface = false;
               break;
             }
             if (performance.now() > deadline)
@@ -180,23 +211,23 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
           result.steps[i].jobId = result.jobId;
           commandTiming("queued", { requestId, jobId: result.jobId });
           result.status = "queued";
-        } else if (step.id === "tab") selectTab(step.value);
+        } else if (step.id === "tab") flushSync(() => selectTab(step.value));
         else if (step.id === "perf") {
-          if (current.current.tier !== step.value) waitingForSurface = true;
-          setTier(step.value);
+          if (current.current.tier !== step.value) awaitingSurface = true;
+          flushSync(() => setTier(step.value));
         }
         else if (step.id === "hibernate") await hibernate();
         else if (step.id === "cam") {
           if (current.current.flyMode || current.current.cameraView || current.current.recordingCameraId)
             throw new CommandFailure("unavailable", "Camera unavailable. Leave Fly, camera view or recording first.");
-          const deadline = performance.now() + (step.value.kind === "fit" || waitingForSurface ? 35_000 : 4_000);
+          const deadline = cameraDeadline(step.value.kind === "fit");
           while (!viewStore.navigate?.(step.value)) {
             if (performance.now()>deadline) throw new CommandFailure("timeout", "Camera unavailable. Wait for the scene or leave Fly and Camera view.");
             await delay();
             if (current.current.state?.sessionId !== expected?.sessionId ||
                 current.current.state?.projectSequence !== expected?.projectSequence) throw new CommandFailure("stale", "Project changed");
           }
-          waitingForSurface = false;
+          awaitingSurface = false;
         }
         if (step.effect === "project" || step.effect === "file" || step.effect === "object" ||
             step.effect === "edit" || step.effect === "history" || step.id === "camera-capture" ||
@@ -265,7 +296,13 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}
         onKeyDown={e=>{
-          if (e.nativeEvent.isComposing || composing.current || pending || !matches.length) return;
+          if (e.nativeEvent.isComposing || composing.current) {
+            // A WebView can still invoke the dialog's native Escape action or
+            // the form's implicit submit while the IME owns the keystroke.
+            if (e.key === "Escape" || e.key === "Enter") e.preventDefault();
+            return;
+          }
+          if (pending || !matches.length) return;
           if (e.key === "Enter" && index >= 0 && matches[index]) {
             e.preventDefault();
             suggest(matches[index].id);
@@ -289,20 +326,21 @@ export function CommandForge({close,selectTab}: { close(): void; selectTab(tab: 
         : displayedReceipt?.status}
       data-request-id={displayedReceipt?.requestId} data-receipt-version={displayedReceipt?.version}
       data-receipt={displayedReceipt && JSON.stringify(displayedReceipt)}>
-      {pending ? (session.awaitingReplacementDecision ? "Choose how to handle unsaved changes." : "Running…")
+      {pending ? (confirming ? displayedReceipt?.message : "Running…")
         : displayedReceipt?.message ?? "Separate commands with a semicolon. Quote paths containing spaces."}
-      {!pending && displayedReceipt && displayedReceipt.steps.length>1 && <div>{displayedReceipt.steps.map(s=>s.id+" "+s.status).join(" · ")}</div>}
-      {!pending && displayedReceipt?.steps.map(step => {
-        if (!step.jobId) return null;
+      {(!pending || confirming) && displayedReceipt && displayedReceipt.steps.length>1 &&
+        <div>{displayedReceipt.steps.map((s,i)=>(i+1)+" "+s.id+" "+s.status).join(" · ")}</div>}
+      {!pending && displayedReceipt?.steps.map((step,i) => {
+        if ((step.id !== "render" && step.id !== "cancel") || !step.jobId) return null;
         const job = session.renderJobs.find(item => item.id === step.jobId);
-        return job && <div key={job.id}>Render {job.status} · {[job.error, ...job.outputFiles ?? []].filter(Boolean).join(" · ") || job.output || "Default output folder"}</div>;
+        return <div key={i}>Render {step.jobStatus ?? step.status}{step.partial && " · Partial output"} · {[job?.error, ...step.publishedFiles ?? []].filter(Boolean).join(" · ") || step.output || "Default output folder"}</div>;
       })}
     </div>
     <div data-agent-id="command.options" id="command-options" role="listbox" aria-label="Command syntax">
       {matches.map((m,i)=><button data-agent-id={`command.match.${m.id}`} role="option" id={"option-"+m.id} key={m.id} aria-selected={i===index}
         title={[m.result, ...m.ranges.map(r => [r.name, r.min + "–" + r.max, r.unit].join(" ")),
           ...m.aliases].join(" · ")}
-        disabled={pending} tabIndex={-1} onClick={()=>suggest(m.id)}>{m.syntax}</button>)}
+        disabled={pending} tabIndex={-1} onClick={()=>suggest(m.id)}>{m.help}</button>)}
     </div>
   </dialog>;
 }

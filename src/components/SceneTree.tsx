@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import type { SceneObject } from "../bridge/types";
 import { objectKindLabel } from "../bridge/types";
@@ -37,6 +37,7 @@ function flatten(objects: SceneObject[]): Row[] {
 
 export function SceneTree() {
   const { state, actions } = useSession();
+  const [focusId, setFocusId] = useState<string>();
   const scene = state?.project.scene;
   const selection = useMemo(
     () => new Set(state?.project.selection ?? []),
@@ -45,6 +46,7 @@ export function SceneTree() {
   // Computed, not memoised: the tree is small, and a bridge is free to return
   // a snapshot whose object identity is reused. Correctness beats a micro-optimisation.
   const rows = flatten(scene?.objects ?? []);
+  const entry = (rows.find(row => row.object.id === focusId) ?? rows.find(row => selection.has(row.object.id)) ?? rows[0])?.object.id;
 
   if (!scene) return null;
 
@@ -68,9 +70,12 @@ export function SceneTree() {
             <div
               key={object.id}
               role="treeitem"
-              tabIndex={0}
               aria-level={depth + 1}
-              aria-label={object.name}
+              aria-label={object.name + ", " + objectKindLabel(object.kind)}
+              tabIndex={object.id === entry ? 0 : -1}
+              onFocus={event => {
+                if (event.target === event.currentTarget) setFocusId(object.id);
+              }}
               data-object-id={object.id}
               aria-selected={selected}
               data-agent-id={"object."+object.id}

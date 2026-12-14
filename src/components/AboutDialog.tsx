@@ -15,28 +15,31 @@ const LICENSE = "Apache-2.0 OR MIT";
 // (Copernicus data policy) and the Esri land cover (CC BY 4.0) require them;
 // USGS and USDA ask for theirs. scripts/phase-f/f02_licenses.json records how
 // each source was identified, and the release check looks for these lines.
-const DATA_CREDITS: Array<{ data: string; credit: string }> = [
+const DATA_CREDITS: Array<{ data: string; credit: string; sources?: string[] }> = [
   {
     data: "Places and railways (Mount Fuji, Luxembourg)",
     credit: "© OpenStreetMap contributors, available under the Open Database License (ODbL)",
+    sources: ["https://www.openstreetmap.org/copyright", "https://opendatacommons.org/licenses/odbl/1-0/"],
   },
   {
     data: "Terrain (Luxembourg, Switzerland)",
     credit:
       "Produced using Copernicus data and information funded by the European Union - EU-DEM layers",
+    sources: ["https://github.com/tilezen/joerd/blob/master/docs/attribution.md"],
   },
   {
     data: "Land cover (Switzerland)",
-    credit: "Esri 10 m Land Use/Land Cover by Impact Observatory, Microsoft and Esri (CC BY 4.0)",
+    credit: "Esri 10 m Annual Land Use/Land Cover by Impact Observatory, Microsoft and Esri (CC BY 4.0). Cropped and rendered in color.",
+    sources: ["https://livingatlas.arcgis.com/landcover/", "https://creativecommons.org/licenses/by/4.0/"],
   },
   {
     data: "Terrain (Mount Fuji)",
-    credit: "SRTM data courtesy of the U.S. Geological Survey",
+    credit: "SRTM data courtesy of the U.S. Geological Survey.",
   },
   {
     data: "Terrain and imagery (Bryce Canyon)",
     credit:
-      "3DEP data courtesy of the U.S. Geological Survey; NAIP imagery courtesy of the USDA Farm Service Agency",
+      "3DEP data courtesy of the U.S. Geological Survey. NAIP imagery courtesy of the USDA Farm Service Agency.",
   },
 ];
 
@@ -148,13 +151,13 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
           </tbody>
         </table>
 
-        <h3 className="about__heading">Sample data</h3>
-        <table className="about__credits" data-about-data-credits>
+        <h3 className="about__heading" id="starter-credits">Sample data</h3>
+        <table className="about__credits" data-about-data-credits aria-labelledby="starter-credits">
           <tbody>
-            {DATA_CREDITS.map(({ data, credit }) => (
+            {DATA_CREDITS.map(({ data, credit, sources }) => (
               <tr key={data}>
                 <td>{data}</td>
-                <td>{credit}</td>
+                <td>{credit}{sources?.map(source => <span className="about__source" key={source}>{source}</span>)}</td>
               </tr>
             ))}
           </tbody>

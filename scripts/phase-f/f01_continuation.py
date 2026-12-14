@@ -489,16 +489,27 @@ def extend(register, history, run, phase_b, *, compatibility=False, parity=False
                 or re.fullmatch(r"E01/lanes/[^/]+/D04/boundaries-[^/]+\.json", relative)
             ):
                 record("E01", "continuation", relative, "Recorded gate or test execution")
-        for name, digest in summary["upstream"]["files"].items():
-            register["rows"]["E01"]["evidence"].append(
-                dict(
-                    root="phase-e",
-                    path=name,
-                    sha256=digest,
-                    candidate="phase-e-current",
-                    claim="Retained upstream execution for the identical wheel",
-                )
+        upstream = summary["upstream"]
+        if upstream["reusedForIdenticalEngine"]:
+            evidence_root = "phase-e"
+            evidence_candidate = "phase-e-current"
+            claim = "Retained upstream execution for the identical wheel"
+        else:
+            evidence_root = upstream["evidenceRoot"]
+            evidence_candidate = upstream["evidenceCandidate"]
+            require(
+                upstream == load(run / "E01/upstream-verified.json")
+                and evidence_candidate == current,
+                "Fresh upstream evidence is stale or belongs to a different candidate",
             )
+            claim = "Fresh final3 upstream execution and independently verified receipts"
+        for name, digest in upstream["files"].items():
+            if not any(item["root"] == evidence_root and item["path"] == name
+                       and item["candidate"] == evidence_candidate and item["sha256"] == digest
+                       for item in register["rows"]["E01"]["evidence"]):
+                register["rows"]["E01"]["evidence"].append(
+                    dict(root=evidence_root, path=name, sha256=digest, candidate=evidence_candidate, claim=claim)
+                )
         qualification = load(run / "E01/inputs/qualification.json")
         require(
             qualification["candidate"] == candidate

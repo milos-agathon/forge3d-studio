@@ -103,3 +103,27 @@ test("reusing opaque scratch preserves colour and depth across mixed frames", ()
   }
   assert.equal(scratch.vertices.length,3);
 });
+
+test("Float64 winners distinguish sub-Float32 depth and elevation in either submission order", () => {
+  const at = (z,id) => {
+    const face = triangle([-1,-1,z, 1,-1,z, 0,1,z],id === "near" ? [0,1,0,1] : [1,0,0,1]);
+    face.objectId=id;
+    face.geometry.elevations=[4000+z,4000+z,4000+z];
+    return face;
+  };
+  const near=at(1e-8,"near"), far=at(0,"far");
+  assert.equal(Math.fround(1/5),Math.fround(1/(5-1e-8)));
+  const pixel=50*120+60;
+  for (const surfaces of [[near,far],[far,near]]) {
+    const depth = new Float64Array(amount), image=buffer();
+    const picks = {owners:new Uint32Array(amount),inverseDepth:new Float64Array(amount), elevation:new Float64Array(amount)};
+    drawCompatibilityFrame(image,depth,camera,surfaces,lighting,undefined,picks);
+    assert.equal(surfaces[picks.owners[pixel]-1].objectId,"near");
+    assert.equal(image.data[pixel*4],0);
+    assert.ok(Math.abs(depth[pixel]-1/(5-1e-8)) < Number.EPSILON);
+    assert.equal(picks.inverseDepth[pixel],depth[pixel]);
+    assert.ok(Math.abs(picks.elevation[pixel]-(4000+1e-8)) < 1e-11);
+    drawCompatibilityFrame(image,depth,camera,[],lighting,undefined,picks);
+    assert.deepEqual([depth[pixel],picks.owners[pixel],picks.elevation[pixel],picks.inverseDepth[pixel]],[0,0,0,0]);
+  }
+});

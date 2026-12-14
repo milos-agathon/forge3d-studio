@@ -5,8 +5,7 @@
  *   npm test   (node --experimental-strip-types)
  *
  * The shell owns the IPC; these tests pin what the queue promises: FIFO order,
- * one running job, honest progress, and a cancel rule that cannot abandon a
- * still already inside the renderer.
+ * one running job, honest progress, and cancellation scoped to one job.
  */
 import {
   StillAdmissions,

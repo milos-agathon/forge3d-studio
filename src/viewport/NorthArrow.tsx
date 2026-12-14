@@ -1,18 +1,6 @@
-import * as THREE from "three";
-
+import { headingAndTilt } from "./cameraNavigation";
+export { headingAndTilt } from "./cameraNavigation";
 type Quaternion = [number, number, number, number];
-
-/** Camera heading (compass bearing, 0 = north, clockwise) and tilt below the
- *  horizon, in degrees. The viewport's terrain has north on -Z (row 0 of the
- *  DEM is the far edge) and east on +X. */
-export function headingAndTilt(quaternion: Quaternion): { bearing: number; tilt: number } {
-  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(
-    new THREE.Quaternion(quaternion[0], quaternion[1], quaternion[2], quaternion[3]),
-  );
-  const bearing = (THREE.MathUtils.radToDeg(Math.atan2(forward.x, -forward.z)) + 360) % 360;
-  const tilt = THREE.MathUtils.radToDeg(Math.asin(Math.max(-1, Math.min(1, -forward.y))));
-  return { bearing, tilt };
-}
 
 /**
  * Field Instrument compass: replaces the modelling XYZ gizmo on terrain
@@ -38,8 +26,7 @@ export function NorthArrow({
     ? "Turning to north is unavailable in fly mode and camera view"
     : "Turn the view to face north";
   return (
-    <button
-      data-agent-id="viewport.north"
+    <button data-agent-id="viewport.north"
       type="button"
       className="north-arrow"
       onClick={onNorth}

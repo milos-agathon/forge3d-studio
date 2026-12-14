@@ -42,6 +42,10 @@ export function NewProjectDialog() {
         {starterTransfer?.pending && <button type="button" className="button" data-agent-id="starter.cancel.dialog"
           disabled={starterTransfer.cancelling} onClick={() => void cancelStarterDownload()}>Cancel download</button>}
 
+        {starterTransfer?.pending && (
+          <button type="button" className="button" data-agent-id="starter.cancel.dialog"
+            onClick={() => void cancelStarterDownload()}>Cancel download</button>
+        )}
         <div className="preset-grid">
           {presets.map((preset) => (
             <button
@@ -62,7 +66,9 @@ export function NewProjectDialog() {
                   : ""}
               </span>
               {!preset.available && (
-                <span className="preset__meta">{downloadLabel(preset, starterTransfer) || preset.reason || "Data unavailable"}</span>
+                <span className="preset__meta">
+                  {[downloadLabel(preset, starterTransfer), preset.reason].filter(Boolean).join(" · ") || "Data unavailable"}
+                </span>
               )}
             </button>
           ))}

@@ -14,6 +14,7 @@ static TRANSFER: Mutex<Option<Arc<Transfer>>> = Mutex::new(None);
 #[derive(Default)]
 struct Active {
     cancelled: bool,
+    finished: bool,
     child: Option<Child>,
 }
 
@@ -52,6 +53,11 @@ impl Download {
         }
         Ok(guard)
     }
+
+    fn finish(&self) -> Result<(), String> {
+        self.permit()?.finished = true;
+        Ok(())
+    }
 }
 
 impl Drop for Download {
@@ -83,6 +89,9 @@ pub fn cancel_starter_download(request_id: String) -> Result<bool, String> {
         .active
         .lock()
         .map_err(|_| "Starter worker unavailable")?;
+    if guard.finished || guard.cancelled {
+        return Ok(false);
+    }
     guard.cancelled = true;
     // Interrupt a blocked pipe read even when the network has stopped sending.
     // The owning worker still waits for exit and removes only its private part.
@@ -421,7 +430,7 @@ fn download(id: &str, job: &Download) -> Result<(), String> {
     for asset in missing(recipe)? {
         install_controlled(root, asset, Some(job), |file| transfer(asset, file, job))?;
     }
-    Ok(())
+    job.finish()
 }
 
 #[tauri::command]
@@ -456,6 +465,8 @@ mod tests {
             Ok(())
         });
         assert!(result.unwrap_err().contains("cancelled"));
+        assert!(first.finish().is_err());
+        assert!(!cancel_starter_download("first".to_owned()).unwrap());
         assert!(!file.exists());
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 0);
         drop(first);
@@ -466,6 +477,8 @@ mod tests {
         })
         .unwrap();
         assert!(valid(&file, asset));
+        second.finish().unwrap();
+        assert!(!cancel_starter_download("second".to_owned()).unwrap());
         drop(second);
         assert!(!cancel_starter_download("second".to_owned()).unwrap());
         fs::remove_dir_all(fixture).unwrap();
