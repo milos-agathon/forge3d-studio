@@ -3,35 +3,13 @@ use studio_core::{Command, Editor, Project, Session};
 #[path = "../../../crates/studio-core/tests/performance.rs"]
 mod performance;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
-struct Count;
-static BYTES: AtomicUsize = AtomicUsize::new(0);
-unsafe impl GlobalAlloc for Count {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc(layout);
-        if !ptr.is_null() {
-            BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        ptr
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-        System.dealloc(ptr, layout);
-    }
-}
-#[global_allocator]
-static ALLOC: Count = Count;
-
 #[test]
 fn clone_largest_fixture() {
     // The build script copies the existing large_project constructor verbatim.
     let p = fixture::large_project(10_000, 2_000, 200);
     p.validate().unwrap();
     let start = std::time::Instant::now();
-    let before = BYTES.load(Ordering::Relaxed);
-    let copy = p.clone();
-    let bytes = BYTES.load(Ordering::Relaxed) - before;
+    let (copy, bytes) = performance::measure_clone_bytes(|| p.clone());
     let micros = start.elapsed().as_micros();
     assert_eq!(copy, p);
     assert!(bytes > 0);

@@ -42,6 +42,13 @@ unsafe impl GlobalAlloc for TestHeap {
 #[global_allocator]
 static HEAP: TestHeap = TestHeap;
 
+pub(crate) fn measure_clone_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    CLONE_BYTES.set(Some(0));
+    let value = f();
+    let bytes = CLONE_BYTES.replace(None).unwrap();
+    (value, bytes)
+}
+
 use studio_core::project::{Project, UNTITLED};
 use studio_core::scene::{MeshObject, ObjectKind, Primitive, SceneObject};
 use studio_core::timeline::{self, Channel, ChannelKeys, Interpolation, Keyframe, ObjectTrack};
@@ -177,11 +184,9 @@ fn large_transaction_clone_time_and_allocation() {
     let project = large_project(10_000, 2_000, 200);
     project.validate().unwrap();
     for sample in 0..15 {
-        CLONE_BYTES.set(Some(0));
         let start = Instant::now();
-        let copy = project.clone();
+        let (copy, bytes) = measure_clone_bytes(|| project.clone());
         let elapsed = start.elapsed().as_micros();
-        let bytes = CLONE_BYTES.replace(None).unwrap();
         assert!(bytes > 0);
         assert_eq!(copy, project);
         eprintln!(
