@@ -128,6 +128,22 @@ class HelperRightsTests(unittest.TestCase):
                                               {PLUGIN: {"sha256": sha(b"any file")}}, "")
         self.assertFalse(records[0]["passed"])
 
+    def test_land_cover_attribution_records_the_modification(self):
+        repo = Path(__file__).resolve().parents[2]
+        member = "assets/tif/switzerland_land_cover.tif"
+        disclosure = "Cropped and rendered in color."
+        displayed = (repo / "src/components/AboutDialog.tsx").read_text(encoding="utf-8")
+        self.assertIn(disclosure, displayed)
+        for inventory in (self.register, load(repo / "scripts/rev3/data-rights.json")):
+            item = inventory["starterData"][member]
+            payload = {member: {"sha256": item["sha256"]}}
+            self.assertIn("Impact Observatory, Microsoft and Esri", item["attribution"])
+            self.assertIn(disclosure, item["attribution"])
+            allowed = set(inventory["permitted"])
+            self.assertTrue(licenses.data_and_binaries(inventory, allowed, payload, displayed)[0]["passed"])
+            missing = displayed.replace(disclosure, "")
+            self.assertFalse(licenses.data_and_binaries(inventory, allowed, payload, missing)[0]["passed"])
+
     def test_notice_is_saved_and_checked_by_digest(self):
         with tempfile.TemporaryDirectory() as folder:
             dest = Path(folder)

@@ -278,7 +278,7 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
       });
     }
   }
-  return { project, bytes: depth.byteLength, light(x, y, z) {
+  return { bytes: depth.byteLength, project, light(x, y, z) {
     const tx = Math.floor(x), ty = Math.floor(y);
     if (tx < 0 || ty < 0 || tx + 1 >= size || ty + 1 >= size) return 1;
     const index = ty * size + tx;
@@ -291,19 +291,49 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
 
 // Opaque triangles finish synchronously. Blended draws retain their vertices
 // until depth sorting and must never share this scratch space.
+export const scratchVertexLimit = 65536;
+export const vertexBytes = 9 * Float64Array.BYTES_PER_ELEMENT;
 export function rasterScratch() {
-  return { world: [] as Point[], vertices: [] as Vertex[] };
+  const world: Point[] = [], vertices: Vertex[] = [];
+  let coordinates = new Float64Array();
+  function resize(count: number) {
+    coordinates = new Float64Array(count * 9);
+    world.length = vertices.length = 0;
+    // Exactly three contiguous doubles per vector. The tuple view lets the
+    // clipper use the same operations on transient interpolated vertices.
+    const point = (at: number) => coordinates.subarray(at, at + 3) as unknown as Point;
+    for (let i=0; i<count; i++) {
+      world.push(point(i*9));
+      vertices.push({position:point(i*9 + 3), shadow:point(i*9 + 6), u:0, v:0, r:1, g:1, b:1, a:1, elevation:0});
+    }
+  }
+  return {
+    world, vertices,
+    get bytes() { return coordinates.byteLength; },
+    prepare(count: number) { if (count > vertices.length) resize(count); },
+    trim(count: number) { if (!count || vertices.length > 4*count) resize(0); },
+  };
 }
 
-export function trimRasterScratch(scratch: ReturnType<typeof rasterScratch>, count = 0) {
-  scratch.world.length = Math.min(scratch.world.length, count);
-  scratch.vertices.length = Math.min(scratch.vertices.length, count);
+export interface RasterTiming {
+  clip?: number;
+  callbacks?: number;
+  sort?: number;
+  transparent?: number;
+  records?: number;
+  clearMs?: number;
+  backdropMs?: number;
+  verticesMs?: number;
+  rasterMs?: number;
+  sortMs?: number;
+  blendMs?: number;
+  blendedTriangles?: number;
 }
 
 export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, camera: ViewportCamera,
   surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer,
-  scratch = rasterScratch(), costs?: Record<string, number>) {
-  const start = costs ? performance.now() : 0;
+  scratch = rasterScratch(), timing?: RasterTiming) {
+  const started = timing ? performance.now() : 0;
   const { width, height, data } = image;
   const projection = compatibilityProjection(camera, width, height);
   depth.fill(0);
@@ -312,7 +342,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
   picks?.elevation.fill(0);
   const background = lighting.solid ? 0xff13110e : 0xff1b1814;
   new Uint32Array(data.buffer, data.byteOffset, width * height).fill(background);
-  const cleared = costs ? performance.now() : 0;
+  const cleared = timing ? performance.now() : 0;
   if (!lighting.solid && lighting.backdrop && lighting.backdropIntensity > 0) {
     const sky = lighting.backdrop;
     const { forward, up, right, focal } = projection;
@@ -334,11 +364,11 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
     }
   }
 
-  const backdrop = costs ? performance.now() : 0;
+  const backdrop = timing ? performance.now() : 0;
   let verticesMs = 0;
   const translucent: { depth: number; draw(): void }[] = [];
   for (const [surfaceIndex, surface] of surfaces.entries()) {
-    const vertexStart = costs ? performance.now() : 0;
+    const vertexStart = timing ? performance.now() : 0;
     const { geometry, material, mirrored } = surface;
     const { positions, indices, uv, colours, topology, elevations } = geometry;
     const record = surface.objectId ? picks : undefined;
@@ -348,15 +378,15 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
     const alpha = lighting.solid && material.alpha === "blend" ? "opaque" : material.alpha;
     const shadows = !material.unlit && (lighting.sunShadows || surface.terrain) ? shadowMap : undefined;
     const n = positions.length / 3;
-    const { world, vertices } = alpha === "blend" || n > 65536 ? rasterScratch() : scratch;
+    const storage = alpha === "blend" || n > scratchVertexLimit ? rasterScratch() : scratch;
+    storage.prepare(n);
+    const { world, vertices } = storage;
     for (let index = 0; index < n; index++) {
-      const point = world[index] ??= [0,0,0];
+      const point = world[index];
       point[0] = positions[index*3];
       point[1] = positions[index*3+1];
       point[2] = positions[index*3+2];
-      const v = vertices[index] ??= {
-        position:[0,0,0], shadow:[0,0,0], u:0, v:0, r:1, g:1, b:1, a:1, elevation:0,
-      };
+      const v = vertices[index];
       projection.view(point,v.position);
       if (shadows) shadows.project(point,v.shadow);
       else v.shadow.fill(0);
@@ -368,7 +398,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
       v.a = modulated ? colours[index*4+3] : 1;
       v.elevation = elevations?.[index] ?? 0;
     }
-    if (costs) verticesMs += performance.now() - vertexStart;
+    if (timing) verticesMs += performance.now() - vertexStart;
     const count = indices?.length ?? n;
     const exposure = material.unlit ? 1 : lighting.exposure;
 
@@ -407,7 +437,9 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
 
     for (let index = 0; index + 2 < count; index += 3) {
       const ia = indices?.[index] ?? index, ib = indices?.[index + 1] ?? index + 1, ic = indices?.[index + 2] ?? index + 2;
+      const beforeClip = timing ? performance.now() : 0;
       const polygon = clipDepth(clipDepth([vertices[ia], vertices[ib], vertices[ic]], camera.near, 1), camera.far, -1);
+      if (timing) timing.clip = (timing.clip ?? 0) + performance.now() - beforeClip;
       if (polygon.length < 3) continue;
       let normal = normalise(cross(subtract(world[ib], world[ia]), subtract(world[ic], world[ia])));
       if (mirrored) normal = [-normal[0], -normal[1], -normal[2]];
@@ -466,18 +498,28 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
           if (alpha !== "blend") depth[pixel] = inverseDepth;
         });
         if (alpha === "blend") translucent.push({ depth: a.position[2] + b.position[2] + c.position[2], draw });
-        else draw();
+        else if (timing) {
+          const beforeDraw = performance.now();
+          draw();
+          timing.callbacks = (timing.callbacks ?? 0) + performance.now() - beforeDraw;
+        } else draw();
       }
     }
   }
-  const opaque = costs ? performance.now() : 0;
+  const beforeSort = timing ? performance.now() : 0;
   translucent.sort((a, b) => b.depth - a.depth);
-  const sorted = costs ? performance.now() : 0;
+  const afterSort = timing ? performance.now() : 0;
   for (const { draw } of translucent) draw();
-  if (costs) Object.assign(costs, {
-    clearMs: cleared - start, backdropMs: backdrop - cleared, verticesMs,
-    rasterMs: Math.max(0, opaque - backdrop - verticesMs), sortMs: sorted - opaque,
-    blendMs: performance.now() - sorted, blendedTriangles: translucent.length,
-  });
+  if (timing) {
+    const blended = performance.now() - afterSort;
+    timing.records = (timing.records ?? 0) + translucent.length;
+    timing.sort = (timing.sort ?? 0) + afterSort - beforeSort;
+    timing.transparent = (timing.transparent ?? 0) + blended;
+    Object.assign(timing, {
+      clearMs: cleared - started, backdropMs: backdrop - cleared, verticesMs,
+      rasterMs: Math.max(0, beforeSort - backdrop - verticesMs), sortMs: afterSort - beforeSort,
+      blendMs: blended, blendedTriangles: translucent.length,
+    });
+  }
   return projection;
 }

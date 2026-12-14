@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
+MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 
 CACHED_WEBVIEW2_EXE = (
     MAIN_REPO
@@ -231,6 +233,25 @@ def run_negative_fault_injections(pkg_out: Path, tested_frontend: Path, out_dir:
     return faults
 
 
+def missing_engine_guidance_ok(row: dict[str, Any]) -> bool:
+    """Reject generic or stale advice even on a software-only Windows guest."""
+    from e01_matrix import EXPECTED_WHEELS
+
+    wheel, digest = EXPECTED_WHEELS["c07-candidate"]
+    for key in ("output", "remediation"):
+        text = row.get(key)
+        if not isinstance(text, str) or wheel.name not in text:
+            return False
+        if not re.search(rf"SHA-256\s+{digest}\b", text):
+            return False
+        if not all(re.search(rf"\b{name}\b", text) for name in ("FORGE3D_STUDIO_PYTHON", "FORGE3D_VERIFY_WHEEL")):
+            return False
+        if re.search(r"\bpip\s+install\s+forge3d\b", text, re.IGNORECASE):
+            return False
+    return (row.get("exitCode") == row.get("jsonExitCode") == 1
+            and row.get("readiness") == "missing" and row.get("available") is False)
+
+
 def verify_extracted_engine_checks(
     extracted_shell: Path, variant: str, out_dir: Path, *,
     python: Path | None = None, wheel_root: Path | None = None, require_hardware: bool = True,
@@ -311,14 +332,27 @@ def verify_extracted_engine_checks(
             cwd=neutral_cwd, env=env_absent,
             log_path=log, timeout=120,
         )
-        guidance_text = log.read_text(encoding="utf-8")
-        checks["absent-engine"] = {
+        guidance_text = log.read_text(encoding="utf-8").split("\n--- STDERR ---\n", 1)[0]
+        json_log = out_dir / f"engine-{variant.lower()}-absent-json.log"
+        structured = e01_matrix.run_cmd(
+            [str(extracted_shell), "--engine-check", "--json"], cwd=neutral_cwd, env=env_absent,
+            log_path=json_log, timeout=120,
+        )
+        response = json.loads(json_log.read_text(encoding="utf-8").split("\n--- STDERR ---\n", 1)[0])
+        engine = response["engine"]
+        missing = {
             "exitCode": check["exitCode"],
             "log": check["log"],
-            "hasGuidance": ("venv" in guidance_text.lower() or "python" in guidance_text.lower()),
-            "output": guidance_text.strip()[:500],
-            "passed": check["exitCode"] == 1 and ("python" in guidance_text.lower()),
+            "jsonExitCode": structured["exitCode"],
+            "jsonLog": structured["log"],
+            "readiness": engine.get("readiness"),
+            "available": engine.get("available"),
+            "remediation": engine.get("remediation"),
+            "output": guidance_text.partition("remedies:")[2].strip(),
         }
+        missing["hasGuidance"] = missing_engine_guidance_ok(missing)
+        missing["passed"] = missing["hasGuidance"] and response["exitCode"] == structured["exitCode"]
+        checks["absent-engine"] = missing
     finally:
         shutil.rmtree(lanes_root, ignore_errors=True)
 
@@ -326,10 +360,18 @@ def verify_extracted_engine_checks(
     return checks
 
 
+def package_path(path: Path) -> Path:
+    """Preserve checkout-relative frontend keys when a package is on a linked volume."""
+    absolute = Path(os.path.abspath(path))
+    if not absolute.samefile(path.resolve(strict=True)):
+        raise ValueError(f"Package alias changes the selected directory: {path}")
+    return absolute
+
+
 def run_e02(out_dir: Path, *, existing_pkg_dir: Path | None = None,
             tested_frontend: Path | None = None) -> dict[str, Any]:
     out_dir = out_dir.resolve()
-    existing_pkg_dir = existing_pkg_dir.resolve() if existing_pkg_dir else None
+    existing_pkg_dir = package_path(existing_pkg_dir) if existing_pkg_dir else None
     out_dir.mkdir(parents=True, exist_ok=True)
     node_exe = shutil.which("node.exe") or shutil.which("node") or "node"
     npm_exe = shutil.which("npm.cmd") or shutil.which("npm") or "npm"

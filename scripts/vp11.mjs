@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import { openFixture, releaseCursor } from "./phase-f/vp11_release.mjs";
+import { openFixture, releaseCursor } from "./rev3/vp11_release.mjs";
 import { sha256 } from "./vp03/identity.mjs";
 import { createFixture, CUBE_ID, FIELD_REVISION, TERRAIN_ID, verifyProvenance } from "./vp01/fixture.mjs";
 import { fixtures } from "./vp04/fixtures.mjs";
@@ -354,6 +354,12 @@ async function replay(cdp, field, entry) {
         const count=await ev("hoverSamples.length");
         await ev(`Object.assign(document.querySelector(".viewport").style,{boxSizing:"content-box",flex:"none",width:"${width}px",height:"${height}px"})`);
         if (!observations.length) {
+          // The first size can trigger a real buffer resize. Its presentation
+          // can land between setting the pose and getting the pose submission.
+          // Wait for that size before using a new sequence as a pose barrier.
+          // The next two CSS-only transitions still have to reuse this frame.
+          await wait(`${S}?.width===Math.floor(Math.round(${width})*devicePixelRatio) &&
+            ${S}?.height===Math.floor(Math.round(${height})*devicePixelRatio)`);
           await pose(eye,aim);
           await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",x,y,pointerType:"pen"});
         }
@@ -476,6 +482,26 @@ async function replay(cdp, field, entry) {
     assert.deepEqual(report.selection.uuid,[CUBE_ID]);
     assert.deepEqual(report.selection.calls,[[CUBE_ID]]);
     assert.deepEqual(report.selection.pixel,[398,346]);
+    // A real pointer-up can leave a trailing hover callback in the browser's
+    // timer queue. Exercise it with the real clock, then leave the viewport
+    // before installing the deterministic clock for the next independent case.
+    const realPoint = [pixel[0]+3, pixel[1]+4];
+    const countBefore = await ev("hoverSamples.length");
+    const timingBefore = await ev(`({
+      at:performance.now(),input:window.hoverInput,last:hoverSamples.at(-1),
+      selection:${D}.lastPick?.hit?.id,submitted:${S}?.sequence,
+      present:performance.getEntriesByName("forge3d:display:present").at(-1)?.detail?.sequence
+    })`);
+    await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",x:realPoint[0],y:realPoint[1]});
+    await wait(`hoverSamples.length>${countBefore} && hoverSamples.at(-1).client.every((x,i)=>Math.abs(x-${json(realPoint)}[i])<0.0001)`);
+    const settled = await ev("({sample:hoverSamples.at(-1),input:window.hoverInput})");
+    assert.ok(settled.input.trusted);
+    assert.deepEqual(settled.sample.client,realPoint);
+    await ev('document.querySelector(".viewport").addEventListener("pointerleave",e=>{window.vp11Exited=e.isTrusted;},{once:true})');
+    await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",x:8,y:8});
+    await wait("window.vp11Exited===true");
+    await wait(`(${dd})==="—" || (${dd})===null`);
+    report.timingBoundary={before:timingBefore,settled,leave:await ev("window.vp11Exited"),cleared:await ev(dd)};
     await checkTiming({cdp,ev,wait,raf,report,file:projects.relief.path,pixel,toggle});
     await open("identity");
     report.stationaryWheel = {webgpu: await checkWheel(cdp,until,true)};

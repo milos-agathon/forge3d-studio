@@ -41,6 +41,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
+# A directly launched service must have the same BLAS budget as an embedded
+# one. Do not change the process environment when imported as a library.
+if __name__ == "__main__":
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
 import numpy as np
 
 # The graticule's coordinate labels: the engine's label plan takes the size,
@@ -491,6 +496,32 @@ def _validate_aov_plane(channel: str, array: Any, height: int, width: int) -> tu
         "max": float(floats.max()) if floats.size else 0.0,
     }
     return floats, meta
+
+
+def _write_output_set(images: Mapping[Path, bytes]) -> list[str]:
+    """Reserve every name in the shell's private stage before writing pixels."""
+    owned: dict[Path, os.stat_result] = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            files = {}
+            for path in images:
+                file = stack.enter_context(path.open("xb"))
+                owned[path] = os.fstat(file.fileno())
+                files[path] = file
+            for path, data in images.items():
+                if files[path].write(data) != len(data):
+                    raise OSError(f"Incomplete write to {path}")
+        return [str(path) for path in images]
+    except BaseException:
+        for path, identity in owned.items():
+            try:
+                if os.path.samestat(path.lstat(), identity):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                warn(f"Cannot clean staged file {path}: {error}")
+        raise
 
 
 def _encode_aov_plane_png(channel: str, plane: np.ndarray, *, rolled: Optional[RolledFrame] = None) -> bytes:
@@ -2227,6 +2258,7 @@ class StudioRenderer:
                             mesh_report=mesh_report,
                         )
                     Path(output).parent.mkdir(parents=True, exist_ok=True)
+                    images: dict[Path, bytes] = {}
                     if want_aov:
                         # Write validated AOV planes before beauty so a failed write never
                         # leaves a beauty PNG that looks complete.
@@ -2234,17 +2266,13 @@ class StudioRenderer:
                         for channel, enabled in aov_flags.items():
                             if enabled:
                                 plane_path = Path(str(stem) + "_" + channel + ".png")
-                                plane_path.write_bytes(
-                                    _encode_aov_plane_png(channel, bundle.planes[channel], rolled=rolled)
-                                )
-                                produced_files.append(str(plane_path))
+                                images[plane_path] = _encode_aov_plane_png(channel, bundle.planes[channel], rolled=rolled)
                     if plate_rgb is not None:
                         stem = Path(output).with_suffix("")
                         plate_path = Path(str(stem) + "_plate.png")
-                        plate_path.write_bytes(encode_png(plate_rgb))
-                        produced_files.append(str(plate_path))
-                    Path(output).write_bytes(png)
-                    produced_files.append(str(output))
+                        images[plate_path] = encode_png(plate_rgb)
+                    images[Path(output)] = png
+                    produced_files = _write_output_set(images)
 
                 reply_payload: Dict[str, Any] = {
                     "width": width,
@@ -3772,15 +3800,15 @@ def graticule_geometry(bounds, dem_crs, interval_deg, with_labels):
         geographic = transform_bounds(
             target, "EPSG:4326", (west, south, east, north), densify=8
         )
-        # A small extent may lie entirely between grid lines. The pinned
-        # engine cannot project a zero-row array. Ask its geographic grid
-        # generator first only when neither axis spans a full interval.
+        # A small tile may fall entirely between ticks. The pinned engine
+        # cannot project an empty coordinate array. Let its own geographic
+        # generator decide this case and propagate invalid input normally.
         interval = float(interval_deg)
         if max(geographic[2] - geographic[0], geographic[3] - geographic[1]) < interval:
-            unprojected = generate_graticule(
+            ticks = generate_graticule(
                 geographic, interval_deg=interval, target_crs="EPSG:4326", include_labels=False
             )
-            if not unprojected["features"]:
+            if not ticks["features"]:
                 return [], []
     grid = generate_graticule(
         geographic,

@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 
 import { useSession } from "../state/session-context";
 import { Timeline } from "./Timeline";
@@ -94,6 +94,8 @@ export const TABS: {
 export function SettingsSidebar({ shown, select }: { shown: PropsTab; select(tab: PropsTab): void }) {
   const { state } = useSession();
   const active = TABS.find(entry => entry.id === shown)!;
+  const [helpTab, setHelpTab] = useState<PropsTab | null>(null);
+  const help = helpTab === shown;
   const rail = useRef<HTMLDivElement>(null);
   return (
     <div className="props">
@@ -134,12 +136,24 @@ export function SettingsSidebar({ shown, select }: { shown: PropsTab; select(tab
         ))}
       </div>
 
-      <div className="props__panel" id="props-panel" role="tabpanel" aria-labelledby={"props-tab-"+shown}>
+      <div data-agent-id={"panel." + shown} className="props__panel" id="props-panel" role="tabpanel" aria-labelledby={"props-tab-"+shown}>
         <header className="props__header">
           <h2>{active.label}</h2>
+          <button type="button" className="text-button props__help" data-agent-id={"help." + shown}
+            aria-label={"Help for " + active.label} aria-controls="panel-help" aria-describedby="panel-help"
+            aria-expanded={help} onClick={() => setHelpTab(help ? null : shown)}
+            onKeyDown={event => {
+              if (help && event.key === "Escape") { event.preventDefault(); setHelpTab(null); }
+            }}>
+            Help
+          </button>
           <span>{state ? `rev ${state.revision}` : "no project"}</span>
         </header>
-        <div className="inspector-body" key={shown}>
+        <div className={"inspector-body" + (help ? " inspector-body--help" : "")} key={shown}>
+          <p id="panel-help" className="hint hint--boxed" hidden={!help}>
+            {active.title} · Alt+{TABS.indexOf(active) + 1}. Use Tab to move between controls.
+            Enter commits a number or name. Escape cancels the edit. Help also shows this tab’s parameter hints.
+          </p>
           {!state ? (
             <p className="hint props__note">
               Open or create a project to edit its properties.

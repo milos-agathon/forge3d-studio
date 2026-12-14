@@ -1,33 +1,26 @@
 import type { SessionState } from "../bridge/types";
-import { CommandFailure, pipelineIds } from "./agentCommands.ts";
+import { CommandFailure, pipelineIds, type Step } from "./agentCommands.ts";
 
-type Outcome = "running" | "applied" | "queued" | "skipped" | "uncommitted" | "cancelled" | "failed" | "awaiting_confirmation";
+type Outcome = "running" | "applied" | "queued" | "completed" | "skipped" | "uncommitted" | "cancelled" | "failed" | "awaiting_confirmation";
 type Group = { first: number; end: number };
 type Identity = Pick<SessionState, "sessionId" | "revision" | "projectSequence">;
 export type Receipt = {
   version: 1; requestId: string; sessionId: number | null; revision: number | null; projectSequence: number | null;
   completedGroups: number; groups: Group[]; failedGroup?: Group;
   failedIndex: number | null; status: Outcome; code: string | null; message: string;
-  jobId?: string; stateVerified: boolean;
-  steps: { id: string; status: Outcome; jobId?: string; outputFiles?: string[] }[];
+  jobId?: string; publishedFiles?: string[]; stateVerified: boolean;
+  steps: {
+    id: string; status: Outcome; jobId?: string; jobStatus?: Outcome;
+    outputFiles?: string[]; publishedFiles?: string[]; partial?: boolean; output?: string;
+    errorCode?: string | null; error?: string; remediation?: string | null;
+  }[];
 };
 
-export function completedMessage(steps: readonly {id: string}[], queued: boolean): string {
-  if (steps.length !== 1) return steps.length+" steps completed"+(queued ? " · Render queued" : "");
-  if (queued) return "Render queued";
-  switch (steps[0].id) {
-    case "open": return "Project opened";
-    case "save": return "Project saved";
-    case "close": return "Project closed";
-    case "new": return "Project created";
-    case "exposure": return "Exposure updated";
-    default: return "1 step completed";
-  }
-}
+export { completedMessage } from "./agentCommands.ts";
 
-export function newReceipt(input: string): Receipt {
+export function newReceipt(input: string, requestId: string = crypto.randomUUID()): Receipt {
   return {
-    version: 1, requestId: crypto.randomUUID(), status: "applied", completedGroups: 0,
+    version: 1, requestId, status: "applied", completedGroups: 0,
     sessionId: null, revision: null, projectSequence: null, failedIndex: null, code: null,
     message: "", steps: pipelineIds(input).map(id => ({ id, status: "skipped" })), groups: [], stateVerified: false,
   };
@@ -66,12 +59,17 @@ export function recordFailure(result: Receipt, err: unknown, i: number, groupEnd
       break;
     }
   }
+  if (result.code === "rejected") {
+    if (/os error|access (is )?denied|disk full|permission denied|no space|failed to (write|read|open)|already exists|I\/O/i.test(msg)) result.code = "io";
+    else if (/busy|already pending/i.test(msg)) result.code = "busy";
+    else if (/timed? out|timeout/i.test(msg)) result.code = "timeout";
+  }
   result.status = result.code === "confirmation_required" ? "awaiting_confirmation" :
     result.code === "cancelled" ? "cancelled" : "failed";
   const offset = err instanceof CommandFailure ? err.index : undefined;
   let prefix = "";
-  for (let j = i; j < groupEnd; j++) result.steps[j].status = "uncommitted";
-  if (!synchronizing && groupEnd > i + 1 && offset === undefined) {
+  for (let j = i; j < groupEnd && result.steps[j]; j++) result.steps[j].status = "uncommitted";
+  if (!synchronizing && groupEnd > i + 1 && (offset === undefined || i + offset >= groupEnd)) {
     result.failedGroup = { first: i, end: groupEnd };
     prefix = "Steps " + (i + 1) + "–" + groupEnd + " · ";
   } else if (!synchronizing && result.steps[i + (offset ?? 0)]) {
@@ -91,4 +89,27 @@ export function verifyBarrierReply(id: string, before: Identity | null, after: I
     before?.sessionId !== after.sessionId || after.projectSequence < before.projectSequence)) {
     throw new CommandFailure("stale", "Unexpected project session or sequence. Check the current project.");
   }
+}
+
+export function startReceipt(input: string, requestId: string, state: Identity | null): Receipt {
+  const receipt = newReceipt(input, requestId);
+  return identify({ ...receipt, steps: receipt.steps.map(step => step.id === "unknown" ? { ...step, id: "invalid" } : step) }, state);
+}
+
+export function confirmationReceipt(receipt: Receipt, index: number, current: Identity | null): Receipt {
+  const next = inProgress(identify(receipt, current), index, true);
+  return { ...next, groups: [...next.groups], message: "Step " + (index + 1) + " · " + next.message };
+}
+
+export function assertBarrierState(id: Step["id"], state: Identity | null) {
+  if (id === "perf" || id === "hibernate") return;
+  if (id === "close" ? state !== null : state === null) {
+    throw new CommandFailure("stale", "Project changed. Review the current session.");
+  }
+}
+
+export function rejectReceipt(receipt: Receipt, error: unknown, index: number, end = 0, synchronizing = false): Receipt {
+  const next = { ...receipt, steps: receipt.steps.map(step => ({ ...step })), failedGroup: undefined };
+  recordFailure(next, error, index, end, synchronizing);
+  return next;
 }

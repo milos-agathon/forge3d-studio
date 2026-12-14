@@ -43,7 +43,7 @@ const assetIdentities = async scene => Promise.all(scene.project.assets.map(asyn
 const close = async () => {
   const project = await invoke(cdp, "project_state");
   if (project) await invoke(cdp, "close_project", { withSessionId: true, expectedSession: project.sessionId,
-    expectedSequence: project.projectSequence, decision: { kind: "discard" } });
+    expectedSequence: project.projectSequence, decision: { kind: "discard", target: { action: "close" } } });
 };
 const fixtureNames = ["A.studio3d", "east.tif", "west.tif", "survey.geojson"];
 const assertOfflineEmpty = async () => {
@@ -108,7 +108,7 @@ try {
         await until(cdp, "!!document.querySelector('[data-engine-remediation]')");
         const shown = await cdp.evaluate("document.querySelector('[data-engine-remediation]').textContent");
         for (const needle of ["forge3d-1.53.1-cp310-abi3-win_amd64.whl",
-          "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b",
+          "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb",
           "FORGE3D_VERIFY_WHEEL", "FORGE3D_STUDIO_PYTHON"]) {
           assert.ok(shown.includes(needle) && engine.remediation.includes(needle), needle);
         }
@@ -122,7 +122,7 @@ try {
       // appears. Wait for the verified local wheel before issuing any edits.
       const engine = await invoke(cdp, "forge3d_probe", { force:false });
       const wheelSha256 = await sha256File(engineEnv.FORGE3D_VERIFY_WHEEL);
-      assert.equal(wheelSha256,"0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b");
+      assert.equal(wheelSha256,"56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb");
       receipt.initialEngine = {readiness:engine.readiness, available:engine.available, detail:engine.detail,
         identity:engine.identity, wheelSha256};
       // This clean VM need not have a Vulkan driver. Starter geometry is exercised

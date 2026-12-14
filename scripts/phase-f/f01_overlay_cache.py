@@ -91,7 +91,7 @@ def main(out):
     out.mkdir(parents=True, exist_ok=False)
     wheel = Path(os.environ["FORGE3D_VERIFY_WHEEL"])
     wheel_sha = sha(wheel)
-    assert wheel_sha == "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b"
+    assert wheel_sha == "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb"
     site = Path(forge3d.__file__).resolve().parents[1]
     with zipfile.ZipFile(wheel) as z:
         native = {n: hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist() if n.endswith(".pyd")}

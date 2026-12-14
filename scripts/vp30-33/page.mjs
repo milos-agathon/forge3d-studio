@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { decodePng } from "../../node_modules/@forge3d/web/dist/png-decode.js";
 import { invoke, until } from "../vp01/cdp.mjs";
 import { beginWorldXDrag, instrument } from "../vp07-page.mjs";
 import { sha256 } from "../vp03/identity.mjs";
@@ -229,12 +228,18 @@ export async function fitViewport(cdp, width = 794, height = 727) {
     width: "${width}px", height: "${height}px" }); localStorage.setItem("studio.viewport.mapGrid", "0");`);
 }
 
+let decodePngPromise;
+async function loadDecodePng() {
+  decodePngPromise ??= import("../../node_modules/@forge3d/web/dist/png-decode.js").then(m => m.decodePng);
+  return decodePngPromise;
+}
+
 export async function screenshot(cdp, dir, name) {
   const rect = await cdp.evaluate('document.querySelector(".viewport").getBoundingClientRect().toJSON()');
   const bytes = await cdp.screenshot({ x: Math.ceil(rect.x + 1), y: Math.ceil(rect.y + 1),
     width: Math.floor(rect.width - 2), height: Math.floor(rect.height - 2) });
   await writeFile(join(dir, name + ".png"), bytes);
-  return { ...decodePng(bytes), origin: [Math.ceil(rect.x + 1), Math.ceil(rect.y + 1)], sha256: sha256(bytes) };
+  return { ...(await loadDecodePng())(bytes), origin: [Math.ceil(rect.x + 1), Math.ceil(rect.y + 1)], sha256: sha256(bytes) };
 }
 
 export async function canvasScreenshot(cdp, dir, name) {
@@ -244,7 +249,7 @@ export async function canvasScreenshot(cdp, dir, name) {
   })()`);
   assert.ok(png.startsWith("data:image/png;base64,"));
   const bytes = Buffer.from(png.split(",")[1], "base64");
-  const image = decodePng(bytes);
+  const image = (await loadDecodePng())(bytes);
   await writeFile(join(dir, name + ".png"), bytes);
   return { ...image, origin: [rect.x, rect.y], pixelScale: [rect.width / image.width, rect.height / image.height], sha256: sha256(bytes) };
 }

@@ -291,7 +291,8 @@ def proof_inputs():
                  if p.suffix in {".py", ".mjs", ".ps1", ".json"})
     files.extend(REPO / "scripts" / p for p in (
         "package-windows-inputs.mjs", "package-windows-nsis.mjs", "prepare-viewport-runtime.mjs",
-        "rev3/command-harness.mjs", "rev3/gpu-inventory.mjs", "viewport-desktop.mjs",
+        "rev3/command-harness.mjs", "rev3/gpu-inventory.mjs", "rev3/vp11_release.mjs",
+        "viewport-desktop.mjs",
         "vp01/cdp.mjs", "vp01/fixture.mjs", "vp01/startup.mjs", "vp03/cog.mjs",
         "vp03/desktop.mjs", "vp03/identity.mjs", "vp04/fixtures.mjs", "vp04/hover.mjs",
         "vp07-page.mjs", "vp11.mjs", "vp11-sidebar.mjs", "vp11-timing.mjs",

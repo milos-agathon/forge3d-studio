@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { PrimitiveShape, Tool } from "../bridge/types";
 import { useSession } from "../state/session-context";
@@ -29,7 +29,11 @@ const PRIMITIVES: Array<{ shape: PrimitiveShape; label: string }> = [
 ];
 
 /** Tool strip floating over the viewport: the Blender-style tool palette. */
-export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void; onFitScene?: () => void }) {
+export function ViewportToolbar({ onRender, onFitScene, children }: {
+  onRender: () => void;
+  onFitScene?: () => void;
+  children: ReactNode;
+}) {
   const {
     state,
     actions,
@@ -46,6 +50,18 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
   } = useSession();
   const [addOpen, setAddOpen] = useState(false);
   const addRef = useRef<HTMLDivElement>(null);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  useLayoutEffect(() => {
+    const viewport = toolbar.current!.parentElement!;
+    // The properties panel and recovery/queue strips can change the available
+    // space without a window resize. Keep the active tool directly reachable.
+    const measure = () => setCompact(viewport.clientWidth < 510 || viewport.clientHeight < 420);
+    const observer = new ResizeObserver(measure);
+    measure();
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!addOpen) return;
@@ -53,7 +69,11 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       if (!addRef.current?.contains(event.target as Node)) setAddOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setAddOpen(false);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setAddOpen(false);
+        addRef.current?.querySelector("button")?.focus();
+      }
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("keydown", escape);
@@ -69,7 +89,9 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
   const canChooseSpace = hasSelection && tool !== "select";
 
   return (
-    <div className="viewport-toolbar">
+    <>
+    {!compact && children}
+    <div ref={toolbar} className="viewport-toolbar">
       <div className="toolbar-group" role="group" aria-label="Transform tool">
         {TOOLS.map(({ tool: value, label, key, Icon }) => (
           <button
@@ -86,6 +108,14 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
         ))}
       </div>
 
+      {compact && <button type="button" className="tool-button tool-button--wide"
+        data-agent-id="toolbar.more" aria-label="More viewport and camera controls"
+        popoverTarget="viewport-overflow">More…</button>}
+      <div className="viewport-overflow" id="viewport-overflow" popover={compact ? "auto" : undefined}
+        onToggle={event => {
+          if (!event.currentTarget.matches(":popover-open")) setAddOpen(false);
+        }}>
+      {compact && children}
       <span className="toolbar-divider" />
 
       <div className="toolbar-segment" role="group" aria-label="Gizmo orientation">
@@ -269,6 +299,8 @@ export function ViewportToolbar({ onRender, onFitScene }: { onRender: () => void
       >
         <FlyIcon size={15} />
       </button>
+      </div>
     </div>
+    </>
   );
 }

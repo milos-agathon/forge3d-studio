@@ -87,14 +87,16 @@ export async function checkTiming({cdp,ev,wait,raf,report,file,pixel,toggle}) {
       const handle=await ev('((r)=>[r.x+r.width/2,r.y+r.height/2])(document.querySelector(".world-x-grip").getBoundingClientRect())');
       await cdp.send("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",buttons:1,x:handle[0],y:handle[1],clickCount:1});
       assert.equal(await ev('document.querySelector(".world-x-grip").hasPointerCapture(probe.pointer)'),true);
-      await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",buttons:1,x:handle[0]+8,y:handle[1]});
+      await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",button:"left",buttons:1,clickCount:1,x:handle[0]+8,y:handle[1]});
+      assert.equal(await ev('document.querySelector(".world-x-grip").hasPointerCapture(probe.pointer)'),true,"drag lost transform capture");
     }
     const pending=await ev("hoverClock.pending");
     assert.equal(pending,Number(trailing),kind+" pending before deadline");
     await ev("hoverClock.advance(39)"); assert.equal(await ev("hoverSamples.length"),1);
     await ev("hoverClock.advance(1)"); await ev(raf);
     if (kind==="capture") {
-      await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",buttons:1,x:p[0]+12,y:p[1]+4});
+      await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",button:"left",buttons:1,clickCount:1,x:p[0]+12,y:p[1]+4});
+      assert.equal(await ev('document.querySelector(".world-x-grip").hasPointerCapture(probe.pointer)'),true,"drag lost transform capture");
       await ev(raf);
     }
     const samples=await ev("hoverSamples.slice()"),text=await ev(readout);

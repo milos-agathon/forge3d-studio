@@ -55,7 +55,7 @@ function startStaticServer(rootDir) {
       const reqPath = (req.url || "/").split("?")[0];
       const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
       const filePath = path.join(rootDir, rel);
-      if (!filePath.startsWith(rootDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      if (!filePath.startsWith(rootDir + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         res.writeHead(404);
         res.end("Not found");
         return;
@@ -78,7 +78,10 @@ function launchChrome(browserExe, userDataDir) {
       [
         "--headless=new",
         "--disable-gpu",
-        "--no-sandbox",
+        "--disable-background-networking",
+        "--disable-extensions",
+        "--proxy-server=127.0.0.1:9",
+        "--remote-debugging-address=127.0.0.1",
         "--no-first-run",
         "--no-default-browser-check",
         "--window-size=1440,900",
@@ -501,9 +504,16 @@ function buildMockInitScript(scenario) {
             };
           }
           case "plugin:dialog|save":
-            return "D:\\out\\still.png";
+            return "D:/out/still.png";
           case "check_render_admission":
-            return S.admission || { admitted: true, status: "ok", requiredCapabilities: ["render.terrain_still"], missingCapabilities: [] };
+            if (S.admission) return S.admission;
+            if (args.reserve) window.__reservation = args;
+            return { admitted: true, status: "ok", engineFingerprint: S.engine.identity.fingerprint,
+              requiredCapabilities: ["render.terrain_still"], missingCapabilities: [] };
+          case "render_job_control":
+            if (args.jobId !== window.__reservation?.jobId) return false;
+            delete window.__reservation;
+            return true;
           case "render_frame":
             return S.previewFrame || {
               width: 4,
@@ -516,7 +526,12 @@ function buildMockInitScript(scenario) {
               plateComposited: false,
             };
           case "render_still":
-            if (S.stillError) throw S.stillError;
+            if (!args.jobId || args.jobId !== window.__reservation?.jobId ||
+                args.requestId !== window.__reservation.requestId) throw new Error("Missing UI fixture reservation");
+            if (S.stillError) {
+              Object.assign(S.stillError.receipt, {jobId: args.jobId, requestId: args.requestId});
+              throw S.stillError;
+            }
             return { width: 4, height: 4, ms: 20, renderPath: "plain", temporal: false, png: "${TINY_PNG_B64}", path: "D:/out/still.png", outputFiles: ["D:/out/still.png", "D:/out/still.json"] };
           default:
             return null;
@@ -828,7 +843,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+export { CdpClient, findBrowser, launchChrome, makeSessionState, startStaticServer };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

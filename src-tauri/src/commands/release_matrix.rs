@@ -54,11 +54,7 @@ fn publication_matrix_preserves_all_existing_members_and_exact_durable_prefix() 
             let root = stage.root.clone();
             populate(&stage);
             let prepared = stage.prepare_staged(&manifest, None).unwrap();
-            let paths: Vec<_> = prepared
-                .files
-                .iter()
-                .map(|(_, path)| path.clone())
-                .collect();
+            let paths: Vec<_> = prepared.iter().map(|file| file.dest.clone()).collect();
             assert_eq!(paths.last(), Some(&manifest.required[0]));
             let collision = &paths[index];
             let mut committed = 0;
@@ -70,7 +66,7 @@ fn publication_matrix_preserves_all_existing_members_and_exact_durable_prefix() 
                     assert!(stage.publish(&manifest).is_err());
                 }
                 "missing" => {
-                    let source = prepared.files[index].0.clone();
+                    let source = prepared[index].source.clone();
                     drop(prepared);
                     fs::remove_file(&source).unwrap();
                     assert!(stage.publish(&manifest).is_err());
@@ -142,7 +138,7 @@ fn validated_staging_member_cannot_be_substituted_at_the_same_name() {
     let stage = StillOutput::for_manifest(&manifest).unwrap();
     populate(&stage);
     let files = stage.prepare_staged(&manifest, None).unwrap();
-    let original = &files.files[0].0;
+    let original = &files[0].source;
     let parked = scratch.0.join("original");
     if fs::rename(original, &parked).is_ok() {
         fs::write(original, b"substitution").unwrap();

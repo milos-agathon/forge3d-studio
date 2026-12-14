@@ -9,7 +9,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src-tauri" / "src"
 import studio_render as service
 
 root = Path(os.environ["STUDIO_D_RUN"]) / "D04"
-(root / "worker.pid").write_text(str(os.getpid()), encoding="ascii")
+
+
+def publish_marker(name, value):
+    # Rust may remove the marker the instant it becomes visible on Windows.
+    temporary = root / f".{name}-{os.getpid()}.tmp"
+    temporary.write_text(str(value), encoding="ascii")
+    temporary.replace(root / name)
+
+
+publish_marker("worker.pid", os.getpid())
 
 
 def exit_on_signal():
@@ -25,7 +34,7 @@ original = service.StudioRenderer.render
 
 def render(self, request):
     if (root / "hold").exists():
-        (root / "accepted").write_text(str(request["id"]), encoding="ascii")
+        publish_marker("accepted", request["id"])
         deadline = time.monotonic() + 90
         while (root / "hold").exists():
             if time.monotonic() > deadline:

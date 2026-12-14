@@ -4,6 +4,7 @@ import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import ts from "typescript";
 import * as queue from "../../src/state/renderQueue.ts";
+import { CommandFailure } from "../../src/state/agentCommands.ts";
 import { sha256File } from "../package-windows-inputs.mjs";
 
 const output = process.argv[2];
@@ -19,20 +20,24 @@ const code = (start,end) => {
   return source.slice(pos,last);
 };
 const hooks = ts.transpileModule(
-  code("const pumpJobs =","/** Shared pre-enqueue") +
+  code("const releaseReservation =","/** Shared pre-enqueue") +
   code("const verifyAdmissionBeforeEnqueue =","/** Queue one still") +
   code("const enqueueStill =", "/**") +
   "const actions = { " + code("async commandStill(requestKey, path)","\n      },") + "\n}};",
   { compilerOptions:{ target:ts.ScriptTarget.ES2022 } }).outputText;
-const transitions = [], dispatches = [];
+const transitions = [], dispatches = [], checks = [], releases = [], failures = [];
+const reserved = new Map();
+let staleSnapshot = false, changeEngineDuringAdmission = false;
 const state = {sessionId:12,projectSequence:44,revision:35,project:{render:{width:320,height:240}}};
 const jobsRef = {current:[]}, cancelledJobs = {current:new Set()}, jobSpecs = {current:new Map()};
 const sessionIdRef = {current:12};
 const admissions = {current:new queue.StillAdmissions()};
 let pose = 17;
 const bindings = {
-  ...queue, state, jobsRef, jobSpecs, cancelledJobs, sessionIdRef, admissions,
-  queueBusy:{current:false}, useCallback:fn=>fn, fail:()=>{}, flash:()=>{},
+  ...queue, CommandFailure, state, jobsRef, jobSpecs, cancelledJobs, sessionIdRef, admissions,
+  queueBusy:{current:false}, useCallback:fn=>fn, fail:error=>failures.push(error), flash:()=>{},
+  snapshots:{projectAfterHistory:async sessionId=>sessionId===state.sessionId &&
+    {...state,projectSequence:state.projectSequence+Number(staleSnapshot)}},
   viewStore:{resolve:async()=>({pose})}, engine:{identity:{fingerprint:"tested"}},
   commitJobs:jobs => {jobsRef.current=jobs;},
   updateJob:(id, patch) => {
@@ -41,7 +46,21 @@ const bindings = {
   },
   bridge:{
     kind:"tauri",
-    checkRenderAdmission:async()=>({admitted:true,engineFingerprint:"tested"}),
+    checkRenderAdmission:async(sessionId,kind,quality,sequence,fingerprint,id,requestId,reserve)=>{
+      assert.deepEqual([sessionId,kind,quality,sequence,fingerprint,reserve],
+        [state.sessionId,"still","final",state.projectSequence,"tested",true]);
+      assert.ok(!reserved.has(id));
+      reserved.set(id,sessionId);
+      checks.push({sessionId,id,requestId});
+      return {admitted:true,engineFingerprint:changeEngineDuringAdmission?"changed":"tested"};
+    },
+    renderJobControl:async(sessionId,id,action)=>{
+      assert.equal(action,"release");
+      assert.equal(reserved.get(id),sessionId);
+      reserved.delete(id);
+      releases.push({sessionId,id});
+      return true;
+    },
     renderStill:(...args)=>new Promise((resolve,reject)=>dispatches.push({args,resolve,reject})),
   },
 };
@@ -50,6 +69,7 @@ const tick = () => new Promise(resolve=>setImmediate(resolve));
 const ids = await Promise.all(Array.from({length:64},()=>commandStill("req:0","a.png")));
 assert.equal(new Set(ids).size,1);
 assert.equal(jobsRef.current.length,1);
+assert.deepEqual(checks,[{sessionId:12,id:ids[0],requestId:"req:0"}]);
 await assert.rejects(commandStill("req:0","b.png"),/different arguments/);
 state.projectSequence++;
 await assert.rejects(commandStill("req:0","a.png"),/different arguments/);
@@ -78,6 +98,20 @@ assert.deepEqual(jobsRef.current[0].outputFiles,["a.png","a.json"]);
 assert.ok(jobsRef.current.slice(1).every(j=>!j.outputFiles?.length));
 assert.equal(dispatches.length,3);
 assert.equal(jobSpecs.current.size,0);
+assert.deepEqual(releases.map(row=>row.id),[ids[0],failed,cancelled,retired]);
+assert.equal(reserved.size,0);
+assert.deepEqual(failures.map(error=>error.message),["stale revision"]);
+
+staleSnapshot=true;
+await assert.rejects(commandStill("stale:project","stale.png"),error=>error.code==="stale"&&/project changed/.test(error.message));
+staleSnapshot=false;
+changeEngineDuringAdmission=true;
+await assert.rejects(commandStill("stale:engine","stale.png"),error=>error.code==="stale"&&/identity changed/.test(error.message));
+changeEngineDuringAdmission=false;
+assert.equal(jobsRef.current.length,4);
+assert.equal(dispatches.length,3);
+assert.deepEqual(releases.slice(-2).map(row=>row.id),checks.slice(-2).map(row=>row.id));
+assert.equal(reserved.size,0);
 
 let next = 0;
 const live = new Set();
@@ -99,4 +133,4 @@ assert.equal(admit("0",1,new queue.StillAdmissions()),259);
 await mkdir(output,{recursive:true});
 await writeFile(join(output,"admission.json"),JSON.stringify({hashes,reviewer:"Codex", concurrent:ids.length,
   admitted:new Set(ids).size, protectedAtCapacity:256, remainingLiveVerified:255, transitions,
-  dispatches:dispatches.map(item=>item.args), newSessionAndRestart:true, passed:true},null,2));
+  dispatches:dispatches.map(item=>item.args), checks, releases, reservationLeaks:reserved.size, newSessionAndRestart:true, passed:true},null,2));

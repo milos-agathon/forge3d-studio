@@ -70,7 +70,7 @@ function Install-Edition([string]$Edition) {
 }
 try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    if ($record.wheelSha256 -ne '0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b') { throw 'Unqualified C07 wheel.' }
+    if ($record.wheelSha256 -ne '56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb') { throw 'Unqualified C07 wheel.' }
     $runtime = Join-Path $base 'runtime'
     [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $stack 'PYTHON_RUNTIME.zip'),$runtime)
     $site = Join-Path $runtime 'Lib\site-packages'

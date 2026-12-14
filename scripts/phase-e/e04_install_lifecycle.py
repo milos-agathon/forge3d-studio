@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from e02_payloads import sha256_file, verify_extracted_engine_checks
+from e02_payloads import missing_engine_guidance_ok, sha256_file, verify_extracted_engine_checks
 
 SCENARIOS = ("online-standard", "blocked-standard", "offline-standard", "isolated-offline", "missing-curl", "lifecycle")
 TRANSITIONS = ("first-install", "upgrade", "standard-to-offline", "repair", "offline-to-standard", "reinstall", "rollback")
@@ -69,6 +69,8 @@ def engine_state_ok(engines: dict[str, Any], state: str) -> bool:
     row = engines.get(state, {})
     if row.get("passed") is not True:
         return False
+    if state == "absent-engine":
+        return missing_engine_guidance_ok(row)
     if row.get("judgedAs") == "no-false-readiness":
         return engines.get("guest", {}).get("softwareOnly") is True and (
             row.get("expectedReadiness") is True or not_ready(row))

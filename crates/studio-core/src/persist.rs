@@ -9,7 +9,9 @@
 //!    future build would lose fields if this build deserialized it, so it is
 //!    rejected with a message naming both versions.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,7 @@ use serde_json::Value;
 
 use crate::error::StudioError;
 use crate::project::{Project, FORMAT, SCHEMA_VERSION};
+use crate::publication::ProjectLocation;
 
 /// File extension for Studio projects (without the dot).
 pub const PROJECT_EXTENSION: &str = "studio3d";
@@ -334,10 +337,16 @@ fn resolve_assets(project: &mut Project, dir: &Path) {
 
 /// Read and validate a project file.
 pub fn load(path: &Path) -> Result<Project, StudioError> {
-    let text = fs::read_to_string(path).map_err(|source| StudioError::Read {
+    load_at_location(path).map(|(project, _)| project)
+}
+
+pub(crate) fn load_at_location(path: &Path) -> Result<(Project, ProjectLocation), StudioError> {
+    let read = |source| StudioError::Read {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let location = ProjectLocation::read(path).map_err(read)?;
+    let text = std::io::read_to_string(location.file.as_file()).map_err(read)?;
     let mut project = from_json(&text, &format!("project file {}", path.display()))?;
     let dir = path
         .parent()
@@ -345,7 +354,12 @@ pub fn load(path: &Path) -> Result<Project, StudioError> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     resolve_assets(&mut project, &dir);
-    Ok(project)
+    if !location.matches(path) {
+        return Err(StudioError::invalid(
+            "The project location changed during open",
+        ));
+    }
+    Ok((project, location))
 }
 
 /// Write `project` to `path` atomically.
@@ -354,7 +368,7 @@ pub fn load(path: &Path) -> Result<Project, StudioError> {
 /// `rename` is atomic), removed on any failure, and never left behind on
 /// success.
 pub fn save_atomic(path: &Path, project: &Project) -> Result<(), StudioError> {
-    save_with_check(path, project, false, || Ok(()))
+    save_with_check(path, project, false, || Ok(())).map(drop)
 }
 
 pub(crate) fn save_with_check(
@@ -362,26 +376,14 @@ pub(crate) fn save_with_check(
     project: &Project,
     exclusive: bool,
     check: impl FnOnce() -> Result<(), StudioError>,
-) -> Result<(), StudioError> {
-    if exclusive {
-        // The session has already checked protected source identity.
-        // Check the destination again when publishing the temporary file.
-        match path.symlink_metadata() {
-            Ok(_) => {
-                return Err(StudioError::invalid(format!(
-                    "Output already exists: {}",
-                    path.display()
-                )))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(StudioError::Write {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            }
-        }
-    } else if path.is_dir() {
+) -> Result<ProjectLocation, StudioError> {
+    use crate::publication::{check_components, destination, DirectoryGuard, StagedFile};
+    let write_error = |source| StudioError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    check_components(path).map_err(write_error)?;
+    if path.is_dir() {
         return Err(StudioError::invalid(format!(
             "{} is a directory, not a project file",
             path.display()
@@ -392,68 +394,83 @@ pub(crate) fn save_with_check(
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let guard = crate::local_output::DirectoryGuard::acquire(&parent, true, exclusive).map_err(
-        |source| StudioError::Write {
-            path: parent.clone(),
-            source,
-        },
-    )?;
-
-    let json = to_json_pretty(&relativize_assets(project, &parent))?;
-
-    let file_name = path
+    let guard = DirectoryGuard::acquire(&parent, true).map_err(write_error)?;
+    let name = path
         .file_name()
-        .ok_or_else(|| StudioError::invalid(format!("{} is not a file path", path.display())))?
-        .to_string_lossy()
-        .into_owned();
-    let tmp = parent.join(format!(".{file_name}.{}.tmp", crate::ids::new_id()));
-
-    let mut file = File::create_new(&tmp).map_err(|source| StudioError::Write {
-        path: tmp.clone(),
-        source,
-    })?;
-    let written = (|| -> std::io::Result<()> {
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
+        .ok_or_else(|| StudioError::invalid("Missing project file name"))?;
+    let target = guard.child(name);
+    let initial = destination(&target).map_err(write_error)?;
+    if exclusive && initial.is_some() {
+        return Err(StudioError::invalid(format!(
+            "Output already exists: {}",
+            path.display()
+        )));
+    }
+    guard
+        .check_publication(initial.is_none())
+        .map_err(write_error)?;
+    let json = to_json_pretty(&relativize_assets(project, &parent))?;
+    let temp_name = format!(".{}.{}.tmp", name.to_string_lossy(), crate::ids::new_id());
+    let tmp = guard.child(temp_name.as_ref());
+    let staged = StagedFile::open(&tmp, true).map_err(write_error)?;
+    let prepared = (|| {
+        staged
+            .file()
+            .write_all(json.as_bytes())
+            .map_err(write_error)?;
+        staged.file().sync_all().map_err(write_error)?;
+        check()?;
+        guard.verify().map_err(write_error)?;
+        staged.verify(&tmp).map_err(write_error)?;
+        if destination(&target).map_err(write_error)? != initial {
+            return Err(StudioError::invalid(
+                "The project destination changed during save",
+            ));
+        }
         Ok(())
     })();
-    if let Err(source) = written {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(StudioError::Write { path: tmp, source });
-    }
-
-    drop(file);
-    let checked = check();
-    // A replacement path no longer identifies our temporary file. Do not
-    // delete through it, even on an already rejected check.
-    guard.verify().map_err(|source| StudioError::Write {
-        path: parent.clone(),
-        source,
-    })?;
-    if let Err(error) = checked {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    // Link publication fails atomically if a destination appeared after preflight.
-    let publish = if exclusive {
-        let result = fs::hard_link(&tmp, path);
-        if result.is_ok() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+    let owned = staged.verify(&tmp).is_ok();
+    // Windows requires closing the deny-delete handle before MoveFileEx.
+    // Keep an independent handle for ownership checks across that handoff.
+    let identity = if owned {
+        destination(&tmp).map_err(write_error)?
     } else {
-        fs::rename(&tmp, path)
+        None
     };
-    if let Err(source) = publish {
+    drop(staged);
+    let still_owned =
+        || identity.is_some() && destination(&tmp).is_ok_and(|found| found == identity);
+    let result = prepared.and_then(|()| {
+        guard.verify().map_err(write_error)?;
+        if !still_owned() || destination(&target).map_err(write_error)? != initial {
+            return Err(StudioError::invalid(
+                "A project file changed before publication",
+            ));
+        }
+        // Carry the staged identity into the live editor. Never grant a new
+        // overwrite capability by reopening the name after publication.
+        let published = ProjectLocation::staged(
+            path,
+            same_file::Handle::from_path(&tmp).map_err(write_error)?,
+        )
+        .map_err(write_error)?;
+        if Some(&published.file) != identity.as_ref() {
+            return Err(StudioError::invalid("The prepared project file changed"));
+        }
+        if initial.is_none() {
+            // A new name never grants permission to replace a competing writer.
+            fs::hard_link(&tmp, &target).map_err(write_error)?;
+        } else {
+            fs::rename(&tmp, &target).map_err(write_error)?;
+        }
+        Ok(published)
+    });
+    if still_owned() {
         let _ = fs::remove_file(&tmp);
-        return Err(StudioError::Write {
-            path: path.to_path_buf(),
-            source,
-        });
     }
+    let location = result?;
 
-    // Persist the rename itself where the platform supports it. Best effort:
+    // Persist the rename itself where supported. This is best effort since
     // the data file is already durable, and a failure here is not worth
     // failing the save the user just performed.
     #[cfg(unix)]
@@ -463,13 +480,90 @@ pub(crate) fn save_with_check(
         }
     }
 
-    Ok(())
+    Ok(location)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::project::UNTITLED;
+
+    #[test]
+    fn publication_resists_parent_replacement_and_never_unlinks_a_foreign_temporary() {
+        for exclusive in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join("authorized");
+            let moved = dir.path().join("previous");
+            let path = parent.join("scene.studio3d");
+            fs::create_dir(&parent).unwrap();
+            let mut foreign = None;
+            let result = save_with_check(&path, &Project::new("safe"), exclusive, || {
+                let name = fs::read_dir(&parent)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name();
+                if fs::rename(&parent, &moved).is_ok() {
+                    fs::create_dir(&parent).unwrap();
+                    let planted = parent.join(name);
+                    fs::write(&planted, b"foreign").unwrap();
+                    foreign = Some(planted);
+                }
+                Ok(())
+            });
+            if let Some(planted) = foreign {
+                assert!(result.is_err(), "published in a replacement directory");
+                assert!(!path.exists());
+                assert_eq!(fs::read(planted).unwrap(), b"foreign");
+                assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(load(&path).unwrap().name, "safe");
+                assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn publication_rechecks_existing_destination_and_owned_temp_at_commit() {
+        for replace_target in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scene.studio3d");
+            fs::write(&path, b"previous").unwrap();
+            let mut foreign = None;
+            let result = save_with_check(&path, &Project::new("new"), false, || {
+                let candidate = if replace_target {
+                    path.clone()
+                } else {
+                    fs::read_dir(dir.path())
+                        .unwrap()
+                        .flatten()
+                        .map(|f| f.path())
+                        .find(|f| f.extension().is_some_and(|ext| ext == "tmp"))
+                        .unwrap()
+                };
+                if fs::rename(&candidate, dir.path().join("moved")).is_ok() {
+                    fs::write(&candidate, b"foreign").unwrap();
+                    foreign = Some(candidate);
+                }
+                Ok(())
+            });
+            if let Some(planted) = foreign {
+                assert!(
+                    result.is_err(),
+                    "overwrote a changed destination or published a foreign file"
+                );
+                assert_eq!(fs::read(planted).unwrap(), b"foreign");
+                if !replace_target {
+                    assert_eq!(fs::read(path).unwrap(), b"previous");
+                }
+            } else {
+                result.unwrap();
+                assert_eq!(load(&path).unwrap().name, "new");
+            }
+        }
+    }
 
     #[test]
     fn json_round_trip_is_stable() {

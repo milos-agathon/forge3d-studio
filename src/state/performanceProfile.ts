@@ -6,27 +6,8 @@ const high = {
   drape: 2048, idlePixels: 2_500_000, motionPixels: 2_500_000,
   rungs: [96, 160, 256], timeout: 0,
 } as const;
-// Admission estimate for editor surfaces, separate from the runtime's own
-// validation. Leave room for two generations during resize / device recovery.
-// The Solid 4K reference costs ~86 B/px before readback. Round up and add
-// staging and CPU pick/scratch planes. A mip chain is bounded by 4/3 of base.
-export const ecoFrameBudget = {
-  limit: 384 * 1024 ** 2,
-  fixedReserve: 64 * 1024 ** 2,
-  textureReserve: Math.ceil(4 * 1024 ** 2 * 4 * 4 / 3),
-  bytesPerPixel: 96 + 8 + 20,
-  generations: 2,
-} as const;
-
-export function ecoFrameBytes(pixels: number) {
-  const b = ecoFrameBudget;
-  return b.fixedReserve + b.textureReserve + pixels * b.bytesPerPixel * b.generations;
-}
-
-export const ecoMaxPixels = Math.floor(
-  (ecoFrameBudget.limit - ecoFrameBytes(0)) /
-  (ecoFrameBudget.bytesPerPixel * ecoFrameBudget.generations),
-);
+import { ecoFrameBudget } from "../viewport/frameMemory.ts";
+export { ecoFrameBudget, ecoFrameBytes, ecoMaxPixels } from "../viewport/frameMemory.ts";
 
 const eco = {
   eco: true, maxDpr: 1, runtimeBytes: ecoFrameBudget.limit, power: "low-power",
@@ -45,4 +26,40 @@ export function initialTier(): PerformanceTier {
     if (tier === "eco" || tier === "high") return tier;
   } catch { /* Storage is optional. */ }
   return "auto";
+}
+
+export function saveTier(tier: PerformanceTier) {
+  try { localStorage.setItem("studio.performance.tier", tier); } catch { /* Session only. */ }
+}
+
+function validGrid(grid: number) {
+  return Number.isInteger(grid) && grid >= 32 && grid <= 512 && grid % 32 === 0;
+}
+
+export function initialPreviewGrid() {
+  try {
+    const saved = Number(localStorage.getItem("studio.performance.grid"));
+    if (validGrid(saved)) return saved;
+  } catch { /* Storage is optional. */ }
+  return 96;
+}
+
+export function savePreviewGrid(grid: number) {
+  if (!validGrid(grid)) return;
+  try { localStorage.setItem("studio.performance.grid", String(grid)); } catch { /* Session only. */ }
+}
+
+/** This projection drives both rendering and disclosure. Tier changes never
+ * write the preview preference or any project/export field. */
+export function previewProfile(requested: PerformanceTier, requestedGrid: number) {
+  const b = resolveBudget(requested);
+  // Both native samplers reject grids above 256. Older sliders accepted 512.
+  const gridLimit = b.eco ? 64 : 256;
+  return {
+    requested, effective: b.eco ? "eco" : "high", reason: requested === "auto" ? "pending" : "manual",
+    requestedGrid, localGrid: Math.min(validGrid(requestedGrid) ? requestedGrid : 96, gridLimit), gridLimit,
+    maxDpr: b.maxDpr, runtimeMiB: b.runtimeBytes / 1024 ** 2, adapter: b.power,
+    remote: b.rungs, drape: b.drape, moving: b.motionPixels, idle: b.idlePixels,
+    timeoutSeconds: b.timeout / 1000, cacheEntries: b.eco ? 1 : 4, cacheMiB: b.eco ? 32 : 256,
+  } as const;
 }

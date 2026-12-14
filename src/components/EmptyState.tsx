@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { engineSummaryLabel } from "../state/engineLabel";
-import { downloadLabel } from "../state/starterDownload";
+import { downloadLabel, starterDigit, starterTitle } from "../state/starterDownload";
 import { useSession } from "../state/session-context";
 import { isEditable } from "../state/shortcuts";
 import { FileIcon, FolderIcon, ForgeMark } from "./icons";
@@ -28,9 +28,9 @@ export function EmptyState({ onCommand }: { onCommand(): void }) {
   const available = (id: string) => id === "empty" || presets.some(p => p.id === id && p.available);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
-          busy || starterTransfer?.pending || newProjectOpen || isEditable(e.target) || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
-      const id = starters[Number(e.key)-1]?.[0];
+      const index = starterDigit(e, busy || newProjectOpen || !!starterTransfer?.pending);
+      if (index === undefined || isEditable(e.target) || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
+      const id = starters[index]?.[0];
       if (id && available(id)) {
         e.preventDefault();
         void actions.createProject(id);
@@ -64,7 +64,7 @@ export function EmptyState({ onCommand }: { onCommand(): void }) {
         const details = id === "empty" ? "Start without terrain" : !p ? "Checking local data…" :
           !p.available ? (p.reason || "Required data unavailable") : [p.grid?.join(" × "), p.elevationRange ? p.elevationRange.map(x => Math.round(x).toLocaleString()).join("–") + " m" : null].filter(Boolean).join(" · ");
         return <button type="button" key={id} data-agent-id={"preset-"+id} disabled={busy || starterTransfer?.pending || (!available(id) && !download)}
-          title={p?.description} onClick={() => void (download ? downloadStarter(id) : actions.createProject(id))}>
+          title={starterTitle(p)} aria-description={p?.reason ?? undefined} onClick={() => void (download ? downloadStarter(id) : actions.createProject(id))}>
           <kbd aria-hidden={download ? true : undefined}>{download ? "·" : i+1}</kbd><Relief index={i} /><span><strong>{label}</strong><small>{download || details || p?.description}</small></span><span aria-hidden="true">{download ? "↓" : "→"}</span>
         </button>;
       })}

@@ -16,6 +16,7 @@ use crate::ids::{AssetId, ObjectId};
 use crate::math::Vec3;
 use crate::now_unix_ms;
 use crate::project::Project;
+use crate::publication::ProjectLocation;
 
 /// Undo depth. Bounded so a long editing session cannot grow without limit;
 /// the limit is a session policy, not a project-format concern.
@@ -122,7 +123,7 @@ pub struct Editor {
     terrain_source_generation: u64,
     dirty: bool,
     path: Option<PathBuf>,
-    saved_identity: Option<Arc<same_file::Handle>>,
+    location: Option<Arc<ProjectLocation>>,
     protected_terrain_source: Option<ProtectedTerrainSource>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -145,7 +146,7 @@ impl Editor {
             terrain_source_generation: 0,
             dirty: true,
             path: None,
-            saved_identity: None,
+            location: None,
             protected_terrain_source: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -155,13 +156,20 @@ impl Editor {
 
     /// A project loaded from `path`: clean, with an empty history.
     pub fn opened(project: Project, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let location = ProjectLocation::read(&path).ok().map(Arc::new);
+        Self::loaded(project, path, location)
+    }
+
+    pub fn open(path: &Path) -> Result<Self, StudioError> {
+        let (project, location) = crate::persist::load_at_location(path)?;
+        Ok(Self::loaded(project, path.into(), Some(Arc::new(location))))
+    }
+
+    fn loaded(project: Project, path: PathBuf, location: Option<Arc<ProjectLocation>>) -> Self {
         let mut editor = Self::new(project);
-        editor.path = Some(path.into());
-        editor.saved_identity = editor
-            .path
-            .as_ref()
-            .and_then(|p| same_file::Handle::from_path(p).ok())
-            .map(Arc::new);
+        editor.path = Some(path);
+        editor.location = location;
         if let Some(reason) = TerrainCompatibilityReason::for_project(&editor.project) {
             editor.protect_terrain_source(reason);
         }
@@ -194,11 +202,17 @@ impl Editor {
     }
 
     pub fn set_path(&mut self, path: Option<PathBuf>) {
-        self.saved_identity = path
-            .as_ref()
-            .and_then(|p| same_file::Handle::from_path(p).ok())
+        self.location = path
+            .as_deref()
+            .and_then(|path| ProjectLocation::read(path).ok())
             .map(Arc::new);
         self.path = path;
+        self.snapshot_sequence += 1;
+    }
+
+    pub(crate) fn published(&mut self, path: PathBuf, location: ProjectLocation) {
+        self.path = Some(path);
+        self.location = Some(Arc::new(location));
         self.snapshot_sequence += 1;
     }
 
@@ -209,6 +223,12 @@ impl Editor {
             canonical_path: path.canonicalize().ok(),
             identity: same_file::Handle::from_path(path).ok().map(Arc::new),
         });
+    }
+
+    pub(crate) fn save_requires_copy(&self) -> bool {
+        self.protected_terrain_source
+            .as_ref()
+            .is_some_and(|source| self.path.as_ref() == Some(&source.path))
     }
 
     pub(crate) fn check_save_target(&self, target: &Path) -> Result<(), StudioError> {
@@ -228,11 +248,17 @@ impl Editor {
                 ));
             }
         }
-        if self.path.as_deref() == Some(target) {
-            if let Some(saved) = &self.saved_identity {
-                if !same_file::Handle::from_path(target).is_ok_and(|current| current == **saved) {
-                    return Err(StudioError::invalid("The project file was moved or replaced. Use Save As to preserve both files."));
+        if self.path() == Some(target) {
+            let unchanged = match &self.location {
+                Some(location) => location.matches(target),
+                None => {
+                    matches!(std::fs::symlink_metadata(target), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 }
+            };
+            if !unchanged {
+                return Err(StudioError::invalid(
+                    "The saved file or its folder has changed. Use Save As to choose a different path.",
+                ));
             }
         }
         Ok(())
@@ -292,7 +318,7 @@ impl Editor {
             terrain_compatibility: self.protected_terrain_source.as_ref().map(|source| {
                 TerrainCompatibility {
                     reason: source.reason,
-                    save_requires_copy: self.path.as_ref() == Some(&source.path),
+                    save_requires_copy: self.save_requires_copy(),
                 }
             }),
             can_undo: self.can_undo(),
@@ -515,10 +541,12 @@ mod tests {
                     commands: vec![rename.clone(), Command::Batch { commands }],
                 };
                 let before = editor.state();
+                let generation = editor.terrain_source_generation();
                 let mut direct = before.project.clone();
                 assert!(batch.apply(&mut direct).is_err());
                 assert_eq!(direct, before.project);
                 assert!(editor.apply(batch).is_err());
+                assert_eq!(editor.terrain_source_generation(), generation);
                 assert_eq!(
                     serde_json::to_value(editor.state()).unwrap(),
                     serde_json::to_value(before).unwrap()

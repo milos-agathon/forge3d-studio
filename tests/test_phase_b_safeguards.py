@@ -333,6 +333,22 @@ def test_b04_20_cycles_zero_orphans_on_success_failure_throw_after_exr(tmp_path,
                 res = r.render(base_req)
                 assert res["width"] == 64
                 assert target.is_file()
+                if mode == 3 and i == 3:
+                    # Check each member separately with a pre-existing file.
+                    # A collision must leave the entire stage untouched, and
+                    # the MapScene request's temporary EXRs must be removed.
+                    outputs = [Path(p) for p in res["producedFiles"]]
+                    assert len(outputs) == 5
+                    for j, member in enumerate(outputs):
+                        staging = tmp_path / f"collision-{j}"
+                        staging.mkdir()
+                        foreign = staging / member.name
+                        foreign.write_bytes(b"untouched")
+                        with pytest.raises(FileExistsError):
+                            r.render({**base_req,"output":str(staging / target.name)})
+                        assert list(staging.iterdir()) == [foreign]
+                        assert foreign.read_bytes() == b"untouched"
+                        assert sorted(p.name for p in r._scratch_session.dir.iterdir()) == before_session_entries
 
         after_session_entries = sorted(p.name for p in r._scratch_session.dir.iterdir())
         assert after_session_entries == before_session_entries
@@ -341,6 +357,27 @@ def test_b04_20_cycles_zero_orphans_on_success_failure_throw_after_exr(tmp_path,
         r.close()
     assert not r._scratch_session.dir.exists()
     assert sentinel.read_text(encoding="utf-8") == "do not delete"
+
+
+def test_staging_disk_full_preserves_foreign_files_at_every_write(tmp_path, monkeypatch):
+    service = _load_service()
+    files = {tmp_path / name: b"data" for name in ("albedo.png","normal.png","depth.png","plate.png","still.png")}
+    original_open = Path.open
+    sentinel = tmp_path / "existing.png"
+    sentinel.write_bytes(b"untouched")
+    for failing in files:
+        def faulty_open(path, mode="r", *args, **kwargs):
+            stream = original_open(path, mode, *args, **kwargs)
+            if mode == "xb" and path == failing:
+                def short_write(data):
+                    raise OSError(28, "No space left on device")
+                stream.write = short_write
+            return stream
+        monkeypatch.setattr(Path,"open",faulty_open)
+        with pytest.raises(OSError,match="No space"):
+            service._write_output_set(files)
+        assert list(tmp_path.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"untouched"
 
 
 def test_b04_failed_cleanup_keeps_the_owner_marker(tmp_path, monkeypatch):
@@ -511,50 +548,10 @@ def test_b04_same_basename_concurrent_isolation_and_midwrite_kill_reclaim(tmp_pa
     )
 
     release_a_flag = tmp_path / "release_a.flag"
-    worker_script = f"""
-import importlib.util, json, os, sys, time
-from pathlib import Path
-sys.path.insert(0, r"{REPO / 'src-tauri' / 'src'}")
-os.environ["FORGE3D_STUDIO_SCRATCH_DIR"] = r"{scratch}"
-spec = importlib.util.spec_from_file_location("sr", r"{SERVICE_PATH}")
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-out_path = Path(sys.argv[1])
-req = json.loads(sys.argv[2])
-role = sys.argv[3]
-req["output"] = str(out_path)
-orig_write_bytes = Path.write_bytes
-def _instrumented_write_bytes(self, data):
-    if self == out_path and role in ("survivor", "cancel"):
-        mid = max(1, len(data) // 2)
-        with self.open("wb") as fh:
-            fh.write(data[:mid])
-            fh.flush()
-            print(f"WRITING_START {{time.time_ns()}}", flush=True)
-            if role == "survivor":
-                flag = Path(r"{release_a_flag}")
-                deadline = time.time() + 30.0
-                while not flag.exists() and time.time() < deadline:
-                    time.sleep(0.02)
-            else:
-                time.sleep(30.0)
-            fh.write(data[mid:])
-            fh.flush()
-        print(f"WRITING_END {{time.time_ns()}}", flush=True)
-        return len(data)
-    return orig_write_bytes(self, data)
-Path.write_bytes = _instrumented_write_bytes
-renderer = mod.StudioRenderer(r"{dem}", z_scale=1.0)
-print("STARTED", renderer._scratch_session.dir, flush=True)
-try:
-    renderer.render(req)
-    print("DONE", flush=True)
-finally:
-    renderer.close()
-"""
+    worker = [sys.executable, str(REPO / "scripts/phase-b/write_worker.py"), str(dem), str(scratch), str(release_a_flag)]
     # 1. Control render
     ctrl_proc = subprocess.run(
-        [sys.executable, "-c", worker_script, str(ctrl_png), render_req_json, "control"],
+        [*worker, str(ctrl_png), render_req_json, "control"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -567,13 +564,13 @@ finally:
     # 2. Launch two concurrent real renders with identical basename `map.png`,
     #    cancelling proc_b strictly WHILE proc_a is actively writing dir_a/map.png!
     proc_a = subprocess.Popen(
-        [sys.executable, "-c", worker_script, str(out_a), render_req_json, "survivor"],
+        [*worker, str(out_a), render_req_json, "survivor"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     proc_b = subprocess.Popen(
-        [sys.executable, "-c", worker_script, str(out_b), render_req_json, "cancel"],
+        [*worker, str(out_b), render_req_json, "cancel"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -589,11 +586,14 @@ finally:
         assert write_start_a_line.startswith("WRITING_START "), write_start_a_line
         assert write_start_b_line.startswith("WRITING_START "), write_start_b_line
         t_a_start_ns = int(write_start_a_line.split(" ", 1)[1])
+        for path in (out_a, out_b):
+            assert 0 < path.stat().st_size < len(ctrl_bytes), f"expected a partial write in {path}"
         # Hold briefly so both processes are unambiguously mid-write, then kill proc_b
         time.sleep(0.05)
         t_kill_b_ns = time.time_ns()
         proc_b.kill()
         proc_b.wait(timeout=10)
+        assert proc_b.returncode != 0 and 0 < out_b.stat().st_size < len(ctrl_bytes)
         time.sleep(0.05)
         # Release proc_a to finish writing the second half of dir_a/map.png
         release_a_flag.write_text("go", encoding="utf-8")

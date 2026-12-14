@@ -35,27 +35,30 @@ function atStep<T>(index: number, operation: () => T): T {
 function check(ok: unknown, message: string, code: FailureCode = "invalid"): asserts ok {
   if (!ok) throw new CommandFailure(code, message);
 }
-const quantity = (name: string, min: number, max: number, unit: string) => ({ name, min, max, unit });
-const bounds = {
-  label: quantity("name or ID", 1, 256, "UTF-8 bytes"),
-  latitude: quantity("latitude", -90, 90, "degrees"),
-  longitude: quantity("longitude", -180, 180, "degrees"),
-  azimuth: quantity("azimuth", 0, 360, "degrees"),
-  elevation: quantity("elevation", -90, 90, "degrees"),
-  intensity: quantity("intensity", 0, 1e6, "multiplier"),
-  zscale: quantity("vertical scale", 0.1, 50, "multiplier"),
-  exposure: quantity("exposure", 0.05, 8, "multiplier"),
-  dimension: quantity("width and height", 64, 4096, "whole pixels"),
-  bearing: quantity("bearing", -Number.MAX_VALUE, Number.MAX_VALUE, "degrees, wrapped"),
-  tilt: quantity("tilt", -89.99, 89.99, "degrees"),
-  distance: quantity("distance", .01, 1e7, "scene units"),
-  zoom: quantity("zoom", .01, 100, "multiplier"),
-  tab: quantity("tab", 1, tabs.length, "one-based index"),
+function numeric(name: string, min: number, max: number, unit: string, type: "integer" | "number" = "number") {
+  return { name, min, max, unit, type };
+}
+const numbers = {
+  azimuth: numeric("azimuth", 0, 360, "°"),
+  elevation: numeric("elevation", -90, 90, "°"),
+  intensity: numeric("intensity", 0, 1e6, "×"),
+  latitude: numeric("latitude", -90, 90, "°"),
+  longitude: numeric("longitude", -180, 180, "°"),
+  exposure: numeric("exposure", .05, 8, "×"),
+  scale: numeric("zscale", .1, 50, "×"),
+  width: numeric("width", 64, 4096, "px", "integer"),
+  height: numeric("height", 64, 4096, "px", "integer"),
+  zoom: numeric("zoom", .01, 100, "×"),
+  bearing: numeric("bearing", -Number.MAX_VALUE, Number.MAX_VALUE, "°"),
+  tilt: numeric("tilt", -89.99, 89.99, "°"),
+  distance: numeric("distance", .01, 1e7, "scene units"),
+  tab: numeric("tab number", 1, tabs.length, "index", "integer"),
 };
-function range(value: string, { min, max }: ReturnType<typeof quantity>) {
+function range(value: string, { min, max, type }: ReturnType<typeof numeric>) {
   const n = Number(value);
   check(/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?$/.test(value) && n >= min && n <= max,
     "Expected a number from "+min+" to "+max);
+  if (type === "integer") check(Number.isInteger(n), "Use whole pixels");
   return n;
 }
 function choice<T extends string>(value: string, values: readonly T[]): T {
@@ -74,11 +77,6 @@ function path(value: string, suffix: string | readonly string[]) {
     "Use an absolute local " + extensions.join(" or ") + " file path");
   return value;
 }
-function dimension(token: string) {
-  const value = range(token, bounds.dimension);
-  check(Number.isInteger(value),"Use whole pixels");
-  return value;
-}
 function enabled([value]: string[]) {
   return choice(value, ["on","off"]) === "on";
 }
@@ -86,10 +84,10 @@ function enabled([value]: string[]) {
 function camera(args: string[]): CameraMove {
   const [op, a, b, c] = args;
   if (op === "fit" && args.length === 1) return { kind: "fit" };
-  if (op === "snap" && args.length === 2) return { kind: "snap", direction: choice(a, ["iso","top","north","n","ne","e","se","s","sw","w","nw","x","y","z"] as const) };
-  if (op === "zoom" && args.length === 2) return { kind: "zoom", factor: range(a, bounds.zoom) };
+  if (op === "snap" && args.length === 2) return { kind: "snap", direction: choice(a, directions) };
+  if (op === "zoom" && args.length === 2) return { kind: "zoom", factor: range(a, numbers.zoom) };
   if (op === "orbit" && (args.length === 3 || args.length === 4)) return {
-    kind: "orbit", bearing: ((range(a, bounds.bearing) % 360) + 360) % 360, tilt: range(b, bounds.tilt), distance: c === undefined ? undefined : range(c, bounds.distance),
+    kind: "orbit", bearing: ((range(a, numbers.bearing) % 360) + 360) % 360, tilt: range(b, numbers.tilt), distance: c === undefined ? undefined : range(c, numbers.distance),
   };
   throw new Error("Use cam fit, snap, zoom or orbit with the listed arguments");
 }
@@ -114,8 +112,9 @@ const assetExtensions: Record<AssetKind, readonly string[]> = {
   vector: [".gpkg", ".geojson", ".json"],
 };
 
+const MAX_LABEL_BYTES = 256;
 function name(value: string) {
-  check(value.trim() && new TextEncoder().encode(value).length <= bounds.label.max, "Enter a name or stable ID of at most 256 bytes");
+  check(value.trim() && new TextEncoder().encode(value).length <= MAX_LABEL_BYTES, "Enter a name or stable ID of at most 256 bytes");
   return value;
 }
 
@@ -144,6 +143,12 @@ export function resolveSelectedTarget<T extends { id: string; name: string }>(
 
 export function validateAssetPath(value: string, kind: AssetKind): string {
   return path(value, assetExtensions[kind]);
+}
+
+export function materialTarget(project?: Project) {
+  if (project?.selection.length !== 1) return;
+  return project.scene.objects.find(item =>
+    item.id === project.selection[0] && item.kind.type === "mesh" && !item.locked);
 }
 
 export type LayerCommand =
@@ -181,35 +186,66 @@ function solarTime(value: string) {
   return timestamp.toISOString();
 }
 
-// Each command is an independently grantable capability. Aliases here are
-// alternate argument spellings accepted by the parser, never extra grants.
-function spec(result: string, ranges: ReturnType<typeof quantity>[] = [], aliases: string[] = []) {
-  return { result, ranges, aliases };
-}
-const contract = {
-  new: spec("new session"), open: spec("opened session"), save: spec("saved project path"), close: spec("closed session"),
-  import: spec("imported asset"), relink: spec("updated asset reference", [bounds.label]),
-  dataset: spec("local dataset reference", [bounds.label]), layer: spec("updated layer stack", [bounds.label]),
-  select: spec("active object or layer", [bounds.label]), delete: spec("removed object", [bounds.label]),
-  duplicate: spec("new object", [bounds.label]),
-  solar: spec("sun position", [bounds.latitude, bounds.longitude, bounds.label]),
-  "map-look": spec("terrain appearance", [bounds.label]),
-  "camera-view": spec("view ownership"), "camera-capture": spec("saved camera revision"),
-  cancel: spec("cancellation request and job ID"),
-  preset: spec("lighting revision", [], RECIPES.map(r => r.id)),
-  sun: spec("lighting revision", [bounds.azimuth, bounds.elevation, bounds.intensity]),
-  zscale: spec("terrain revision", [bounds.zscale]), mode: spec("viewport mode"),
-  exposure: spec("exposure revision", [bounds.exposure]), size: spec("render dimensions", [bounds.dimension]),
-  shadows: spec("shadow setting"), fog: spec("fog setting"), water: spec("water setting"), clouds: spec("cloud setting"),
-  cam: spec("transient view", [bounds.bearing, bounds.tilt, bounds.distance, bounds.zoom], ["north"]),
-  tab: spec("active panel", [bounds.tab], tabs.map((_, i) => String(i + 1))),
-  perf: spec("performance preference"), undo: spec("previous history state"), redo: spec("next history state"),
-  render: spec("job ID and published files"), hibernate: spec("idle service state"),
+type Argument = ReturnType<typeof numeric> | {
+  name: string; type: "choice" | "path" | "target" | "date" | "uuid" | "text"; values?: readonly string[]; maxBytes?: number;
 };
-function entry<K extends keyof typeof contract, E extends "edit" | "project" | "history" | "ui" | "output" | "file" | "object", T>(
+const option = (name: string, ...values: string[]): Argument => ({ name, type: "choice", values });
+const filename = (name: string, ...values: string[]): Argument => ({ name, type: "path", values });
+const target = (name: string): Argument => ({ name, type: "target", maxBytes: MAX_LABEL_BYTES });
+const toggle = option("enabled", "on", "off");
+const projectPath = filename("project", ".studio3d");
+const directions = ["iso","top","north","n","ne","e","se","s","sw","w","nw","x","y","z"] as const;
+function contract(result: string, args: Argument[] = [], aliases: string[] = []) {
+  return { result, args, aliases };
+}
+const contracts = {
+  new: contract("session", [option("starter", ...starters)]),
+  open: contract("session", [projectPath]),
+  save: contract("saved path", [projectPath]),
+  close: contract("closed session"),
+  import: contract("asset", [option("format", ...importKinds), filename("source", ...Object.values(importFormats).flat())]),
+  relink: contract("asset", [target("asset"), filename("source", ...Object.values(assetExtensions).flat())]),
+  dataset: contract("asset", [option("kind", "dem", "overlay", "vector"), target("cached dataset")]),
+  layer: contract("layer", [option("operation", "add", "remove", "visibility"), target("kind or layer"),
+    { name: "source, ramp, title or visibility", type: "text" }]),
+  select: contract("selection", [option("kind", "object", "layer"), target("item")]),
+  delete: contract("revision", [target("object")]),
+  duplicate: contract("new object", [target("object"), {name: "name", type: "text", maxBytes: 256}]),
+  solar: contract("sun angles", [numbers.latitude, numbers.longitude, {name:"time with offset", type:"date"}, target("light")]),
+  "map-look": contract("terrain look", [target("terrain")]),
+  "camera-view": contract("camera owner", [option("view", "saved", "free")]),
+  "camera-capture": contract("camera revision"),
+  cancel: contract("cancellation", [{ name:"job", type:"uuid" }]),
+  preset: contract("revision", [option("recipe", ...RECIPES.map(r => recipeId(r.id)))], RECIPES.map(r => r.id)),
+  sun: contract("revision", [numbers.azimuth, numbers.elevation, numbers.intensity]),
+  zscale: contract("revision", [numbers.scale]),
+  mode: contract("revision", [option("mode", "solid", "material", "rendered")]),
+  exposure: contract("revision", [numbers.exposure]),
+  size: contract("revision", [numbers.width, numbers.height]),
+  shadows: contract("revision", [toggle]),
+  fog: contract("revision", [toggle]),
+  water: contract("revision", [toggle]),
+  clouds: contract("revision", [toggle]),
+  cam: contract("free view", [option("operation", "snap", "fit", "zoom", "orbit"), option("snap", ...directions),
+    numbers.bearing, numbers.tilt, numbers.distance, numbers.zoom], ["north"]),
+  tab: contract("active panel", [option("panel", ...tabs), numbers.tab], tabs.map((_, i) => String(i + 1))),
+  perf: contract("preview budget", [option("tier", "auto", "eco", "high")]),
+  undo: contract("revision"),
+  redo: contract("revision"),
+  render: contract("job ID and output", [filename("output", ".png")]),
+  hibernate: contract("renderer status"),
+};
+
+function entry<K extends keyof typeof contracts, E extends "edit" | "project" | "history" | "ui" | "output" | "file" | "object", T>(
   id: K, effect: E, syntax: string, min: number, max: number, parse: (a: string[]) => T,
 ) {
-  return { id, effect, syntax, capability: id, minArgs: min, maxArgs: max, ...contract[id], parse(args: string[]) {
+  const definition = contracts[id];
+  const ranges = definition.args.filter((argument): argument is ReturnType<typeof numeric> => "unit" in argument);
+  const help = [syntax, ...ranges.map(arg =>
+    arg.name + " " + (arg.max === Number.MAX_VALUE ? "wraps at 360" : arg.min + "–" + arg.max) + arg.unit,
+  )].join(" · ");
+  const requiresProject = !["new", "open", "perf", "hibernate"].includes(id);
+  return { ...definition, id, effect, syntax, help, ranges, requiresProject, capability: id, minArgs: min, maxArgs: max, parse(args: string[]) {
     check(args.length >= min && args.length <= max, "Use "+syntax);
     return { id, effect, value: parse(args) };
   }};
@@ -235,7 +271,7 @@ export const registry = [
     ({ target: name(target), name: newName === undefined ? undefined : name(newName) })),
   entry("solar", "ui", "solar latitude° longitude° date-time-with-timezone [light-name-or-ID]", 3, 4,
     ([latitude, longitude, datetime, target]) => ({
-      latitude: range(latitude, bounds.latitude), longitude: range(longitude, bounds.longitude),
+      latitude: range(latitude, numbers.latitude), longitude: range(longitude, numbers.longitude),
       datetimeUtc: solarTime(datetime), target: target === undefined ? undefined : name(target),
     })),
   entry("map-look", "ui", "map-look [terrain-name-or-ID]", 0, 1, ([target]) => target === undefined ? undefined : name(target)),
@@ -251,17 +287,17 @@ export const registry = [
     return recipe;
   }),
   entry("sun","edit","sun azimuth° elevation° [intensity]",2,3,([az,el,i]) =>
-    ({ azimuthDeg: range(az, bounds.azimuth), elevationDeg: range(el, bounds.elevation), intensity: i === undefined ? undefined : range(i, bounds.intensity) })),
-  entry("zscale","edit","zscale factor (0.1–50)",1,1,([v]) => range(v, bounds.zscale)),
+    ({ azimuthDeg: range(az,numbers.azimuth), elevationDeg: range(el,numbers.elevation), intensity: i === undefined ? undefined : range(i,numbers.intensity) })),
+  entry("zscale","edit","zscale factor",1,1,([v]) => range(v,numbers.scale)),
   entry("mode","edit","mode solid | material | rendered",1,1,([v]) => choice<ViewportMode>(v,["solid","material","rendered"])),
-  entry("exposure","edit","exposure value (0.05–8)",1,1,([v])=>range(v, bounds.exposure)),
-  entry("size","edit","size width height (64–4096 px)",2,2,([w,h])=>({width:dimension(w),height:dimension(h)})),
+  entry("exposure","edit","exposure value",1,1,([v])=>range(v,numbers.exposure)),
+  entry("size","edit","size width height",2,2,([w,h])=>({width:range(w,numbers.width),height:range(h,numbers.height)})),
   entry("shadows","edit","shadows on | off",1,1,enabled),
   entry("fog","edit","fog on | off",1,1,enabled),
   entry("water","edit","water on | off",1,1,enabled),
   entry("clouds","edit","clouds on | off",1,1,enabled),
   entry("cam","ui","cam snap iso | top | n/ne/e/se/s/sw/w/nw | x | y | z, orbit bearing° tilt° [distance], zoom factor, fit",1,4,camera),
-  entry("tab","ui","tab 1–7 | "+tabs.join(" | "),1,1,([v]) => /^[1-7]$/.test(v) ? tabs[Number(v)-1] : choice(v,tabs)),
+  entry("tab","ui","tab 1–"+numbers.tab.max+" | "+tabs.join(" | "),1,1,([v]) => /^\d$/.test(v) ? tabs[range(v,numbers.tab)-1] : choice(v,tabs)),
   entry("perf","ui","perf auto | eco | high",1,1,([v]) => choice<PerformanceTier>(v,["auto","eco","high"])),
   entry("undo","history","undo",0,0,() => undefined),
   entry("redo","history","redo",0,0,() => undefined),
@@ -271,8 +307,33 @@ export const registry = [
 export type Step = ReturnType<typeof registry[number]["parse"]>;
 export type Edit = Extract<Step,{ effect:"edit" }>;
 
+// Keep the focus description meaningful when the input still contains the
+// command. Never echo paths or user-entered names in the announcement.
+const completed: Record<Step["id"],string> = {
+  new:"Project created", open:"Project opened", save:"Project saved", close:"Project closed",
+  import:"Asset imported", relink:"Asset relinked", dataset:"Dataset added", layer:"Layers updated",
+  select:"Selection updated", delete:"Object deleted", duplicate:"Object duplicated",
+  solar:"Sun position updated", "map-look":"Map look applied", "camera-view":"Camera view changed",
+  "camera-capture":"Camera captured", cancel:"Cancellation requested", preset:"Lighting preset applied",
+  sun:"Sun updated", zscale:"Relief scale updated", mode:"Viewport mode changed", exposure:"Exposure updated",
+  size:"Render size updated", shadows:"Shadows updated", fog:"Fog updated", water:"Water updated",
+  clouds:"Clouds updated", cam:"Camera updated", tab:"Inspector tab changed", perf:"Performance profile updated",
+  undo:"Edit undone", redo:"Edit redone", render:"Render queued", hibernate:"Renderer hibernated",
+};
+
+export function completedMessage(steps: readonly Pick<Step,"id">[], queued: boolean) {
+  if (steps.length === 1) return completed[steps[0].id];
+  return steps.length+" steps completed"+(queued ? " · Render queued" : "");
+}
+
+export function commandSuggestions(term: string) {
+  const search = term.trim().toLowerCase();
+  return registry.filter(r => [r.help, ...r.aliases, ...r.args.flatMap(arg => "values" in arg ? arg.values ?? [] : [])]
+    .some(value => value.toLowerCase().includes(search)));
+}
+
 // Completion also consumes unfinished input. Only execution requires closed quotes.
-function scan(input: string, emit?: (args: string[]) => void, unfinished = false) {
+function scan(input: string, emit?: (args: string[]) => void, allowIncomplete = false) {
   let start = 0, quote = "", word = "", active = false;
   const args: string[] = [];
   function push() {
@@ -296,7 +357,7 @@ function scan(input: string, emit?: (args: string[]) => void, unfinished = false
     else { word += c; active = true; }
   }
   if (emit) {
-    check(unfinished || !quote, "Unterminated quote");
+    check(allowIncomplete || !quote, "Unterminated quote");
     push();
     emit(args);
   }
@@ -309,8 +370,7 @@ export function completionStart(input: string) {
 
 export function commandMatches(input: string, allowed?: ReadonlySet<Step["id"]>) {
   const term = input.slice(completionStart(input)).trim().toLowerCase().split(/\s/)[0];
-  return registry.filter(r => (!allowed || allowed.has(r.capability)) &&
-    [r.syntax, ...r.aliases].some(value => value.toLowerCase().includes(term)));
+  return commandSuggestions(term).filter(r => !allowed || allowed.has(r.capability));
 }
 
 // Keep a bounded, argument-free inventory even when preflight rejects a step.
@@ -322,7 +382,11 @@ export function pipelineIds(input: string) {
   return ids;
 }
 
+export { assertBarrierState, confirmationReceipt, rejectReceipt, startReceipt } from "./commandReceipt.ts";
+export type { Receipt } from "./commandReceipt.ts";
+
 export function parsePipeline(input: string, atomic = false, allowed?: ReadonlySet<Step["id"]>) {
+  const started = performance.getEntriesByName("forge3d:trace:commands","mark").length ? performance.now() : undefined;
   check(new TextEncoder().encode(input).length <= 8192 && !input.includes("\0"), "Invalid input or more than 8 KiB");
   const steps: Step[] = [];
   try {
@@ -337,6 +401,12 @@ export function parsePipeline(input: string, atomic = false, allowed?: ReadonlyS
   } catch (error) {
     throw new CommandFailure(error instanceof CommandFailure ? error.code : "invalid",
       error instanceof Error ? error.message : String(error), steps.length);
+  } finally {
+    if (started !== undefined) {
+      const end = performance.now(), name = "forge3d:command:parse";
+      if (performance.getEntriesByName(name,"measure").length >= 1024) performance.clearMeasures(name);
+      performance.measure(name, {start:started,end});
+    }
   }
   return steps;
 }
@@ -347,7 +417,8 @@ export function expandEditGroup(source: Project, edits: Edit[]) {
   const commands: Command[] = [];
   const stepIndices: number[] = [];
   function target(type: "light" | "terrain") {
-    const all = project.scene.objects.filter(o => type === "light" ? o.kind.type === "light" && o.kind.kind === "directional" : o.kind.type === "terrain");
+    const all = project.scene.objects.filter(o => !o.locked && (type === "light"
+      ? o.kind.type === "light" && o.kind.kind === "directional" : o.kind.type === "terrain"));
     return resolveSelectedTarget(all, project.selection, type);
   }
   function add(command: Command) {

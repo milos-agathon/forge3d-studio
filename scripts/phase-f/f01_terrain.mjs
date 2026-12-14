@@ -101,10 +101,10 @@ async function patchHash(api,id) {
 const grids=async(api,n,backend,tier)=>{
   await api.wait(async()=>{
     const f=await displayed(api);
-    return f&&f.renderer===backend&&f.grids.length===1&&f.grids[0].resolution===n;
+    return f&&f.renderer===backend&&f.terrainGrids.length===1&&f.terrainGrids[0].resolution===n;
   },80000);
   const f=await settled(api,backend,tier);
-  assert.equal(f.grids[0].requested,n);
+  assert.equal(f.terrainGrids[0].requested,n);
   return f;
 };
 const calls=api=>api.ev("__gridCalls");
@@ -152,7 +152,7 @@ async function inspectLive(api,fixture) {
   assert.deepEqual((await state()).project,initial.project);
   assert.deepEqual(stamp(await state()),stamp(initial));
   const shown=await ev("performance.getEntriesByName('forge3d:display:present').filter(e=>e.startTime>="+t+").map(e=>e.detail)");
-  assert.ok(shown.every(f=>f.renderer==="compatibility"&&f.grids.every(g=>g.resolution===64)));
+  assert.ok(shown.every(f=>f.renderer==="compatibility"&&f.terrainGrids.every(g=>g.resolution===64)));
   data.observations.push({name:"retire-local-and-imagery",drape,grid,current,eco,before,after,shown});
   await changeRenderer(api,"webgpu");
   await grids(api,64,"webgpu","eco");

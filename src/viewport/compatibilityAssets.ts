@@ -1,6 +1,7 @@
 import type { BufferGeometry } from "three";
 import type { Primitive } from "../bridge/types";
 import { bridge } from "../bridge/env";
+import { checkDrapeHeader } from "./frameMemory";
 import type { AssetSource } from "./assetIdentity";
 import { loadAssetScene, type ReadMesh } from "./assets";
 import { importedPrimitives } from "./gltfPrimitives";
@@ -11,6 +12,7 @@ import type { CompatibilityGeometry, CompatibilityImage } from "./compatibilityR
 export async function readViewportImage(path: string, drape: boolean, signal: AbortSignal, drapeWidth = 2048) {
   const { base64 } = await (drape ? bridge.rasterPreview(path, drapeWidth) : bridge.readImageAsset(path));
   signal.throwIfAborted();
+  if (drape) checkDrapeHeader(base64, drapeWidth);
   const image = new Image();
   const cancel = () => image.removeAttribute("src");
   signal.addEventListener("abort", cancel, { once: true });

@@ -5,17 +5,17 @@
   "tree": "9c4467f06ea241d8ee4507d019402af6f2fc21a4",
   "package": "forge3d-web-d0569a15-vp26-studio.tgz",
   "patch": "vp26-runtime.patch",
-  "patchSha256": "c03bcad1ce9a578725b3977dc4f41ff8fb8de49120f33fe10414c7301de97518",
+  "patchSha256": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9"
   },
-  "sha256": "4e431f6059104c27786d54c9f752dc5fa7dd397adb6b26f8785b8f5eef227e14",
-  "integrity": "sha512-aW0Jjd2iuVksbRiZCA1vSMlyHaKhR2m0FvxrkdNvxdvy365hzinCmsUVDZsDqS5Im7du/Xto+Nv1QYyuzGjM5A==",
+  "sha256": "e1bde691b9f91befbb9076af57e7f8b9c5ae8ae70bedb6803ecfbdb90a6c9f96",
+  "integrity": "sha512-8tQWdfy/lL+dK1wPrEAofW/A3z9pEig/3jZVQDtp3yS1rHygH/OkH0CuvPiU7smw+0LDn1VnI9yDS86VbvOSxA==",
   "artifacts": {
     "dist/index.js": "0a6241ed62dd31a5f6e38a9ed65bc8d2f50c5b2c0a7c7db3df54e3b11854b276",
-    "dist/forge3d_web.js": "84845357486be87435210ca0261b650da6b2028d42ab21fa920c3be33331c4eb",
-    "dist/forge3d_web_bg.wasm": "4d64e3a608ecc25fab4663c4cc70ca1c104acc5d73afd5083309d2eaa886c9bf",
+    "dist/forge3d_web.js": "dc5a13ca6e642a4044b43c946af5f3943ace09552072d25e46c00716f2439af2",
+    "dist/forge3d_web_bg.wasm": "f94f3e8bda4d122a900332ab8fb1ecfe5c789d296ee0fa7da99f9e874f923ce8",
     "types/index.d.ts": "dd105f2ae95e50d15284dfff4845480d589a5cd2853c8f78100f5fc3b8101c74",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"

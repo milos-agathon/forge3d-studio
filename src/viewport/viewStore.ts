@@ -11,10 +11,12 @@ import type { RenderView, SessionState, Transform } from "../bridge/types";
  * pose on screen rather than a reconstruction.
  */
 export const viewStore: {
+  /** A visible project is waiting for its first usable frame or data. */
+  loadingCamera: (() => boolean) | null;
   navigate: ((move: import("../state/agentCommands").CameraMove) => boolean) | null;
   capture: ((sessionId: number, projectSequence: number) => Promise<SessionState> | null) | null;
   resolve: (() => Promise<RenderView | undefined>) | null;
   cameraTransform: Transform | null;
   /** End a local gesture before an editor action can change its starting pose. */
   cancelTransformPreview: (() => void) | null;
-} = { navigate: null, capture: null, resolve: null, cameraTransform: null, cancelTransformPreview: null };
+} = { loadingCamera: null, navigate: null, capture: null, resolve: null, cameraTransform: null, cancelTransformPreview: null };

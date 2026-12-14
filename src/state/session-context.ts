@@ -55,6 +55,7 @@ export interface SessionApi {
   engine: EngineStatus | null;
   /** Heightfield resolution used by the Solid terrain preview. */
   terrainResolution: number;
+  requestedResolution: number;
   setTerrainResolution(resolution: number): void;
   /** Last embedded-renderer frame (Rendered viewport mode). */
   render: {
@@ -74,6 +75,7 @@ export interface SessionApi {
   budget: Budget;
   hibernate(): Promise<void>;
   presets: ScenePreset[];
+  starterAvailability(): Promise<ScenePreset[]>;
   starterTransfer: { id: string; pending: boolean; cancelling?: boolean; message: string } | null;
   downloadStarter(id: string): Promise<void>;
   cancelStarterDownload(): Promise<void>;

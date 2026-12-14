@@ -330,17 +330,30 @@ def test_e05_node_stats_and_contrast_module_passes():
 
 def test_e04_software_only_guest_engine_states_must_not_claim_readiness():
     sys.path.insert(0, str(REPO / "scripts" / "phase-e"))
+    from e01_matrix import EXPECTED_WHEELS
     from e04_install_lifecycle import ENGINE_STATES, engine_state_ok, judge_engine_checks
 
     timed_out = {"exitCode": 3, "readiness": "incompatible", "passed": False}
     checks = {state: dict(timed_out) for state in ENGINE_STATES if state != "absent-engine"}
-    checks["absent-engine"] = {"exitCode": 1, "passed": True}
+    archive, pin = EXPECTED_WHEELS["c07-candidate"]
+    guidance = f"Install {archive.name} SHA-256 {pin}. Set FORGE3D_STUDIO_PYTHON and FORGE3D_VERIFY_WHEEL."
+    missing = {"exitCode": 1, "jsonExitCode": 1, "readiness": "missing", "available": False,
+               "passed": True, "output": guidance, "remediation": guidance, "hasGuidance": True}
+    checks["absent-engine"] = missing
     software = [{"Name": "Microsoft Basic Display Adapter"}]
     hardware = [{"Name": "NVIDIA GeForce RTX 3070"}]
 
     judged = judge_engine_checks(checks, software)
     assert judged["guest"]["softwareOnly"] is True
     assert all(engine_state_ok(judged, state) for state in ENGINE_STATES)
+    for key in ("output", "remediation"):
+        for stale in ("Install Python", guidance.replace(pin, "0" * 64), guidance.replace(archive.name, ""),
+                      guidance.replace("FORGE3D_VERIFY_WHEEL", ""), guidance + " pip install forge3d rasterio"):
+            altered = dict(judged, **{"absent-engine": {**missing, key: stale}})
+            assert not engine_state_ok(altered, "absent-engine")
+    for key, bad in (("jsonExitCode", 0), ("exitCode", 0), ("readiness", "verified"), ("available", True)):
+        altered = dict(judged, **{"absent-engine": {**missing, key: bad}})
+        assert not engine_state_ok(altered, "absent-engine")
     assert judged["c07-candidate"]["judgedAs"] == "no-false-readiness"
     assert judged["c07-candidate"]["expectedReadiness"] is False
 

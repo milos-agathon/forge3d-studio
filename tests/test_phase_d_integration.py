@@ -47,6 +47,40 @@ LUX_LEGEND_SWATCHES = (
 )
 
 
+def test_d04_acceptance_marker_is_published_after_the_writer_closes(tmp_path, monkeypatch):
+    root = tmp_path / "D04"
+    root.mkdir()
+    monkeypatch.setenv("STUDIO_D_RUN", str(tmp_path))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    path = REPO / "scripts" / "phase-d" / "barrier_service.py"
+    spec = importlib.util.spec_from_file_location("phase_d_barrier", path)
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    assert (root / "worker.pid").read_text() == str(os.getpid())
+    worker.original = lambda _self, request: request["id"]
+    hold, accepted = root / "hold", root / "accepted"
+    hold.touch()
+    observed = []
+
+    def interrupt_write(file, text, encoding):
+        with file.open("w", encoding=encoding) as stream:
+            stream.write(text)
+            stream.flush()
+            observed.append(accepted.exists())
+
+    def release(_seconds):
+        # A Rust reader can consume and unlink the advertised file immediately.
+        assert accepted.read_text(encoding="ascii") == "17"
+        hold.unlink()
+        accepted.unlink()
+
+    monkeypatch.setattr(Path, "write_text", interrupt_write)
+    monkeypatch.setattr(worker, "time", types.SimpleNamespace(monotonic=lambda: 0, sleep=release))
+    assert worker.render(None, {"id": 17}) == 17
+    assert observed == [False]
+    assert [p.name for p in root.iterdir()] == ["worker.pid"]
+
+
 def _capture(name, data):
     if root := os.environ.get("STUDIO_D_CAPTURE_DIR"):
         dest = Path(root) / name

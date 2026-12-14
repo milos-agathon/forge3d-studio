@@ -88,12 +88,14 @@ export async function runNative(options) {
   const variants = await nativeVariants({ ...options, nativeScratch });
   if (!candidateOnly) report.field = FIELD_REVISION;
   const python = process.env.FORGE3D_STUDIO_PYTHON ?? "python";
-  report.engine = JSON.parse(execFileSync(python, ["-c", "import forge3d,json,sys; print(json.dumps({'python':sys.executable,'version':forge3d.__version__,'module':forge3d.__file__}))"], { encoding: "utf8" }));
-  if (candidateOnly) {
-    const wheel = process.env.FORGE3D_VERIFY_WHEEL;
-    assert.ok(wheel, "Pass the exact verified candidate wheel for the native candidate replay");
-    report.engine.wheelSha256 = sha256(await readFile(wheel));
-  }
+  report.engine = JSON.parse(execFileSync(python, ["-c", "import forge3d,forge3d._forge3d as native,hashlib,json,pathlib,sys; p=pathlib.Path(native.__file__); print(json.dumps({'python':sys.executable,'version':forge3d.__version__,'module':forge3d.__file__,'native':str(p),'nativeSha256':hashlib.sha256(p.read_bytes()).hexdigest()}))"], { encoding: "utf8" }));
+  // Both the candidate replay and the paired control record the exact wheel
+  // archive and the native module that this interpreter actually imports.
+  const wheel = process.env.FORGE3D_VERIFY_WHEEL;
+  assert.ok(wheel, candidateOnly
+    ? "Pass the exact verified candidate wheel for the native candidate replay"
+    : "Pass the exact pinned control wheel for the paired Field replay");
+  report.engine.wheelSha256 = sha256(await readFile(wheel));
   process.env.FORGE3D_STUDIO_PYTHON = report.engine.python;
   process.env.WGPU_BACKEND = process.env.WGPU_BACKENDS = "vulkan";
   process.env.PYTHONPATH = [join(root, "scripts", "vp30-33"), process.env.PYTHONPATH].filter(Boolean).join(delimiter);
@@ -110,8 +112,11 @@ export async function runNative(options) {
       assert.equal(lane.device.packageVersion, report.engine.version);
       assert.equal(lane.device.available, true);
       assert.equal(lane.device.software, false);
-      if (candidateOnly) {
+      if (role === "candidate") {
+        // The Studio shell under test must load the same archive in both modes.
         assert.equal(lane.device.identity?.wheelSha256, report.engine.wheelSha256);
+      }
+      if (candidateOnly) {
         assert.equal(lane.device.identity?.c07NativeMatch, true);
         assert.equal(lane.device.adapterProfile, "forge3d.adapter.v1/candidate-mapscene-frame");
       }

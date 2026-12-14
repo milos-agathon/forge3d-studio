@@ -95,7 +95,7 @@ function TransformEditor({
 
   return (
     <>
-      <Section agentId={`object.${object.id}.transform.section`} title="Transform">
+      <Section id="object-transform" agentId={`object.${object.id}.transform.section`} title="Transform">
         <div className="triple">
           <NumberField agentId={"object."+object.id+".translation.x"} label="X" value={transform.translation.x} disabled={disabled} onCommit={axis("translation", "x")} />
           <NumberField agentId={"object."+object.id+".translation.y"} label="Y" value={transform.translation.y} disabled={disabled} onCommit={axis("translation", "y")} />
@@ -125,7 +125,7 @@ function TransformEditor({
         )}
       </Section>
 
-      <Section agentId={`object.${object.id}.object.section`} title="Object">
+      <Section id="object-state" agentId={`object.${object.id}.object.section`} title="Object">
         <Toggle
           agentId={`object.${object.id}.object.visible`}
           label="Visible"
@@ -172,7 +172,7 @@ function MeshEditor({ object, primitive }: { object: SceneObject; primitive: Pri
   };
 
   return (
-    <Section agentId={`object.${object.id}.mesh.section`} title="Mesh">
+    <Section id="object-primitive" agentId={`object.${object.id}.mesh.section`} title="Mesh">
       <label className="field">
         <span className="field-label">Primitive</span>
         <select
@@ -434,7 +434,7 @@ function AssetsPanel() {
     (entry) => entry.actualBytes === null || entry.actualBytes !== entry.expectedBytes,
   );
   return (
-    <Section agentId="assets.section" title="Assets">
+    <Section id="scene-assets" agentId="assets.section" title="Assets">
       {problems.length > 0 && (
         <p className="hint hint--boxed">
           {problems.length === 1
@@ -1151,7 +1151,7 @@ function MaterialEditor({ object, material }: { object: SceneObject; material: M
     commit({ ...material, baseColor });
   };
   return (
-    <Section agentId={`object.${object.id}.material.section`} title="Material">
+    <Section id="object-material" agentId={`object.${object.id}.material.section`} title="Material">
       <div className="triple">
         <NumberField agentId={`object.${object.id}.material.r`} label="R" value={material.baseColor[0]} step={0.02} min={0} max={1} onCommit={channel(0)} />
         <NumberField agentId={`object.${object.id}.material.g`} label="G" value={material.baseColor[1]} step={0.02} min={0} max={1} onCommit={channel(1)} />
@@ -1222,7 +1222,7 @@ function TerrainEditor({
     terrain.dimensions === null ? "—" : `${terrain.dimensions[0]} × ${terrain.dimensions[1]} px`;
 
   return (
-    <Section agentId={`terrain.${terrain.asset}.terrain.section`} title="Terrain">
+    <Section id="object-terrain" agentId={`terrain.${terrain.asset}.terrain.section`} title="Terrain">
       <div className="readout">
         <dt>DEM</dt>
         <dd>{asset?.name ?? "missing asset"}</dd>
@@ -1253,10 +1253,10 @@ function TerrainEditor({
           className="slider"
           type="range"
           min={32}
-          max={budget.eco ? 64 : 512}
+          max={budget.eco ? 64 : 256}
           step={32}
           value={terrainResolution}
-          style={{ "--pct": `${((terrainResolution - 32) / (budget.eco ? 32 : 480)) * 100}%` } as React.CSSProperties}
+          style={{ "--pct": `${((terrainResolution - 32) / (budget.eco ? 32 : 224)) * 100}%` } as React.CSSProperties}
           onChange={(event) => setTerrainResolution(Number(event.target.value))}
         />
       </label>
@@ -1348,7 +1348,7 @@ function ImportedMesh({ object, asset }: { object: SceneObject; asset: Asset | u
   }, [projectId, projectGeneration, object.id, revision]);
 
   return (
-    <Section agentId={`object.${object.id}.mesh.section`} title="Mesh">
+    <Section id="object-mesh" agentId={`object.${object.id}.mesh.section`} title="Mesh">
       <div className="readout">
         <dt>Source</dt>
         <dd>glTF/GLB asset</dd>

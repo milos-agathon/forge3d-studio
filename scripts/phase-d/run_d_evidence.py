@@ -31,11 +31,12 @@ from PIL import Image
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
+MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 
 EXPECTED_WHEEL_DIGESTS = {
     "c07-candidate": (
-        Path(r"D:\forge3d\cache\phase-c-envs\wheels\final2\forge3d-1.53.1-cp310-abi3-win_amd64.whl"),
-        "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b",
+        Path(r"D:\forge3d\cache\phase-c-envs\wheels\c07r2\forge3d-1.53.1-cp310-abi3-win_amd64.whl"),
+        "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb",
     ),
     "pinned-control-98040910": (
         MAIN_REPO / ".worktrees" / "review-wheels-98040910" / "forge3d-1.49.0-cp310-abi3-win_amd64.whl",
@@ -53,8 +54,8 @@ EXPECTED_WHEEL_DIGESTS = {
         "b250fb266f7e4015df1dd5c8402761bdc55bbbdbd0d6cf5e93744f3487c99f71",
     ),
 }
-C07_NATIVE_SHA256 = "26333f2001cd03fe0e1899335f3fc9be8c83c838d62f2599cd6b6f6fa3aee268"
-CANDIDATE_CLEAN_ENV_PY = Path(r"D:\forge3d\cache\phase-c-envs\candidate-final2\Scripts\python.exe")
+C07_NATIVE_SHA256 = "a8c9cb9976a9862ca49c06e36f8329555452c3a8d4a5177c8c580ffd22b9c526"
+CANDIDATE_CLEAN_ENV_PY = Path(r"D:\forge3d\cache\phase-c-envs\candidate-c07r2\Scripts\python.exe")
 OIDN_VENV_PY = Path(r"D:\forge3d\.venv\Scripts\python.exe")
 
 SEVEN_MANDATORY_CASES = [
@@ -213,7 +214,9 @@ def main() -> int:
         return 2
 
     run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_root = REPO / "output" / "phase-d" / run_id
+    out_root = Path(os.environ.get("FORGE3D_PHASE_D_OUT", REPO / "output" / "phase-d" / run_id)).resolve()
+    if out_root.exists() and any(out_root.iterdir()):
+        raise ValueError("Phase D requires a fresh evidence directory")
     d01_dir = out_root / "D01"
     d02_dir = out_root / "D02"
     d03_dir = out_root / "D03"

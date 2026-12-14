@@ -14,6 +14,22 @@ function start() {
   return { snapshots, published, request: snapshots.forSession(a.sessionId) };
 }
 
+test("a failed command reconciles edits and closed sessions without reviving an obsolete reply", async () => {
+  const { snapshots, published } = start();
+  const applied = { ...a, revision: 1, projectSequence: 1, snapshotSequence: 1 };
+  const replace = reply => snapshots.replace(reply);
+  assert.equal(await snapshots.reconcile(applied, replace), applied);
+  assert.equal(published.at(-1), applied);
+  assert.equal(await snapshots.reconcile(a, replace), applied);
+  assert.equal(await snapshots.reconcile({sessionId:2}, replace), null);
+  assert.equal(published.at(-1), null);
+  assert.equal(await snapshots.reconcile(applied, replace), null);
+  const opened = { ...b, sessionId: 3 };
+  assert.equal(await snapshots.reconcile(opened, replace), opened);
+  assert.equal(await snapshots.reconcile({sessionId:2}, replace), opened);
+  assert.deepEqual(published, [a, applied, null, opened]);
+});
+
 test("overlapping autosave status refreshes publish only the newest live reply", async () => {
   const first = Promise.withResolvers(), latest = Promise.withResolvers(), oldSession = Promise.withResolvers();
   const replies = [first, latest, oldSession];
@@ -47,6 +63,22 @@ test("queued history keeps input order across rejection and project replacement"
   next.resolve();
   await Promise.all([undo, redo]);
   assert.deepEqual(order, ["undo", "new project"]);
+});
+
+test("a replacement drains edits appended while it is waiting for history", async () => {
+  const { snapshots } = start();
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const edit = snapshots.orderHistory(a.sessionId, () => first.promise);
+  let decided = false;
+  const waiting = snapshots.projectAfterHistory(a.sessionId).then(s => { decided = true; return s; });
+  const undo = snapshots.orderHistory(a.sessionId, () => second.promise);
+  first.resolve();
+  await edit;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(decided, false, "decision used the snapshot before the queued undo");
+  second.resolve();
+  await undo;
+  assert.equal(await waiting, a);
 });
 
 test("rapid selection toggles include pending clicks and reconcile out-of-order replies", async () => {

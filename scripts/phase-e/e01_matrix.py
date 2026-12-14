@@ -29,14 +29,15 @@ from e01_inventory import (
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
+MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 REV3_EVIDENCE = (
     MAIN_REPO / "output" / "playwright" / "anvil-peak" / "rev3" / "qualification-20261207T170938732Z"
 )
 
 EXPECTED_WHEELS = {
     "c07-candidate": (
-        Path(r"D:\forge3d\cache\phase-c-envs\wheels\final2\forge3d-1.53.1-cp310-abi3-win_amd64.whl"),
-        "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b",
+        Path(r"D:\forge3d\cache\phase-c-envs\wheels\c07r2\forge3d-1.53.1-cp310-abi3-win_amd64.whl"),
+        "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb",
     ),
     "pinned-control-98040910": (
         MAIN_REPO / ".worktrees" / "review-wheels-98040910" / "forge3d-1.49.0-cp310-abi3-win_amd64.whl",
@@ -59,12 +60,12 @@ EXPECTED_PROFILES = {
 }
 LIVE_PROFILE_TEST = "commands::phase_d::live_profile_roundtrip"
 PIXEL_TEST = "render::tests::the_new_settings_reach_the_pixels"
-C07_NATIVE_SHA256 = "26333f2001cd03fe0e1899335f3fc9be8c83c838d62f2599cd6b6f6fa3aee268"
+C07_NATIVE_SHA256 = "a8c9cb9976a9862ca49c06e36f8329555452c3a8d4a5177c8c580ffd22b9c526"
 OIDN_VENV_PY = Path(r"D:\forge3d\.venv\Scripts\python.exe")
-CANDIDATE_CLEAN_ENV_PY = Path(r"D:\forge3d\cache\phase-c-envs\candidate-final2\Scripts\python.exe")
+CANDIDATE_CLEAN_ENV_PY = Path(r"D:\forge3d\cache\phase-c-envs\candidate-c07r2\Scripts\python.exe")
 C07_ADAPTER_PROBE = Path(r"D:\forge3d\cache\phase-c-envs\runs\adapter-probe-vulkan.json")
 FORGE3D_PHASE_C_REPO = Path(r"D:\forge3d\.worktrees\phase-c-engine-contracts")
-C07_TEST_SOURCE_REVISION = "3990b31613bfdfa582ec42f2208931b2f141e7c8"
+C07_TEST_SOURCE_REVISION = "32ccbde3373d732620c44e7eee1bcb3b4ef7c050"
 C07_LFS_FIXTURES = ("assets/tif/Mount_Fuji_30m.tif", "assets/tif/dem_rainier.tif")
 DETERMINISTIC_UPSTREAM_TEST = (
     "tests/test_anamnesis_inertness.py::test_unqualified_native_profile_retains_real_device_fingerprint"
@@ -72,6 +73,10 @@ DETERMINISTIC_UPSTREAM_TEST = (
 NATIVE_MUTATION_STRESS_TEST = (
     "tests/test_anamnesis_hermeticity.py::test_native_production_10000_mutations_match_independent_fresh_frames"
 )
+SCENE_PACING_TESTS = [
+    "tests/test_anamnesis_scene.py::test_public_scene_600_frame_acceptance",
+    "tests/test_anamnesis_scene.py::test_public_scene_600_frame_fresh_process_acceptance",
+]
 
 SEVEN_MANDATORY_CASES = [
     "tests/test_studio_mesh_composite.py::test_serialized_handoff_mesh_reaches_the_still",
@@ -98,6 +103,7 @@ def run_cmd(
     log_path: Path | None = None,
     timeout: int = 900,
 ) -> dict[str, Any]:
+    started = datetime.now(timezone.utc).isoformat()
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -122,6 +128,8 @@ def run_cmd(
         log_path.write_text(combined, encoding="utf-8")
     return {
         "cmd": cmd,
+        "startedUtc": started,
+        "finishedUtc": datetime.now(timezone.utc).isoformat(),
         "cwd": str(cwd),
         "exitCode": proc.returncode,
         "elapsedMs": elapsed_ms,
@@ -221,7 +229,7 @@ def upstream_suites(out_dir, baseline):
     env.pop("FORGE3D_UPDATE_RECIPE_GOLDENS", None)
     manifest_path = out_dir / "wheel-identity.log"
     identity = run_cmd([str(CANDIDATE_CLEAN_ENV_PY), "-c",
-        "import forge3d, hashlib, pathlib; p = pathlib.Path(forge3d.__file__).with_name('_forge3d.pyd'); print(hashlib.sha256(p.read_bytes()).hexdigest()); print(p)"],
+        "import forge3d._forge3d as native, hashlib, pathlib; p = pathlib.Path(native.__file__); print(hashlib.sha256(p.read_bytes()).hexdigest()); print(p)"],
         cwd=out_dir, env=env, log_path=manifest_path)
     identity["passed"] = identity["passed"] and C07_NATIVE_SHA256 in identity["stdoutTail"].splitlines()
     results = {"recordedSource": source_receipt, "c07InstalledIdentity": identity}
@@ -239,25 +247,42 @@ def upstream_suites(out_dir, baseline):
                              and specialized_execution.get("collectedIds") == [DETERMINISTIC_UPSTREAM_TEST])
     results["deterministicProfile"] = {**specialized, "junit": specialized_execution,
                                       "environment": {"FORGE3D_DETERMINISTIC": "1"}}
+    # These two upstream tests time persisted cache reads. Use independent
+    # local scratch, as with the renderer, and archive the complete results
+    # after measurement. Count the exact two executed IDs once in regression.
+    print("[E01] scenePacing ...", flush=True)
+    scene_xml = out_dir / "scene-pacing.xml"
+    with tempfile.TemporaryDirectory(prefix="studio-e01-scene-") as temp:
+        scene_root = Path(temp) / "scene"
+        scene = run_cmd([*pytest_cmd, "-s", f"--basetemp={scene_root}", f"--junitxml={scene_xml}",
+                         *SCENE_PACING_TESTS], cwd=source, env=env, log_path=out_dir / "scene-pacing.log")
+        if scene_root.is_dir():
+            shutil.copytree(scene_root, out_dir / "scene-pacing", symlinks=True)
+    timed = parse_junit_xml(scene_xml) if scene_xml.is_file() else {}
+    scene["passed"] = (scene["passed"] and timed.get("passed") == len(SCENE_PACING_TESTS)
+                       and sorted(timed.get("collectedIds", [])) == sorted(SCENE_PACING_TESTS))
+    results["scenePacing"] = {**scene, "junit": timed}
     for key in ("upstreamContracts", "upstreamGates", "upstreamSourceText", "upstreamRegression"):
         print(f"[E01] {key} ...", flush=True)
         paths = sorted({node_id.split("::")[0] for node_id in baseline["suites"][key]})
         xml = out_dir / f"{key}.xml"
         separate = key == "upstreamRegression"
-        selection = [f"--deselect={test}" for test in (DETERMINISTIC_UPSTREAM_TEST, NATIVE_MUTATION_STRESS_TEST)] if separate else []
+        isolated = (DETERMINISTIC_UPSTREAM_TEST, NATIVE_MUTATION_STRESS_TEST, *SCENE_PACING_TESTS)
+        selection = [f"--deselect={test}" for test in isolated] if separate else []
         run = run_cmd([*pytest_cmd, f"--junitxml={xml}", f"--basetemp={out_dir / key}", *selection, *paths],
                       cwd=source, env=env, log_path=out_dir / f"{key}.log",
                       timeout=18_000 if separate else 9_000)
         execution = parse_junit_xml(xml) if xml.is_file() else {"collectedIds": [], "skippedIds": {}}
-        executed_ids = execution["collectedIds"] + (specialized_execution.get("collectedIds", []) if separate else [])
+        extra_ids = specialized_execution.get("collectedIds", []) + timed.get("collectedIds", []) if separate else []
+        executed_ids = execution["collectedIds"] + extra_ids
         diff = compare_recorded_inventory(baseline, key, executed_ids)
         allowed = baseline.get("recordedSkips", {}).get(key, {})
         unknown_skips = {name: reason for name, reason in execution["skippedIds"].items()
                          if allowed.get(name) != reason}
         results[key] = {**run, "junit": execution, "inventoryDiff": diff, "unexplainedSkips": unknown_skips,
-                        "separatelyExecuted": specialized_execution.get("collectedIds", []) if separate else [],
+                        "separatelyExecuted": extra_ids,
                         "passed": identity["passed"] and run["passed"] and diff["passed"] and not unknown_skips
-                        and (not separate or specialized["passed"])
+                        and (not separate or (specialized["passed"] and scene["passed"]))
                         and execution.get("failed") == 0 and execution.get("errors") == 0}
 
     # Keep the ordinary regression receipt even if the native stress process terminates.
@@ -356,10 +381,15 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
             # Some existing files are stored with CRLF even in the Git index.
             # Treat a final CR as part of the newline. Spaces and tabs still fail.
             ("git-diff-check", [git_exe, "-c", "core.whitespace=cr-at-eol", "diff", "--check"]),
+            # Keep the older fixture checkout and its recorded inventory intact.
+            # PR 369 also has a distinct, larger set of mandatory contracts.
+            ("merged-contracts", [sys.executable, "scripts/rev3/merged_contracts.py", str(out_dir / "merged")]),
         ]
         for gate_name, cmd in gate_commands:
             print(f"[E01] Gate: {gate_name} ...", flush=True)
             timeout = 2400 if gate_name in {"cargo-clippy", "studio-core", "npm-build", "npm-check"} else 900
+            if gate_name == "merged-contracts":
+                timeout = 5400
             res = run_cmd(cmd, env=base_env, log_path=out_dir / "gates" / f"{gate_name}.log", timeout=timeout)
             results["studioGates"][gate_name] = res
 
@@ -377,13 +407,14 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
             id_cmd = [
                 oidn_py,
                 "-c",
-                "import forge3d, hashlib, json, pathlib, sys; p = pathlib.Path(forge3d.__file__).resolve(); "
+                "import forge3d, forge3d._forge3d as native, hashlib, json, pathlib, sys; p = pathlib.Path(forge3d.__file__).resolve(); "
                 "print(json.dumps({'python': sys.executable, 'file': str(p), 'version': forge3d.__version__, "
-                "'nativeSha256': hashlib.sha256(p.with_name('_forge3d.pyd').read_bytes()).hexdigest()}))",
+                "'native': native.__file__, 'nativeSha256': hashlib.sha256(pathlib.Path(native.__file__).read_bytes()).hexdigest()}))",
             ]
             id_res = run_cmd(id_cmd, env=lane_env, log_path=lane_dir / "identity.log")
             info = json.loads(id_res["stdoutTail"].splitlines()[-1]) if id_res["passed"] else {}
             id_res["passed"] = (id_res["passed"] and Path(info["file"]).is_relative_to(extracted[lane_name])
+                                and Path(info["native"]).resolve().is_relative_to(extracted[lane_name].resolve())
                                 and info["nativeSha256"] == wheel_manifest[lane_name]["nativePydSha256"])
             id_res["engine"] = info
 
@@ -411,6 +442,8 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
                 and focused_summary.get("passed") == 7
                 and focused_summary.get("skipped") == 0
                 and focused_summary.get("failed") == 0
+                and focused_summary.get("errors") == 0
+                and sorted(focused_summary["collectedIds"]) == sorted(SEVEN_MANDATORY_CASES)
             )
 
             # Full registered Python suite
@@ -440,6 +473,7 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
                 and full_summary.get("skipped") == 0
                 and full_summary.get("failed") == 0
                 and full_summary.get("errors") == 0
+                and len(set(full_summary["collectedIds"])) == full_summary["collected"] == full_summary["passed"]
             )
 
             profile_dir = lane_dir / "live-profile"

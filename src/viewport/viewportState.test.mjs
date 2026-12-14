@@ -208,6 +208,33 @@ test("relinks and superseded requests invalidate stale samples", () => {
   assert.equal(model.acceptTerrain(afterExaggeration, brycePreview()).zScale, 4);
 });
 
+test("relief-only edits rebind accepted DEM samples without recycling stale requests or renderer owners", () => {
+  const model=new ViewportModel(bryce,1);
+  const request=model.beginTerrain(terrainObject.id,2);
+  const owner={};
+  const first=model.acceptTerrain(request,brycePreview(),{owner,requestedResolution:3});
+  let prior=first;
+  for(let i=0;i<30;i++){
+    const zScale=.6+.11*i;
+    const object={...terrainObject,kind:{...terrainObject.kind,zScale}};
+    model.setProject({...bryce,scene:{...bryce.scene,objects:[object]}},1,false);
+    const accepted=model.current.terrains.get(terrainObject.id);
+    assert.ok(accepted,"changing relief discarded the accepted heightfield");
+    assert.equal(accepted.preview,first.preview);
+    assert.equal(accepted.heightOrigin,first.heightOrigin);
+    assert.equal(accepted.zScale,zScale);
+    assert.equal(accepted.request.zScale,zScale);
+    assert.equal(accepted.admission.owner,owner);
+    assert.equal(model.isCurrent(accepted.request),true);
+    assert.equal(model.isCurrent(prior.request),false);
+    assert.equal(model.acceptTerrain(prior.request,brycePreview()),undefined);
+    prior=accepted;
+  }
+  model.setProject(bryce,2,false);
+  assert.equal(model.current.terrains.size,0);
+  assert.equal(model.isCurrent(prior.request),false);
+});
+
 test("a successful relink changes revision even when the asset record is identical", () => {
   const model = new ViewportModel(bryce, 1);
   const asset = bryce.assets.find(entry => entry.id === terrainObject.kind.asset);

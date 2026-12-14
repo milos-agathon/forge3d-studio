@@ -126,6 +126,10 @@ export function RemoteDemDialog() {
               resetProbe();
             }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) {
+                if (event.key === "Escape" || event.key === "Enter") event.preventDefault();
+                return;
+              }
               if (event.key === "Enter") void probe();
             }}
           />

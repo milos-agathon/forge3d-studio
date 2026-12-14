@@ -642,6 +642,7 @@ def main() -> int:
     parser.add_argument("--worktree", type=Path, required=True)
     parser.add_argument("--python-exe", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--verify-fixtures", action="store_true", help="Check the existing fixtures without updating them")
     args = parser.parse_args()
 
     started_at_utc = datetime.now(timezone.utc).isoformat()
@@ -654,16 +655,21 @@ def main() -> int:
 
     contract_dir = wt / "contracts" / "renderer-contract" / "v1"
     fixtures_dir = contract_dir / "fixtures"
-    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    if not args.verify_fixtures:
+        fixtures_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Write all golden fixtures deterministically
     fixtures = build_all_fixtures()
     fixture_digests: dict[str, str] = {}
     for rel, content in sorted(fixtures.items()):
         dest = fixtures_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
         text = content if isinstance(content, str) else json.dumps(content, indent=2) + "\n"
-        dest.write_text(text, encoding="utf-8")
+        if args.verify_fixtures:
+            if dest.read_text(encoding="utf-8") != text:
+                raise ValueError(f"Fixture differs from the deterministic generator: {rel}")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
         fixture_digests[rel] = hashlib.sha256(dest.read_bytes()).hexdigest()
 
     # 2. Run Python schema reader
@@ -689,6 +695,8 @@ def main() -> int:
 
     # 4. Compare every single fixture decision between Python and Rust
     all_keys = sorted(set(py_results.keys()) | set(rust_results.keys()))
+    if set(all_keys) != set(fixtures):
+        raise ValueError(f"Fixture inventory mismatch: {set(all_keys) ^ set(fixtures)}")
     mismatches = []
     valid_count = 0
     malformed_count = 0

@@ -38,6 +38,7 @@ export const tauriBridge: StudioBridge = {
 
   state: () => invoke<SessionState | null>("project_state"),
   initialSession: () => invoke<[number, SessionState | null]>("initial_session"),
+  sessionSnapshot: () => invoke("project_state", { withSessionId: true }),
 
   newProject: (name, preset, guard) =>
     invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard }),
@@ -184,6 +185,7 @@ export const tauriBridge: StudioBridge = {
     expectedEngineFingerprint,
     jobId,
     requestId,
+    reserve,
   ) =>
     invoke<RenderAdmissionResult>("check_render_admission", {
       sessionId,
@@ -193,7 +195,9 @@ export const tauriBridge: StudioBridge = {
       expectedEngineFingerprint: expectedEngineFingerprint ?? null,
       jobId: jobId ?? null,
       requestId: requestId ?? null,
+      reserve: reserve ?? false,
     }),
+  renderJobControl: (sessionId,jobId,action) => invoke<boolean>("render_job_control",{sessionId,jobId,action}),
 
   renderFrame: (width, height, quality, view) =>
     invoke<RenderFrame>("render_frame", {

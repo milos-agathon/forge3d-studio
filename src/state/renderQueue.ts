@@ -13,8 +13,8 @@ import type {
  *
  * The viewport scheduler is "newest wins" (a preview is disposable). Offline
  * work is the opposite: a still or a frame sequence is a job that must run to
- * completion, in order, with visible progress and a cancel that stops between
- * frames. This module owns the job state machine and capability admission
+ * completion, in order, with visible progress and job-specific cancellation.
+ * This module owns the job state machine and capability admission
  * mirror; `session.tsx` owns the IPC.
  */
 
@@ -285,7 +285,8 @@ export function patchJob(
   id: string,
   patch: Partial<Omit<RenderJob, "id">>,
 ): RenderJob[] {
-  return jobs.map((job) => (job.id === id ? { ...job, ...patch } : job));
+  return jobs.map((job) => job.id === id && (job.status === "running" || job.status === "queued")
+    ? { ...job, ...patch } : job);
 }
 
 /** The next job the worker should run: the first queued one, or null. */
@@ -371,7 +372,7 @@ export function renderJobFailure(
   ];
   const published = outputFiles.length ? { outputFiles } : {};
   const errorCode =
-    detail && typeof detail.code === "string" ? detail.code : null;
+    detail && typeof detail.code === "string" ? detail.code : rawReceipt?.error?.code ?? null;
   const remediation =
     detail && typeof detail.remediation === "string" ? detail.remediation : null;
   const missingCapabilities =
@@ -388,7 +389,7 @@ export function renderJobFailure(
   const staleProject =
     !staleEngine &&
     (job.sessionId !== currentSessionId || message.includes("studio.session_mismatch"));
-  if (explicitlyCancelled || staleProject || errorCode === "cancelled") {
+  if (explicitlyCancelled || staleProject || errorCode === "cancelled" || message.startsWith("cancelled:")) {
     const code = errorCode ?? (staleProject ? "stale_session_or_engine" : "cancelled");
     const receiptStatus: JobReceipt["status"] =
       outputFiles.length > 0 ? "partial" : staleProject ? "stale" : "cancelled";
@@ -469,48 +470,81 @@ export function reconcileCommandReceiptWithJobs<
     code: string | null;
     message: string;
     jobId?: string;
-    steps: { id: string; status: string; jobId?: string }[];
+    steps: { id: string; status: string; jobId?: string; publishedFiles?: string[] }[];
   },
 >(receipt: T | undefined, jobs: RenderJob[]): T | undefined {
   if (!receipt) return undefined;
   const byId = new Map(jobs.map(job => [job.id, job]));
-  const errors: { index: number; job: RenderJob }[] = [];
-  let changed = false;
-  const steps = receipt.steps.map((step, index) => {
-    if (!step.jobId) return step;
+  const steps = receipt.steps.map(step => {
+    if ((step.id !== "render" && step.id !== "cancel") || !step.jobId) return step;
     const job = byId.get(step.jobId);
     if (!job) return step;
-    changed = true;
-    // A successful cancel command is distinct from the job it stopped.
-    let status = step.status;
-    if (step.id === "render") {
-      if (job.status === "failed" || job.status === "cancelled") {
-        errors.push({ index, job });
-        status = job.status;
-      } else if (job.status === "done") status = "applied";
-    }
-    return { ...step, status, jobStatus: job.status, outputFiles: [...job.outputFiles ?? []],
-      errorCode: job.errorCode ?? null, error: job.error, remediation: job.remediation ?? null };
+    const publishedFiles = [...new Set([...(job.outputFiles ?? []), ...(job.receipt?.publishedFiles ?? [])])];
+    const jobStatus = job.status === "done" ? "completed" : job.status;
+    return { ...step, jobStatus, status: step.id === "cancel" ? step.status : jobStatus,
+      output:job.output, publishedFiles, outputFiles:publishedFiles,
+      errorCode:job.errorCode ?? null, error:job.error, remediation:job.remediation ?? null,
+      partial:job.receipt?.status === "partial" ||
+        (publishedFiles.length > 0 && (job.status === "cancelled" || job.status === "failed")) };
   });
-  if (!changed) return receipt;
-  // An admission, edit or lifecycle failure already terminated this pipeline.
-  // Reconcile outputs without replacing its diagnosis with a later callback.
-  if (receipt.status !== "queued") return { ...receipt, steps };
-  if (errors.length) {
-    const { index, job } = errors[0];
-    const detail = [job.error, job.remediation].filter(Boolean).join(" ");
-    return { ...receipt, steps, status: job.status, code: job.errorCode ?? job.status,
-      failedIndex: index, jobId: job.id,
-      message: "Step " + (index + 1) + " · " + (detail || "Render job " + job.status) };
+  const renders = steps.filter(s => s.id === "render" && s.jobId);
+  if (!renders.length && !steps.some(s => s.id === "cancel" && s.jobId)) return receipt;
+  const publishedFiles = [...new Set(steps.flatMap(s => s.publishedFiles ?? []))];
+  const result = { ...receipt, steps, publishedFiles };
+  if (!renders.length) return result;
+  // Preserve a synchronous rejection of a later step even if a previously
+  // admitted job fails independently.
+  if (!["applied", "queued", "running", "completed"].includes(receipt.status)) return result;
+  const failedIndex = steps.findIndex(s => s.id === "render" && s.jobId && ["failed", "cancelled"].includes(s.status));
+  if (failedIndex >= 0) {
+    const { status, jobId } = steps[failedIndex];
+    const job = byId.get(jobId!);
+    const detail = [job?.error, job?.remediation].filter(Boolean).join(" ");
+    return { ...result, status, jobId, failedIndex, code:job?.errorCode ?? job?.receipt?.error?.code ?? status,
+      message:"Step " + (failedIndex + 1) + " · " + (detail || "Render job " + status) };
   }
-  if (steps.some(step => step.status === "queued")) return { ...receipt, steps };
-  return { ...receipt, steps, status: "applied", message: "Render complete" };
+  if (renders.every(step => step.status === "completed")) {
+    return { ...result, status:"completed", message:"Render complete" };
+  }
+  if (renders.some(step => step.status === "running")) return { ...result, status:"running", message:"Rendering…" };
+  return result;
+}
+
+export function stillFingerprint(snapshot: { revision: number; projectSequence: number }, path: string | undefined, engine: string | null) {
+  if (!engine) throw new Error("Cannot queue a still without a verified engine identity");
+  return JSON.stringify([snapshot.revision, snapshot.projectSequence, path ?? null, engine]);
 }
 
 // A transport retry reuses the same key. A deliberate new Run gets a fresh key.
 // Admission is synchronous, including insertion into the authoritative job list.
 export class StillAdmissions {
   private entries = new Map<string, { fingerprint: string; id: string }>();
+  private checking = new Map<string, { fingerprint: string; result: Promise<string> }>();
+
+  // Share the verification and reservation, not just the subsequent enqueue.
+  // An unknown engine can share a pending verification, but it must obtain
+  // the native fingerprint before reusing a previously accepted key.
+  async request(session: number, key: string, snapshot: { revision: number; projectSequence: number },
+    path: string | undefined, engine: string | null, verifyAndEnqueue: () => Promise<string>) {
+    const scoped = session + ":" + key;
+    const fingerprint = engine ? stillFingerprint(snapshot, path, engine)
+      : JSON.stringify([snapshot.revision, snapshot.projectSequence, path ?? null, null]);
+    const prior = this.entries.get(scoped);
+    if (prior && engine) {
+      if (prior.fingerprint !== fingerprint) throw new Error("Render request ID reused with different arguments");
+      return prior.id;
+    }
+    const pending = this.checking.get(scoped);
+    if (pending) {
+      if (pending.fingerprint !== fingerprint) throw new Error("Render request ID reused with different arguments");
+      return pending.result;
+    }
+    if (this.checking.size >= 256) throw new Error("Render queue is full");
+    const result = Promise.resolve().then(verifyAndEnqueue);
+    this.checking.set(scoped, { fingerprint, result });
+    try { return await result; }
+    finally { this.checking.delete(scoped); }
+  }
 
   admit(session: number, key: string, fingerprint: string, enqueue: () => string, active: (id: string) => boolean) {
     const scoped = session + ":" + key;

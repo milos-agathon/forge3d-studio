@@ -7,9 +7,47 @@
 //!
 //! `cargo test -p studio-core --test performance -- --nocapture` prints them.
 //! `cargo test -p studio-core --test performance -- --ignored` runs the
-//! 10k-object stress case that is deliberately not part of CI.
+//! 10k-object stress cases. The CI stress job also runs these serially.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::time::Instant;
+
+struct TestHeap;
+thread_local! {
+    static CLONE_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+}
+// Measure requested heap bytes for the clone on this thread. Exclude fixture
+// construction, serialization, assertions and allocations in other tests.
+unsafe impl GlobalAlloc for TestHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: this wrapper passes the original allocation layout through.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            let _ = CLONE_BYTES.try_with(|count| {
+                if let Some(total) = count.get() {
+                    count.set(Some(total.saturating_add(layout.size())));
+                }
+            });
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: all allocations above are delegated unchanged to System.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: TestHeap = TestHeap;
+
+pub(crate) fn measure_clone_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    CLONE_BYTES.set(Some(0));
+    let value = f();
+    let bytes = CLONE_BYTES.replace(None).unwrap();
+    (value, bytes)
+}
 
 use studio_core::project::{Project, UNTITLED};
 use studio_core::scene::{MeshObject, ObjectKind, Primitive, SceneObject};
@@ -138,4 +176,45 @@ fn a_ten_thousand_object_scene_still_evaluates() {
     let elapsed = started.elapsed().as_millis();
     eprintln!("stress: 10 000 objects, 2 000 animated × 200 keys, 100 frames in {elapsed} ms");
     assert!(elapsed < 60_000, "stress evaluation took {elapsed} ms");
+}
+
+#[test]
+#[ignore = "measure the 10k-object transaction fixture separately"]
+fn large_transaction_clone_time_and_allocation() {
+    let project = large_project(10_000, 2_000, 200);
+    project.validate().unwrap();
+    for sample in 0..15 {
+        let start = Instant::now();
+        let (copy, bytes) = measure_clone_bytes(|| project.clone());
+        let elapsed = start.elapsed().as_micros();
+        assert!(bytes > 0);
+        assert_eq!(copy, project);
+        eprintln!(
+            "clone sample={sample} objects=10000 elapsed_us={elapsed} allocated_bytes={bytes}"
+        );
+    }
+    let id = project.scene.objects[0].id;
+    let mut editor = studio_core::Editor::new(project);
+    for sample in 0..10 {
+        let started = Instant::now();
+        let revision = editor
+            .apply(studio_core::Command::Batch {
+                commands: vec![
+                    studio_core::Command::RenameObject {
+                        id,
+                        name: format!("Iteration {sample}"),
+                    },
+                    studio_core::Command::SetVisibility {
+                        id,
+                        visible: sample % 2 == 1,
+                    },
+                ],
+            })
+            .unwrap()
+            .revision;
+        let elapsed = started.elapsed().as_micros();
+        assert_eq!(revision, sample + 1);
+        assert_eq!(editor.project().scene.objects[0].id, id);
+        eprintln!("group sample={sample} objects=10000 elapsed_us={elapsed}");
+    }
 }

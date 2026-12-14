@@ -350,9 +350,56 @@ impl Shared {
 struct Activity {
     epoch: u64,
     requests: u32,
+    admitting: u32,
+    jobs: HashMap<String, Arc<OfflineJob>>,
     reserved: bool,
     low_ram: bool,
     idle_since: Option<Instant>,
+}
+
+// Admission starts before the engine probe and ends after the final link.
+// The count is separate from requests actually submitted to the child.
+pub(crate) struct AdmissionLease<'a>(&'a Mutex<Activity>);
+impl Drop for AdmissionLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut a) = self.0.lock() {
+            a.admitting -= 1;
+            a.idle_since = Some(Instant::now());
+        }
+    }
+}
+
+pub(crate) struct OfflineJob {
+    ctx: ReceiptContext,
+    fingerprint: String,
+    last_frame: u64,
+    dispatching: AtomicBool,
+    cancelled: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl OfflineJob {
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) && !self.finished.load(Ordering::SeqCst)
+    }
+
+    // Called while holding the same publication gate as cancel_job. A late
+    // click can never turn an already published still into a cancelled job.
+    pub fn finish_frame(&self, frame: Option<u64>) {
+        if frame.is_none_or(|frame| frame == self.last_frame) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) struct DispatchLease {
+    pub job: Arc<OfflineJob>,
+}
+
+impl Drop for DispatchLease {
+    fn drop(&mut self) {
+        self.job.dispatching.store(false, Ordering::SeqCst);
+    }
 }
 
 struct RequestLease<'a>(&'a Mutex<Activity>);
@@ -388,6 +435,8 @@ impl Drop for StillLease<'_> {
 pub struct RenderState {
     stills: Mutex<HashMap<(u64, String), Arc<AtomicBool>>>,
     activity: Mutex<Activity>,
+    /// Only the job owning the serialized child can request its retirement.
+    owner: Mutex<Option<Arc<OfflineJob>>>,
     session: Mutex<Option<Session>>,
     shared: Arc<Shared>,
     /// One request at a time. The service is a single-threaded stdio loop, and
@@ -425,6 +474,7 @@ impl RenderState {
             shared: Arc::new(Shared::new()),
             request: Mutex::new(()),
             activity: Mutex::default(),
+            owner: Mutex::default(),
             publish_gate: Mutex::new(()),
             generation: AtomicU64::new(0),
             cancellation: AtomicU64::new(0),
@@ -448,6 +498,7 @@ impl RenderState {
             shared: Arc::new(Shared::new()),
             request: Mutex::new(()),
             activity: Mutex::default(),
+            owner: Mutex::default(),
             publish_gate: Mutex::new(()),
             generation: AtomicU64::new(0),
             cancellation: AtomicU64::new(0),
@@ -631,6 +682,129 @@ impl RenderState {
         false
     }
 
+    pub(crate) fn admission(&self) -> Result<AdmissionLease<'_>, String> {
+        self.activity.lock().map_err(lock_error)?.admitting += 1;
+        Ok(AdmissionLease(&self.activity))
+    }
+
+    pub(crate) fn reserve_job(
+        &self,
+        ctx: &ReceiptContext,
+        fingerprint: &str,
+        last_frame: u64,
+    ) -> Result<(), String> {
+        let mut a = self.activity.lock().map_err(lock_error)?;
+        if a.jobs.len() >= 256 || a.jobs.contains_key(&ctx.job_id) {
+            return Err("Renderer busy: queue full or duplicate job ID".into());
+        }
+        if !matches!(ctx.kind.as_str(), "still" | "keyed-frame")
+            || fingerprint.is_empty()
+            || ctx.job_id.is_empty()
+        {
+            return Err("Missing offline job or engine identity".into());
+        }
+        a.jobs.insert(
+            ctx.job_id.clone(),
+            Arc::new(OfflineJob {
+                ctx: ctx.clone(),
+                fingerprint: fingerprint.to_owned(),
+                last_frame,
+                cancelled: false.into(),
+                finished: false.into(),
+                dispatching: false.into(),
+            }),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn find_job(
+        &self,
+        session: u64,
+        id: &str,
+    ) -> Result<Option<Arc<OfflineJob>>, String> {
+        Ok(self
+            .activity
+            .lock()
+            .map_err(lock_error)?
+            .jobs
+            .get(id)
+            .filter(|job| job.ctx.session_id == session)
+            .cloned())
+    }
+
+    pub(crate) fn bind_job(
+        &self,
+        ctx: &ReceiptContext,
+        engine: Option<&str>,
+    ) -> Result<Option<DispatchLease>, String> {
+        let a = self.activity.lock().map_err(lock_error)?;
+        // Direct native exports have no queue. They hold an admission lease
+        // throughout the call and still pass the native engine checks.
+        let Some(job) = a.jobs.get(&ctx.job_id) else {
+            return Ok(None);
+        };
+        if job.ctx.session_id != ctx.session_id
+            || job.ctx.sequence != ctx.sequence
+            || job.ctx.revision != ctx.revision
+            || job.ctx.kind != ctx.kind
+            || engine != Some(&job.fingerprint)
+            || (ctx.kind == "still" && ctx.request_id != job.ctx.request_id)
+            || (ctx.kind == "keyed-frame"
+                && (ctx.sequence_id.as_ref() != Some(&ctx.job_id)
+                    || ctx.frame_index.is_none_or(|n| {
+                        n > job.last_frame
+                            || ctx.request_id != format!("{}:frame-{n}", job.ctx.request_id)
+                    })))
+        {
+            return Err("stale_session_or_engine: frozen job identity changed".into());
+        }
+        if job.cancelled() {
+            return Err("cancelled: job cancelled before dispatch".into());
+        }
+        if job.finished.load(Ordering::SeqCst) || job.dispatching.swap(true, Ordering::SeqCst) {
+            return Err("Renderer busy: job already dispatched".into());
+        }
+        Ok(Some(DispatchLease { job: job.clone() }))
+    }
+
+    pub(crate) fn release_job(&self, session: u64, id: &str) -> Result<bool, String> {
+        let mut a = self.activity.lock().map_err(lock_error)?;
+        if !a.jobs.get(id).is_some_and(|job| {
+            job.ctx.session_id == session && !job.dispatching.load(Ordering::SeqCst)
+        }) {
+            return Ok(false);
+        }
+        a.jobs.remove(id);
+        a.idle_since = Some(Instant::now());
+        Ok(true)
+    }
+
+    pub(crate) fn cancel_job(&self, session: u64, id: &str) -> Result<bool, String> {
+        let Some(job) = self.find_job(session, id)? else {
+            return Ok(false);
+        };
+        // Signal first. The publishing thread could otherwise reacquire an
+        // unfair mutex for every later file before this waiter ever runs.
+        // Wait for the in-flight write before acknowledging the cancellation.
+        job.cancelled.store(true, Ordering::SeqCst);
+        {
+            let _gate = self.lock_publish_gate();
+            if job.finished.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+        }
+        // Do not touch the global cancellation epoch. The next request may
+        // already be waiting and must keep its own admission.
+        let owner = self.owner.lock().map_err(lock_error)?;
+        if owner
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &job))
+        {
+            self.retire_with_timeout(Duration::from_millis(250));
+        }
+        Ok(true)
+    }
+
     pub fn configure(&self, low_ram: bool, reserved: bool) -> Result<u64, String> {
         let mut activity = self.activity.lock().map_err(lock_error)?;
         activity.low_ram = low_ram;
@@ -664,6 +838,8 @@ impl RenderState {
         let activity = self.activity.lock().map_err(lock_error)?;
         if activity.epoch != epoch
             || activity.reserved
+            || activity.admitting != 0
+            || !activity.jobs.is_empty()
             || activity.requests != 0
             || (!manual
                 && (!activity.low_ram
@@ -731,7 +907,16 @@ impl RenderState {
             activity.low_ram
         };
         let _lease = RequestLease(&self.activity);
-        let result = self.render_locked(cancellation, engine, dem, payload, timeout, low_ram, None);
+        let result = self.render_locked(
+            cancellation,
+            engine,
+            dem,
+            payload,
+            timeout,
+            low_ram,
+            None,
+            None,
+        );
         drop(request_guard);
         result
     }
@@ -799,7 +984,7 @@ impl RenderState {
         payload: &mut serde_json::Value,
         timeout: Duration,
     ) -> Result<RenderFrame, RenderCallError> {
-        self.render_admitted(self.cancel_epoch(), engine, dem, payload, timeout)
+        self.render_admitted(self.cancel_epoch(), engine, dem, payload, timeout, None)
     }
 
     pub(crate) fn cancel_epoch(&self) -> u64 {
@@ -824,10 +1009,12 @@ impl RenderState {
         dem: &str,
         payload: &mut serde_json::Value,
         timeout: Duration,
+        job: Option<&Arc<OfflineJob>>,
     ) -> Result<RenderFrame, RenderCallError> {
-        self.render_admitted_job(cancellation, engine, dem, payload, timeout, None)
+        self.render_admitted_job(cancellation, engine, dem, payload, timeout, job, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_admitted_job(
         &self,
         cancellation: u64,
@@ -835,6 +1022,7 @@ impl RenderState {
         dem: &str,
         payload: &mut serde_json::Value,
         timeout: Duration,
+        job: Option<&Arc<OfflineJob>>,
         lease: Option<&StillLease<'_>>,
     ) -> Result<RenderFrame, RenderCallError> {
         // Serialise first, then start the clock: a viewport frame queued behind
@@ -846,15 +1034,19 @@ impl RenderState {
         };
         let _lease = RequestLease(&self.activity);
         let _request = self.request.lock().map_err(lock_error)?;
-        self.render_locked(
+        *self.owner.lock().map_err(lock_error)? = job.cloned();
+        let result = self.render_locked(
             cancellation,
             engine,
             dem,
             payload,
             timeout,
             low_ram,
+            job,
             lease.map(|l| l.cancelled.as_ref()),
-        )
+        );
+        *self.owner.lock().map_err(lock_error)? = None;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -866,8 +1058,20 @@ impl RenderState {
         payload: &mut serde_json::Value,
         timeout: Duration,
         low_ram: bool,
+        job: Option<&Arc<OfflineJob>>,
         still: Option<&AtomicBool>,
     ) -> Result<RenderFrame, RenderCallError> {
+        let check = || {
+            if job.is_some_and(|j| j.cancelled()) {
+                Err(RenderCallError {
+                    message: "Render job cancelled".into(),
+                    error_code: Some("cancelled".into()),
+                    mesh_report: None,
+                })
+            } else {
+                self.check_cancel(cancellation, still)
+            }
+        };
         // The service configures itself from its header line; the render key is
         // (dem, zScale) and both can change without a session restart.
         let z_scale = payload
@@ -875,9 +1079,11 @@ impl RenderState {
             .and_then(|value| value.as_f64())
             .unwrap_or(1.0)
             .clamp(0.1, 50.0);
-        self.check_cancel(cancellation, still)?;
-        if let Err(err) = self.ensure_session(engine, dem, z_scale, low_ram, cancellation, still) {
-            self.check_cancel(cancellation, still)?;
+        check()?;
+        if let Err(err) =
+            self.ensure_session(engine, dem, z_scale, low_ram, cancellation, job, still)
+        {
+            check()?;
             if err.contains("exited unexpectedly") || err.contains("could not configure") {
                 self.handle_child_crash(&err);
                 return Err(RenderCallError {
@@ -897,7 +1103,7 @@ impl RenderState {
 
         {
             let mut guard = self.session.lock().map_err(lock_error)?;
-            self.check_cancel(cancellation, still)?;
+            check()?;
             let session = guard
                 .as_mut()
                 .ok_or_else(|| "the renderer is not running".to_owned())?;
@@ -986,9 +1192,17 @@ impl RenderState {
         Ok(RenderFrame {
             produced_files,
             output_files: Vec::new(),
-            width: reply.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            height: reply.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            ms: reply.get("ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            width: reply
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or(0),
+            height: reply
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or(0),
+            ms: reply.get("ms").and_then(|v| v.as_f64()).unwrap_or(-1.0),
             render_path: reply
                 .get("renderPath")
                 .and_then(|path| path.as_str())
@@ -1071,6 +1285,7 @@ impl RenderState {
         push_log(&self.shared, "renderer stopped".to_owned());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_session(
         &self,
         engine: &crate::forge3d::EngineStatus,
@@ -1078,6 +1293,7 @@ impl RenderState {
         z_scale: f64,
         low_ram: bool,
         cancellation: u64,
+        job: Option<&Arc<OfflineJob>>,
         still: Option<&AtomicBool>,
     ) -> Result<(), String> {
         {
@@ -1178,6 +1394,7 @@ impl RenderState {
         crate::forge3d::configure_python_command(&mut command, engine.python_path.as_deref());
         let spawn_guard = self.lock_publish_gate();
         if self.cancel_epoch() != cancellation
+            || job.is_some_and(|job| job.cancelled())
             || still.is_some_and(|flag| flag.load(Ordering::SeqCst))
         {
             return Err("renderer stopped before startup".into());
@@ -4079,7 +4296,7 @@ mod tests {
             }
         }
         for candidate in [
-            r"D:\forge3d\cache\phase-c-envs\candidate-final2\Scripts\python.exe",
+            r"D:\forge3d\cache\phase-c-envs\candidate-c07r2\Scripts\python.exe",
             r"D:\forge3d\.venv\Scripts\python.exe",
             "python",
             "python3",
@@ -4149,6 +4366,8 @@ for line in sys.stdin:
         break
     rid = req.get("id", 0)
     action = req.get("testAction", "ok")
+    if "startupHeader" in req:
+        Path(req["startupHeader"]).write_text(json.dumps(cfg), encoding="utf-8")
     if action == "wait_barrier":
         started = req.get("startedFile")
         if started:
@@ -4198,10 +4417,19 @@ for line in sys.stdin:
         let render = Arc::new(RenderState::new_for_test(script, scratch));
 
         // 1. Preview, still, and sequence reuse the exact same child process (both OS handle and Python worker PID).
-        let mut p1 = json!({"zScale": 1.0});
+        let header1 = root.join("high.json");
+        let mut p1 = json!({"zScale": 1.0, "startupHeader": header1});
         let f1 = render
             .render_structured(&eng_a, "dem_a.tif", &mut p1, Duration::from_secs(10))
             .expect("preview render");
+        let read_header = |path: &Path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let wire_high = read_header(&header1);
+        assert_eq!(
+            wire_high,
+            json!({"dem":"dem_a.tif","zScale":1.0,"lowRam":false})
+        );
         let pid1 = render.active_child_pid().expect("child pid");
         let worker_pid1 = f1.render_path.clone();
         assert!(worker_pid1.starts_with("pid:"));
@@ -4258,6 +4486,12 @@ for line in sys.stdin:
         // Active still child PID must NOT have changed or died.
         assert_eq!(render.active_child_pid(), Some(pid1));
 
+        let gen_before_tier = render.current_generation();
+        let epoch = render.configure(true, false).unwrap();
+        assert!(!render.hibernate(epoch, true).unwrap());
+        assert_eq!(render.current_generation(), gen_before_tier);
+        assert_eq!(render.active_child_pid(), Some(pid1));
+        assert_eq!(render.active_requests(), 1);
         std::fs::write(&barrier, b"go").unwrap();
         let still_ok = still_handle
             .join()
@@ -4266,9 +4500,8 @@ for line in sys.stdin:
         assert_eq!(still_ok.render_path, worker_pid1);
 
         // 3. Tier switch (low_ram false -> true) spawns a new child PID cleanly.
-        let gen_before_tier = render.current_generation();
-        let _epoch = render.configure(true, false).unwrap();
-        let mut p_tier = json!({"zScale": 1.0});
+        let header2 = root.join("eco.json");
+        let mut p_tier = json!({"zScale": 1.0, "startupHeader":header2});
         let f_tier = render
             .render_structured(&eng_a, "dem_a.tif", &mut p_tier, Duration::from_secs(10))
             .expect("tier switch render");
@@ -4282,6 +4515,25 @@ for line in sys.stdin:
         }));
         assert!(render.current_generation() > gen_before_tier);
         assert_ne!(f_tier.render_path, worker_pid1);
+        let wire_eco = read_header(&header2);
+        assert_eq!(
+            wire_eco,
+            json!({"dem":"dem_a.tif","zScale":1.0,"lowRam":true})
+        );
+        println!(
+            "worker {worker_pid1} header {wire_high}; after idle {} header {wire_eco}",
+            f_tier.render_path
+        );
+        let next = render
+            .render_structured(
+                &eng_a,
+                "dem_a.tif",
+                &mut json!({"zScale":1.0}),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(next.render_path, f_tier.render_path);
+        assert_eq!(render.active_child_pid(), Some(pid_tier));
 
         // 4. Engine identity change stops stale child immediately via invalidate_for_engine.
         assert!(render.invalidate_for_engine(eng_b.fingerprint()));
@@ -4353,6 +4605,106 @@ for line in sys.stdin:
         assert!(events.iter().any(|e| e.event == "hibernated"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scoped_job_cancellation_wakes_only_its_owner_and_preserves_a_queued_export() {
+        let root =
+            std::env::temp_dir().join(format!("studio-owner-{}", studio_core::ids::new_id()));
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let script = root.join("service.py");
+        std::fs::write(&script, FAKE_SERVICE_PY).unwrap();
+        let eng = fake_engine_status(&resolve_test_python(), "owner");
+        let render = Arc::new(RenderState::new_for_test(script, scratch));
+        let epoch = render.configure(true, false).unwrap();
+        let ctx = ReceiptContext {
+            session_id: 1,
+            revision: 3,
+            sequence: 7,
+            job_id: "A".into(),
+            request_id: "R".into(),
+            kind: "still".into(),
+            frame_index: None,
+            sequence_id: None,
+            expected_files: vec![],
+        };
+        let next = ReceiptContext {
+            job_id: "B".into(),
+            request_id: "S".into(),
+            ..ctx.clone()
+        };
+        for job in [&ctx, &next] {
+            render.reserve_job(job, "engine", 0).unwrap();
+            assert!(render.reserve_job(job, "engine", 0).is_err());
+        }
+        assert!(render.bind_job(&ctx, Some("other")).is_err());
+        assert!(render
+            .bind_job(
+                &ReceiptContext {
+                    sequence: 8,
+                    ..ctx.clone()
+                },
+                Some("engine")
+            )
+            .is_err());
+        let (r, engine, d) = (render.clone(), eng.clone(), root.clone());
+        let started = root.join("accepted");
+        let worker = std::thread::spawn(move || {
+            let bound = r.bind_job(&ctx, Some("engine")).unwrap().unwrap();
+            let mut payload = json!({"zScale":1,"testAction":"wait_barrier",
+                "startedFile":d.join("accepted"),"barrierFile":d.join("hold"),"writeAfterBarrier":d.join("late")});
+            r.render_admitted(
+                r.cancel_epoch(),
+                &engine,
+                "a.tif",
+                &mut payload,
+                Duration::from_secs(30),
+                Some(&bound.job),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists());
+        let pid = render.active_child_pid().unwrap();
+        let global_epoch = render.cancel_epoch();
+        assert!(!render.cancel_job(2, "A").unwrap());
+        assert!(!render.release_job(1, "A").unwrap());
+        assert_eq!(render.active_child_pid(), Some(pid));
+        assert!(render.cancel_job(1, "A").unwrap());
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().error_code.as_deref(),
+            Some("cancelled")
+        );
+        assert!(render.release_job(1, "A").unwrap());
+        assert!(!render.cancel_job(1, "A").unwrap());
+        assert_eq!(render.cancel_epoch(), global_epoch);
+        render.expire_idle_window();
+        assert!(
+            !render.hibernate(epoch, false).unwrap() && !render.hibernate(epoch, true).unwrap()
+        );
+        std::fs::write(root.join("hold"), b"released").unwrap();
+        let b = render.bind_job(&next, Some("engine")).unwrap().unwrap();
+        let mut payload = json!({"zScale":1});
+        render
+            .render_admitted(
+                global_epoch,
+                &eng,
+                "b.tif",
+                &mut payload,
+                Duration::from_secs(10),
+                Some(&b.job),
+            )
+            .unwrap();
+        assert_ne!(render.active_child_pid(), Some(pid));
+        assert!(!root.join("late").exists());
+        drop(b);
+        assert!(render.release_job(1, "B").unwrap());
+        assert!(render.hibernate(epoch, true).unwrap());
+        assert!(render.active_child_pid().is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

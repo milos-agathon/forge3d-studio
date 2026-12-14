@@ -40,7 +40,7 @@ await mkdir(out, { recursive: true });
 const evidence = await mkdtemp(join(out, "e05-"));
 const writeJson = (name, value) => writeFile(join(evidence, name), JSON.stringify(value, null, 2) + "\n");
 const exeSha256 = createHash("sha256").update(await readFile(exe)).digest("hex");
-const candidateWheelSha256 = "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b";
+const candidateWheelSha256 = "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb";
 const supportScope = {
   frozenAtUtc: new Date().toISOString(),
   exeSha256,
@@ -229,7 +229,7 @@ async function discardClose(cdp) {
   if (!cur) return;
   await invoke(cdp, "close_project", {
     withSessionId: true, expectedSession: cur.sessionId, expectedSequence: cur.projectSequence,
-    decision: { kind: "discard" },
+    decision: { kind: "discard", target: { action: "close" } },
   });
   assert.equal(await invoke(cdp, "project_state"), null);
 }

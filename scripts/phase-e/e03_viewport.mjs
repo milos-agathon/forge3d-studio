@@ -14,7 +14,7 @@ import { terrainProjectionLandmarks } from "./e03_registration.mjs";
 const poses = [0, 1];
 const viewportSelector = ".viewport canvas.viewport-canvas:not([hidden])";
 const viewport = `document.querySelector(${JSON.stringify(viewportSelector)})`;
-const candidateWheelSha = "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b";
+const candidateWheelSha = "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb";
 const casePresets = { swiss: "swiss", bryce: "bryce", fuji: "fuji-labels",
   asymmetry: "fuji-labels", luxembourg: "luxembourg-rail" };
 const variants = [
@@ -58,7 +58,7 @@ function importedLandmark(image) {
 async function closeProject(cdp) {
   const session = await invoke(cdp, "project_state");
   if (session) await invoke(cdp, "close_project", { withSessionId: true, expectedSession: session.sessionId,
-    expectedSequence: session.projectSequence, decision: { kind: "discard" } });
+    expectedSequence: session.projectSequence, decision: { kind: "discard", target: { action: "close" } } });
 }
 
 async function launch(exe, log, env, profile, tier, renderer, run) {
@@ -93,6 +93,18 @@ async function addAsset(project, path, kind) {
   return id;
 }
 
+async function keyCamera(cdp, session, camera, label) {
+  const { x, y, z } = camera.transform.translation;
+  const delta = Math.max(0.5, Math.hypot(x, y, z) * 0.02);
+  const edited = await invoke(cdp, "apply_command", { sessionId: session.sessionId,
+    expectedSequence: session.projectSequence, command: { type: "setChannelKeys", id: camera.id,
+      channels: [{ channel: "translationX", keys: poses.map((frame, i) =>
+        ({ frame, value: x + i * delta, interpolation: "linear" })) }] } });
+  assert.ok(edited?.state?.project.timeline.tracks.some(track => track.object === camera.id ||
+    JSON.stringify(track).includes(camera.id)), `${label} camera keys did not commit`);
+  return edited.state;
+}
+
 async function prepareProjects(cdp, root, dir, caseFilter) {
   await mkdir(dir, { recursive: true });
   const abc = join(dir, "abc");
@@ -117,14 +129,8 @@ async function prepareProjects(cdp, root, dir, caseFilter) {
       : await invoke(cdp, "open_project", { path: join(abc, "C.studio3d") });
     const camera = session.project.scene.objects.find(object => object.kind.type === "camera");
     assert.ok(camera, `${label} is missing the reference camera`);
+    await keyCamera(cdp, session, camera, label);
     const { x, y, z } = camera.transform.translation;
-    const delta = Math.max(0.5, Math.hypot(x, y, z) * 0.02);
-    const edited = await invoke(cdp, "apply_command", { sessionId: session.sessionId,
-      expectedSequence: session.projectSequence, command: { type: "setChannelKeys", id: camera.id,
-        channels: [{ channel: "translationX", keys: poses.map((frame, i) =>
-          ({ frame, value: x + i * delta, interpolation: "linear" })) }] } });
-    assert.ok(edited?.state?.project.timeline.tracks.some(track => track.object === camera.id ||
-      JSON.stringify(track).includes(camera.id)), `${label} camera keys did not commit`);
     await invoke(cdp, "save_project", { path: saved, sessionId: session.sessionId });
     await closeProject(cdp);
     const project = await load(saved);
@@ -261,6 +267,13 @@ function acceptedViewport(capture, renderer, after, assets, requireLabels) {
     frameAt: frames.at(-1).startTime };
 }
 
+// CDP captures this fixture at device scale 1. Snap the canvas origin to
+// the composited pixel grid before applying the one-pixel interior crop.
+// Rounding the crop outward can discard an extra row at fractional edges.
+export function viewportClip({ x, y, width, height }) {
+  return { x: Math.round(x) + 1, y: Math.round(y) + 1, width: Math.floor(width - 2), height: Math.floor(height - 2) };
+}
+
 async function captureViewport(cdp, dir, name, renderer, after, project) {
   const kind = renderer === "compatibility" ? "compatibility" : "webgpu";
   const assets = viewportAssets(project);
@@ -279,14 +292,17 @@ async function captureViewport(cdp, dir, name, renderer, after, project) {
   }
   const readiness = await cdp.evaluate(accepted);
   assert.ok(readiness, "The viewport changed while preparing a capture");
-  const view = await cdp.evaluate(`(() => {
+  const geometry = await cdp.evaluate(`(() => {
     const canvas = ${viewport};
     const { x, y, width, height } = canvas.getBoundingClientRect();
-    return { x: Math.ceil(x + 1), y: Math.ceil(y + 1), width: Math.floor(width - 2), height: Math.floor(height - 2),
+    return { bounds: { x, y, width, height }, dpr: window.devicePixelRatio,
       backing: [canvas.width, canvas.height], owner: canvas.className,
       submissions: performance.getEntriesByName(${JSON.stringify("forge3d:viewport:frame:" + kind)}).length,
       backend: document.querySelector("[data-viewport-backend]").textContent.trim() };
   })()`);
+  assert.equal(geometry.dpr, 1, "The parity capture requires one device pixel per CSS pixel");
+  assert.deepEqual([geometry.bounds.width, geometry.bounds.height], [640, 480]);
+  const view = { ...geometry, ...viewportClip(geometry.bounds) };
   const { x, y, width, height } = view;
   assert.equal(view.owner.includes("--compatibility"), kind === "compatibility");
   const clip = { x, y, width, height };
@@ -521,6 +537,22 @@ async function replayScene(cdp, label, path, dir, renderer, engine, trace, repla
     assert.deepEqual(reopened.project.scene.objects.map(item => item.id), state.project.scene.objects.map(item => item.id));
     assert.equal(await digest(path), originalSha);
     actions.protection = { refusal, originalSha, copy, copySha };
+    // A and B have no authored tracks. Use the same native test size and
+    // camera-key procedure as C on the reopened copy, in memory only. The
+    // protected saved layout must still select the Compatibility editor.
+    assert.equal(reopened.terrainCompatibility?.saveRequiresCopy, true);
+    const resized = await invoke(cdp, "apply_command", { sessionId: reopened.sessionId,
+      expectedSequence: reopened.projectSequence, command: { type: "setRenderSettings",
+        render: { ...reopened.project.render, width: 320, height: 240 } } });
+    const scene = resized.state.project.scene;
+    const camera = scene.objects.find(o => o.id === scene.activeCamera);
+    assert.equal(camera?.kind.type, "camera");
+    const keyed = await keyCamera(cdp, resized.state, camera, label);
+    assert.deepEqual(keyed.project.scene.objects, reopened.project.scene.objects);
+    actions.nativeSetup = { camera: camera.id, tracks: keyed.project.timeline.tracks, render: keyed.project.render };
+    actions.native = await nativeOutputs(cdp, dir, keyed, engine, trace);
+    assert.equal(await digest(path), originalSha);
+    assert.equal(await digest(copy), copySha);
   } else {
     assert.notDeepEqual(cameraPoses[0].transform, cameraPoses[1].transform, "The authored keys must move the scene camera");
     assert.notEqual(output[0].sceneSha256, output[1].sceneSha256, "The keyed camera changes must reach viewport pixels");
@@ -614,6 +646,7 @@ export async function runViewportMatrix({ root, dir, releases, provenance, asset
   const sceneNames = caseFilter ? [caseFilter] : ["A", "B", "C", ...Object.keys(casePresets)];
   await mkdir(dir, { recursive: false });
   await json(join(dir, "preregistered.json"), { thresholds, scenes: sceneNames, fixtureDir,
+    protectedNative: "Reopen the protected Save As copy, add camera keys in memory and render at 320 by 240 and 160 by 120. Verify both files after rendering.",
     variants: variants.filter(([name]) => !variantFilter || variantFilter === name),
     editions: Object.keys(releases), nativePreviewDimensions: { default: { normal: [320, 240], lower: [160, 120] },
       luxembourg: { normal: [512, 512], lower: [256, 256] } },
@@ -718,8 +751,14 @@ export async function evaluateViewportMatrix(result, { caseFilter, variantFilter
       const sceneIdentity = JSON.stringify(scene.renderObjects) === JSON.stringify(reference.renderObjects) &&
         scene.renderCamera === reference.renderCamera && JSON.stringify(scene.renderSettings) === JSON.stringify(reference.renderSettings) &&
         JSON.stringify(scene.cameraPoses) === JSON.stringify(reference.cameraPoses);
-      const nativeBytewise = JSON.stringify(scene.native?.files) === JSON.stringify(reference.native?.files);
-      const lowPreviewBytewise = JSON.stringify(scene.native?.previewLow) === JSON.stringify(reference.native?.previewLow);
+      const files = scene.native?.files;
+      const nativeBytewise = ["still", "preview", "key-0", "key-1"].every(
+        key => /^[0-9a-f]{64}$/.test(files?.[key])) && files["key-0"] !== files["key-1"] &&
+        JSON.stringify(files) === JSON.stringify(reference.native?.files) &&
+        JSON.stringify(scene.nativeSetup) === JSON.stringify(reference.nativeSetup);
+      const low = scene.native?.previewLow;
+      const lowPreviewBytewise = /^[0-9a-f]{64}$/.test(low?.sha256) && low.width > 0 && low.height > 0 &&
+        JSON.stringify(low) === JSON.stringify(reference.native?.previewLow);
       const protectedSource = label === "A" || label === "B";
       const compareFrames = async (peer, matchedAppearance, profileChanged = false) => {
         if (!peer) return [];
@@ -741,10 +780,13 @@ export async function evaluateViewportMatrix(result, { caseFilter, variantFilter
       const combinedViews = await compareFrames(reference,
         lane.tier === baselineLane.tier && (protectedSource || lane.renderer === baselineLane.renderer),
         lane.tier !== baselineLane.tier);
-      const combinedPassed = combinedViews.every(view => bothSettingsChanged
-        ? view.registeredSilhouetteIou >= thresholds.silhouetteIou &&
-          Math.max(view.landmarkErrorPx, view.meshLandmarkErrorPx ?? 0) <= 2 * thresholds.landmarkErrorPx
-        : view.passed);
+      const expectedFrames = protectedSource ? [0] : poses;
+      const combinedPassed = combinedViews.length === expectedFrames.length &&
+        expectedFrames.every(frame => scene.viewport[frame] && reference.viewport[frame]) &&
+        combinedViews.every(view => bothSettingsChanged
+          ? view.registeredSilhouetteIou >= thresholds.silhouetteIou &&
+            Math.max(view.landmarkErrorPx, view.meshLandmarkErrorPx ?? 0) <= 2 * thresholds.landmarkErrorPx
+          : view.passed);
       const rendererViews = compareRenderer
         ? await compareFrames(lanes[name.replace("-compat", "-webgpu")]?.scenes[label], protectedSource) : [];
       const profileViews = compareProfile

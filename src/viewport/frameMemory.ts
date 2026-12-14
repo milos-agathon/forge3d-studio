@@ -1,4 +1,247 @@
-import { ecoFrameBudget } from "../state/performanceProfile.ts";
+/** Byte counts are for Studio's own allocations. Process and device memory
+ * measurements are separate. A runtime report may increase this reservation,
+ * but it cannot remove an unreported attachment or the resize overlap. */
+export const ecoFrameBudget = {
+  limit: 384 * 1024 ** 2,
+  fixedReserve: 64 * 1024 ** 2,
+  textureReserve: Math.ceil(4 * 1024 ** 2 * 4 * 4 / 3),
+  bytesPerPixel: 96 + 8 + 20,
+  generations: 2,
+} as const;
+
+export function ecoFrameBytes(pixels: number) {
+  const b = ecoFrameBudget;
+  return b.fixedReserve + b.textureReserve + pixels * b.bytesPerPixel * b.generations;
+}
+
+export const ecoMaxPixels = Math.floor(
+  (ecoFrameBudget.limit - ecoFrameBytes(0)) /
+  (ecoFrameBudget.bytesPerPixel * ecoFrameBudget.generations),
+);
+
+type Size = { width: number; height: number };
+export function drapeMemory(source?: {
+  levels: ReadonlyMap<number, {image?: {data: ArrayBufferView}}>;
+  transferBytes?: number;
+}) {
+  const backing = new Set<ArrayBufferLike>();
+  for (const {image} of source?.levels.values() ?? []) if (image) backing.add(image.data.buffer);
+  return {cached: [...backing].reduce((sum, buffer) => sum + buffer.byteLength, 0), transfer: source?.transferBytes ?? 0};
+}
+
+/** Check the fixed PNG signature and IHDR before allocating decoded pixels.
+ * The native drape producer uses the longer edge as the active tier limit. */
+export function checkDrapeHeader(base64: string, limit: number) {
+  let header: string;
+  try { header = atob(base64.slice(0, 32)); }
+  catch { throw new Error("Invalid imagery PNG header"); }
+  const view = new DataView(Uint8Array.from(header, c => c.charCodeAt(0)).buffer);
+  if (view.byteLength !== 24 || view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a ||
+      view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452) {
+    throw new Error("Invalid imagery PNG header");
+  }
+  const width = view.getUint32(16), height = view.getUint32(20);
+  if (!width || !height || Math.max(width, height) > limit) {
+    throw new Error("Imagery exceeded the active preview limit");
+  }
+}
+
+type Limits = { eco: boolean; runtimeBytes: number; drape: number };
+export interface Footprint { attachments: number; staging: number; readback: number; cpu: number }
+export interface FrameConstraints {
+  webGpu?: boolean;
+  /** Requested edge for a single PCF/PCSS replacement map. Unknown keeps the 4096² bound. */
+  shadowResolution?: number;
+  previousGeneration?: number;
+  texture?: number;
+  pixels?: number;
+  retained?: Footprint;
+  extraBytes?: number;
+  deviceBytes?: number;
+}
+
+function bytes(value: number) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError("Invalid allocation byte count");
+  return value;
+}
+
+export function runtimeFootprint(report: { currentBytes: number; categories: { staging: number; readback: number } },
+  other: { depth: number; map: number; cpu: number }): Footprint {
+  const staging = bytes(report.categories.staging ?? 0);
+  const readback = bytes(report.categories.readback ?? 0);
+  return {
+    attachments: Math.max(0, bytes(report.currentBytes) - staging - readback) + bytes(other.depth) + bytes(other.map),
+    staging, readback, cpu: bytes(other.cpu),
+  };
+}
+
+export function frameLedger({width,height}: Size, budget: Limits, limits: FrameConstraints = {}) {
+  const pixels = bytes(width * height);
+  const textures = Math.ceil(4 * budget.drape ** 2 * 4 * 4/3);
+  // The pinned W12 facade allocates a 4096² depth map plus ~10.5 MB
+  // of IBL and fixed textures. Keep room for buffers too. The ready terrain
+  // packet with the depth mip chain requires 191.33 B/px, versus 86 B/px
+  // for the initial empty surface. Never use the empty cost for a resize.
+  const gpu = !!limits.webGpu;
+  const fixed = ecoFrameBudget.fixedReserve + (gpu ? 12 * 1024**2 : 0);
+  const reserve = fixed + textures;
+  const row = Math.ceil(4 * width / 256) * 256;
+  const attachments = pixels * (gpu ? 192 : 96);
+  const staging = row * height;
+  const readback = row * height;
+  const cpu = pixels * 20;
+  const generation = attachments + staging + readback + cpu;
+  const held = limits.retained;
+  const live = held ? bytes(held.attachments) + bytes(held.staging) + bytes(held.readback) + bytes(held.cpu) : 0;
+  const previous = bytes(limits.previousGeneration ?? 0);
+  // Count the shared fixed allocations once. During replacement the entire
+  // live report, including any larger scene, must also fit with the new size.
+  const overlap = Math.max(budget.eco ? generation : 0, previous, gpu ? live - fixed : live);
+  const resize = reserve + generation + overlap;
+  // API-level traces also see startup overlap while W12 builds its first
+  // terrain packet. Both shadow maps and 357.33 B/px can be live together.
+  // Reserve the entire old 4096² depth map even on a downsize. W12
+  // creates one depth32float layer for the replacement when cascades are
+  // disabled. Both supported filters use depth only. Never reduce the
+  // four-drape reserve, the two-generation floor or the staging allowance.
+  const edge = limits.shadowResolution;
+  const replacement = budget.eco && edge !== undefined && [256, 512, 1024, 2048, 4096].includes(edge)
+    ? edge * edge * 4 : ecoFrameBudget.fixedReserve;
+  const startup = gpu ? reserve + replacement + pixels * 358 + staging + readback + cpu : 0;
+  const total = bytes(Math.max(resize, startup) + bytes(limits.extraBytes ?? 0));
+  const admitted = total <= bytes(budget.runtimeBytes) &&
+    (limits.deviceBytes === undefined || attachments + staging + readback <= bytes(limits.deviceBytes));
+  return { reserve, attachments, staging, readback, cpu, generation, overlap, total, admitted,
+    shared:gpu ? fixed : 0, startup, resize };
+}
+
+/** Before resize, total covers the measured live runtime and the replacement
+ * targets. Afterwards the same runtime still owns the meshes, shadows, IBL,
+ * etc. Count its new report plus the retired size-dependent targets. Adding
+ * the entire previous runtime again would reserve two copies of shared data.
+ * Keep the greater of both high-water values and the Eco two-frame floor. */
+export function measuredFramePeak(ledger: ReturnType<typeof frameLedger>, actual: Footprint,
+  previousGeneration: number, budget: Limits) {
+  const committed = Math.max(ledger.attachments, bytes(actual.attachments)) +
+    Math.max(ledger.staging, bytes(actual.staging)) + Math.max(ledger.readback, bytes(actual.readback)) +
+    Math.max(ledger.cpu, bytes(actual.cpu));
+  const oldTargets = Math.max(bytes(previousGeneration), budget.eco ? ledger.generation : 0);
+  // W12's currentBytes already includes the shared textures. The larger
+  // of its report and the reserved floor governs the submitted frame.
+  return Math.max(ledger.total, bytes(ledger.reserve - ledger.shared + committed + oldTargets));
+}
+
+export class FrameAllocationError extends Error {
+  readonly code = "RESOURCE_LIMIT_EXCEEDED";
+  constructor(cause?: unknown, message = cause === undefined
+    ? "Viewport memory budget exhausted. Reduce the window size, close unused assets or retry the renderer."
+    : "WebGPU resize failed while replacing the frame buffers.") {
+    super(message, {cause});
+  }
+}
+
+// wgpu 29 unwraps createTexture inside a mutable WASM borrow. Letting a
+// synchronous allocation exception cross that boundary traps the instance
+// and even dispose() fails. Scope this guard to one device and one synchronous
+// resize. The document's GPUDevice prototype is never changed.
+export function resizeFrame(resize: () => void, device?: GPUDevice) {
+  const own = device && Object.getOwnPropertyDescriptor(device, "createTexture");
+  let refusal: FrameAllocationError | undefined;
+  let guarded = false;
+  if (device && (own ? own.configurable : Object.isExtensible(device))) {
+    const create = device.createTexture.bind(device);
+    const allocate = (descriptor: GPUTextureDescriptor) => {
+      if (!refusal) {
+        try { return create(descriptor); }
+        catch (error) {
+          if (!allocationFailure(error)) throw error;
+          refusal = new FrameAllocationError(error);
+          device.destroy();
+        }
+      }
+      // On a destroyed device this produces an invalid handle. It can only
+      // unwind the pending call. Never submit work or retry the failed size.
+      return create({ ...descriptor, size: [1,1,1], mipLevelCount: 1 });
+    };
+    Object.defineProperty(device, "createTexture", {value: allocate, configurable: true});
+    guarded = true;
+  }
+  try { resize(); }
+  catch (error) {
+    if (refusal) throw refusal;
+    // Keep the existing trap fallback for non-extensible browser objects.
+    if (error instanceof Error && "code" in error && error.code === "INTERNAL_ERROR" && error.message === "unreachable")
+      throw new FrameAllocationError(error);
+    throw error;
+  } finally {
+    if (guarded && device) {
+      if (own) Object.defineProperty(device, "createTexture", own);
+      else Reflect.deleteProperty(device, "createTexture");
+    }
+  }
+  if (refusal) throw refusal;
+}
+
+export function planFrame(size: Size, budget: Limits, limits: FrameConstraints = {}) {
+  if (size.width === 0 || size.height === 0) return undefined;
+  const texture = limits.texture ?? 8192;
+  const pixels = limits.pixels ?? Number.MAX_SAFE_INTEGER;
+  if (![size.width, size.height, texture, pixels].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new RangeError("Invalid viewport dimensions or device limits");
+  }
+  const max = Math.min(1, texture/Math.max(size.width, size.height),
+    Math.sqrt(pixels/(size.width * size.height)));
+  const at = (scale: number) => {
+    const width = Math.max(1, Math.floor(size.width * scale));
+    const height = Math.max(1, Math.floor(size.height * scale));
+    const ledger = frameLedger({width,height}, budget, limits);
+    return {width,height,ledger};
+  };
+  const full = at(max);
+  if (full.ledger.admitted && full.width*full.height <= pixels) return full;
+  // Search only the monotone byte calculation. No trial allocation is made.
+  let lo = 0, hi = max, best = at(0);
+  if (!best.ledger.admitted) throw new FrameAllocationError();
+  for (let i=0; i<24; i++) {
+    const mid = (lo + hi)/2, sample = at(mid);
+    if (sample.ledger.admitted && sample.width*sample.height <= pixels) {
+      lo = mid;
+      best = sample;
+    } else hi = mid;
+  }
+  return best;
+}
+
+export function allocationFailure(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const {name,code,message} = error as {name?: string;code?: string;message?: string};
+  return code === "RESOURCE_LIMIT_EXCEEDED" || code === "OUT_OF_MEMORY" ||
+    name === "GPUOutOfMemoryError" || name === "QuotaExceededError" ||
+    (code === "INTERNAL_ERROR" && /allocation (refus|fail)|out of memory|array buffer allocation/i.test(message ?? "")) ||
+    ((name === "RangeError" || name === "InvalidStateError") &&
+      /allocat|memory|array (buffer|length)|typed array|image data/i.test(message ?? ""));
+}
+
+/** Owned by one renderer. Failed sizes stay retired until an explicit retry
+ * or a new owner. Gesture redraws cannot trigger a grow/shrink loop. */
+export class AllocationRecovery {
+  private reductions = 0;
+  private ceiling = Number.MAX_SAFE_INTEGER;
+  get attempt() { return this.reductions; }
+  plan(size: Size, budget: Limits, limits: FrameConstraints = {}) {
+    return planFrame(size, budget, {...limits, pixels: Math.min(this.ceiling, limits.pixels ?? this.ceiling)});
+  }
+  reduce(size: Size, error: unknown) {
+    if (!allocationFailure(error) || this.reductions >= 3 || size.width * size.height <= 1) return false;
+    this.ceiling = Math.max(1, Math.floor(Math.min(this.ceiling,size.width * size.height) / 2));
+    this.reductions++;
+    return true;
+  }
+  reset() {
+    this.reductions = 0;
+    this.ceiling = Number.MAX_SAFE_INTEGER;
+  }
+}
 
 type FrameSize = { width: number; height: number };
 type Memory = {
@@ -37,12 +280,7 @@ function isMemoryError(error: unknown) {
     (error instanceof Error && /out of memory|allocation|quota|memory budget/i.test(error.name + " " + error.message));
 }
 
-export function readbackReserve(width: number, height: number) {
-  // Two readback planes (identity and depth) with WebGPU row padding.
-  return Math.ceil(width * 4 / 256) * 256 * height * 2;
-}
-
-class FrameAllocationError extends Error {}
+class LegacyFrameAllocationError extends Error {}
 
 export function withFrameLimit<T>(requested: FrameSize, maxPixels: number, maxDimension: number, memory: Memory,
   allocate: (size: FrameSize, attempt: number, reserved: number) => T, firstAttempt = 0): T {
@@ -57,7 +295,7 @@ export function withFrameLimit<T>(requested: FrameSize, maxPixels: number, maxDi
       cause = error;
     }
   }
-  throw new FrameAllocationError(cause ? "Viewport allocation failed. Reduce the window size or retry." :
+  throw new LegacyFrameAllocationError(cause ? "Viewport allocation failed. Reduce the window size or retry." :
     "Viewport exceeds the memory budget. Reduce the window size or retry.", { cause });
 }
 
@@ -79,7 +317,7 @@ export class RasterFrames {
   private spare?: RasterFrame;
   private pending?: RasterFrame;
   private reduced?: { key: string; pixels: number };
-  private exhausted?: { key: string; error: FrameAllocationError };
+  private exhausted?: { key: string; error: LegacyFrameAllocationError };
   get active() { return this.current; }
   get retainedBytes() {
     return (this.current?.bytes ?? 0) + (this.spare?.bytes ?? 0) + (this.pending?.bytes ?? 0);
@@ -110,7 +348,7 @@ export class RasterFrames {
         return candidate;
       });
     } catch (error) {
-      if (error instanceof FrameAllocationError) this.exhausted = { key, error };
+      if (error instanceof LegacyFrameAllocationError) this.exhausted = { key, error };
       throw error;
     }
   }

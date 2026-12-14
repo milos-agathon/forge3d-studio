@@ -1,0 +1,106 @@
+{
+  "_note": "Technical inventory from the Phase F register. The list records licenses to check. It conveys no approval. Product owners and counsel must confirm the terms and data provenance before redistribution.",
+  "permitted": [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC-BY-4.0",
+    "CC0-1.0",
+    "ISC",
+    "LicenseRef-Copernicus-Data-Policy",
+    "LicenseRef-Microsoft-WebView2-Runtime-Redistributable",
+    "LicenseRef-US-Government-Public-Domain",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "ODbL-1.0",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib"
+  ],
+  "attributionRequired": [
+    "CC-BY-4.0",
+    "LicenseRef-Copernicus-Data-Policy",
+    "ODbL-1.0"
+  ],
+  "starterData": {
+    "assets/gpkg/Mount_Fuji_places.gpkg": {
+      "sha256": "9e46ad2e55ba9b945b3dc5c29ad29e80d881a32d4a90ecf8a2637f864567a530",
+      "source": "OpenStreetMap extract",
+      "license": "ODbL-1.0",
+      "attribution": "© OpenStreetMap contributors",
+      "evidence": "osm_id",
+      "note": "Every feature table carries OpenStreetMap ids (osm_id)."
+    },
+    "assets/gpkg/luxembourg_rail.gpkg": {
+      "sha256": "980dc1659c712c67a80c9b57acf31eb3b26b14213f69a5c6c7f7ffb84385e1ec",
+      "source": "OpenStreetMap extract",
+      "license": "ODbL-1.0",
+      "attribution": "© OpenStreetMap contributors",
+      "evidence": "osm_id",
+      "note": "Every feature table carries OpenStreetMap ids (osm_id)."
+    },
+    "assets/tif/Bryce_Canyon_1024.tif": {
+      "sha256": "5d6f34b93f2c8a2d18ee077629b2b940e3a0ac610625854abb25f51fe37767db",
+      "source": "USGS 3DEP 1 m lidar DEM, project UT_Southern_QL1_2018, tile x39y417, downsampled to 1024 x 1024",
+      "license": "LicenseRef-US-Government-Public-Domain",
+      "credit": "3DEP data courtesy of the U.S. Geological Survey",
+      "note": "Same bounds as the forge3d Bryce_Canyon.tif, which matches the USGS tile to within 0.01 m; this file matches it downsampled (median difference 0.02 m). USGS requests, but does not require, the credit."
+    },
+    "assets/tif/Bryce_Canyon_naip.tif": {
+      "sha256": "8a5ee2f2374ff17bb77daf5beedf647227f5e26f57a6e44bd3612a12f063bdf0",
+      "source": "USDA Farm Service Agency, National Agriculture Imagery Program (NAIP)",
+      "license": "LicenseRef-US-Government-Public-Domain",
+      "note": "README.md names this file the Bryce NAIP orthophoto. NAIP imagery is a US federal work in the public domain."
+    },
+    "assets/tif/Mount_Fuji_30m.tif": {
+      "sha256": "cff39b4e02d7ba13c48f3d8b1a4080d40ada753ade62fa951459fe4e01e98b48",
+      "source": "SRTM 1 arc-second (NASA/NGA, distributed by USGS), tile N35E138",
+      "license": "LicenseRef-US-Government-Public-Domain",
+      "credit": "SRTM data courtesy of the U.S. Geological Survey",
+      "note": "Matches SRTM N35E138 resampled onto its grid: median difference 0.23 m, correlation 1.0. Copernicus GLO-30 differs by 3.2 m. USGS requests, but does not require, the credit."
+    },
+    "assets/tif/luxembourg_dem.tif": {
+      "sha256": "c332f7abb41a911449596f86277e05ef340cef37620115c1c78a56af35cc83e8",
+      "source": "EU-DEM v1.0 (Copernicus Land Monitoring Service) through the AWS Terrain Tiles (Tilezen), zoom 12",
+      "license": "LicenseRef-Copernicus-Data-Policy",
+      "attribution": "Produced using Copernicus data and information funded by the European Union - EU-DEM layers",
+      "note": "Matches the terrarium tiles at zoom 12 to integer rounding (median difference 0.5 m, correlation 1.0). The tiles' X-Imagery-Sources header names eudem/eudem_dem_5deg_n45e005.tif and n50e005.tif. Copernicus data may be redistributed with this attribution."
+    },
+    "assets/tif/switzerland_dem.tif": {
+      "sha256": "d09d229fa265749720a6b4bd40c440799f43286bf2d401d732ea77f89d0bd478",
+      "source": "EU-DEM v1.0 (Copernicus Land Monitoring Service) through the AWS Terrain Tiles (Tilezen), zoom 11",
+      "license": "LicenseRef-Copernicus-Data-Policy",
+      "attribution": "Produced using Copernicus data and information funded by the European Union - EU-DEM layers",
+      "note": "Matches the terrarium tiles at zoom 11 to integer rounding (median difference 0.5 m, correlation 1.0). The tiles' X-Imagery-Sources header names eudem/eudem_dem_5deg_n45e005.tif and n50e005.tif. Copernicus data may be redistributed with this attribution."
+    },
+    "assets/tif/switzerland_land_cover.tif": {
+      "sha256": "6b254585be4982ed9e8da63b8536ecc2f5fa4c64c6545db06c73eb1fe39a8f7f",
+      "source": "Esri 10 m Annual Land Use/Land Cover from Sentinel-2 (Impact Observatory, Microsoft, Esri), closest match 2023",
+      "license": "CC-BY-4.0",
+      "attribution": "Esri 10 m Annual Land Use/Land Cover by Impact Observatory, Microsoft and Esri (CC BY 4.0). Cropped and rendered in color.",
+      "note": "An RGB rendering in the dataset's exact class palette. Class agreement with the annual releases peaks at 2023 (97.3%, 2022 96.6%). CC BY 4.0 requires crediting the licensors."
+    }
+  },
+  "binaries": {
+    "forge3d-studio-shell.exe": {
+      "source": "This repository",
+      "license": "Apache-2.0 OR MIT",
+      "note": "Linked crates and bundled npm packages are checked separately."
+    },
+    "uninstall.exe": {
+      "source": "Generated by NSIS (https://nsis.sourceforge.io)",
+      "license": "Zlib",
+      "note": "NSIS-generated installers and uninstallers may be distributed under the NSIS zlib/libpng license."
+    },
+    "$TEMP/MicrosoftEdgeWebView2RuntimeInstaller.exe": {
+      "source": "Microsoft Edge WebView2 Runtime installer",
+      "license": "LicenseRef-Microsoft-WebView2-Runtime-Redistributable",
+      "note": "Microsoft permits applications to redistribute the WebView2 Runtime installers. The signature check requires Microsoft's signature on it."
+    }
+  }
+}

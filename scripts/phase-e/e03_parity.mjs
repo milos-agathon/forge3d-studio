@@ -7,6 +7,7 @@ import { parseArgs } from "node:util";
 import { sha256File, snapshotPackagingSources } from "../package-windows-inputs.mjs";
 import { runViewportMatrix } from "./e03_viewport.mjs";
 import { nativeReplays } from "./e03_native_replay.mjs";
+import { vp34Verdict } from "./vp34.mjs";
 
 const options = Object.fromEntries(["package-dir", "extract-dir", "payload-report", "field-shell", "field",
   "python", "wheel-dir", "verify-wheel", "control-wheel-dir", "control-verify-wheel", "out", "vp-only",
@@ -36,7 +37,7 @@ for (const exe of [shell, ...Object.values(editions)]) assert.equal(await sha256
 const webPin = (await readJson(join(root, "package.json"))).dependencies["@forge3d/web"];
 assert.equal(webPin, "file:vendor/forge3d-web/forge3d-web-d0569a15-vp26-studio.tgz");
 const candidateWheelSha256 = await sha256File(resolve(values["verify-wheel"]));
-assert.equal(candidateWheelSha256, "0fb1c6277dffa33381e84f2be58897c0a3792b1a5a3c328079bfba2341f9389b");
+assert.equal(candidateWheelSha256, "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb");
 const env = { ...process.env, FORGE3D_STUDIO_REPLAY_FRONTEND: join(pkg, "frontend"), FORGE3D_NO_BOOTSTRAP: "1",
   FORGE3D_EVIDENCE_STRICT_TIMEOUTS: "1",
   PYTHONNOUSERSITE: "1", PYTHONDONTWRITEBYTECODE: "1", WGPU_BACKEND: "vulkan", WGPU_BACKENDS: "vulkan",
@@ -116,9 +117,17 @@ for (const [name, command, scope] of specs) {
     timedOut: timeouts || run.error?.code === "ETIMEDOUT", tail: log.slice(-1000),
     passed: run.status === 0 && !run.error && !timeouts && child?.passed === true &&
       (name !== "vp32-native" || child?.engine?.wheelSha256 === candidateWheelSha256) };
+  if (name === "vp36") {
+    const verdict = vp34Verdict(child, provenance.shellSha256, candidateWheelSha256);
+    const path = join(out, "vp34-verdict.json");
+    await writeFile(path, JSON.stringify(verdict, null, 2) + "\n");
+    report.vpProcedures.vp34 = { evidencePath: path, replay: evidencePath,
+      passed: verdict.passed && report.vpProcedures.vp36.passed };
+  }
   await writeReport();
 }
-report.passed = report.parityMatrix?.passed === true && specs.every(([name]) => report.vpProcedures[name]?.passed === true);
+report.passed = report.parityMatrix?.passed === true && report.vpProcedures.vp34?.passed === true &&
+  specs.every(([name]) => report.vpProcedures[name]?.passed === true);
 await writeReport();
 console.log(`[E03] passed=${report.passed}`);
 process.exitCode = report.passed ? 0 : 1;

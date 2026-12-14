@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { useSession } from "../state/session-context";
+import { previewProfile } from "../state/performanceProfile";
 import {
   FileIcon,
   FolderIcon,
@@ -29,7 +30,8 @@ export function TopBar({
   onRetryWebGpu(): void;
   onWorkspace(workspace: "scene" | "cartography"): void;
 }) {
-  const { tier, setTier, budget, state, actions, busy } = useSession();
+  const { tier, setTier, requestedResolution, state, actions, busy } = useSession();
+  const profile = previewProfile(tier, requestedResolution);
   const [menuOpen, setMenuOpen] = useState<"file" | "view" | false>(false);
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -211,13 +213,21 @@ export function TopBar({
             </button>
             <div className="menu__separator" />
             <span className="menu__heading">Performance</span>
-            <p className="menu__profile-detail">
-              {tier === "auto" ? "Auto uses High while device qualification is pending." :
-                tier === "eco" ? "Eco selected for previews." : "High selected for previews."}
-              {" "}Preview limits are {budget.maxDpr}× DPR and {budget.drape}px drapes.
+            <p className="menu__profile-detail" id="preview-limits" data-agent-id="profile.limits">
+              <strong>Requested {{auto: "Auto", high: "High", eco: "Eco"}[tier]} · Effective {profile.effective === "eco" ? "Eco" : "High"}</strong>
+              <br />{profile.reason === "pending" ? "Auto uses High while device qualification is pending." : "Manual preview setting."}
+              {" "}Export settings stay unchanged.
+              <br />DPR ≤ {profile.maxDpr}× · drapes ≤ {profile.drape} px
+              <br />Local grid {profile.localGrid} (requested {profile.requestedGrid}, max {profile.gridLimit})
+              <br />Remote grids {profile.remote.join(" / ")}
+              <br />Compatibility pixels, moving / idle
+              <br />{profile.moving.toLocaleString("en-US")} / {profile.idle.toLocaleString("en-US")}
+              <br />WebGPU stays at a steady size · {profile.adapter} preference · {profile.runtimeMiB} MiB budget
+              <br />Overlay cache ≤ {profile.cacheEntries} · {profile.cacheMiB} MiB
+              <br />Idle timer {profile.timeoutSeconds ? profile.timeoutSeconds + " s outside Rendered mode" : "off"}
             </p>
             {(["auto", "eco", "high"] as const).map(item =>
-              <button key={item} role="menuitemradio" aria-checked={tier === item}
+              <button key={item} role="menuitemradio" aria-checked={tier === item} aria-describedby={tier === item ? "preview-limits" : undefined}
                 data-agent-id={"profile-"+item} onClick={() => { setTier(item); setMenuOpen(false); }}>
                 {{ auto: "Auto (High)", eco: "Eco · lower memory", high: "High" }[item]}
                 {tier === item && <kbd aria-hidden="true">✓</kbd>}
