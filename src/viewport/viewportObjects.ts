@@ -258,6 +258,26 @@ export function updateRasterPrimitives(scene: ObjectScene, camera: Camera, size:
 }
 
 type ObjectScene = ReturnType<typeof buildObjects>;
+
+export function orderedObjectDraws(scene: ObjectScene, forward: Triple) {
+  // Keep authored draws resident across frustum crossings. Replacing the scatter
+  // batches rebuilds WebGPU pipelines. The GPU clips off-screen triangles.
+  const records = [...scene.records.values()].flatMap(record => record.draws)
+    .filter(draw => draw.surface.geometry.index?.count);
+  const layer = ({ scatter: { material } }: DisplayedDraw) =>
+    (material.transmissionFactor ?? 0) > 0 ? 1 : material.alphaMode === "blend" ? 2 : 0;
+  const transparent = records.filter(draw => layer(draw) !== 0);
+  if (transparent.length) {
+    const center = new THREE.Vector3(), direction = new THREE.Vector3(...forward);
+    const ordered = transparent.map(draw => ({ draw,
+      layer: layer(draw),
+      depth: (draw.sortCenter ? center.fromArray(draw.sortCenter) : draw.bounds.getCenter(center)).dot(direction) }));
+    ordered.sort((a, b) => a.layer - b.layer || b.depth - a.depth);
+    records.splice(0, records.length, ...records.filter(draw => layer(draw) === 0), ...ordered.map(item => item.draw));
+  }
+  return records;
+}
+
 const white: [number,number,number,number] = [1,1,1,1];
 
 // Concatenate in scene order. Equal-depth fragments must resolve identically

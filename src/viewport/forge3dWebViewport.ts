@@ -6,7 +6,8 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { buildObjects, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
+import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
+import { buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
 import { base64ToArrayBuffer, loadAssetScene, type ReadMesh } from "./assets";
 import { assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { bridge } from "../bridge/env";
@@ -453,6 +454,8 @@ export class ForgeTerrainViewport {
   private viewportGrid?: ViewportGrid;
   private readonly compactMaps = new WeakSet<NonNullable<DisplayVectors["vectors"]>>();
   private mapScratch?: MapScratch;
+  // Whether the current runtime has submitted a frame (declineWaitingDraw).
+  private runtimePresented = false;
   private vectorUploads = 0;
   private mapFills: MapFillLayer[] = [];
   private mapRevision = 0;
@@ -720,6 +723,7 @@ export class ForgeTerrainViewport {
           };
         });
         this.#web = web;
+        this.runtimePresented = false;
         this.readback = readback;
         console.info("Forge3D viewport WebGPU capabilities", caps);
         this.invalidate();
@@ -1146,8 +1150,10 @@ export class ForgeTerrainViewport {
     return { ready, error };
   }
 
+  /** Stage the object batches for this frame. The caller commits them once
+   * the frame's shadow state is set (presentStaged). */
   private submitObjects(web: Forge3DRuntime, objects: ViewportObject[], imports: ReadonlyMap<string, readonly ImportedPrimitive[]>,
-    placement: typeof emptyTransform, view: View, camera: Camera, sun: THREE.Vector3Tuple) {
+    placement: typeof emptyTransform, view: View, camera: Camera, sun: THREE.Vector3Tuple): Staged | undefined {
     const preview = view.objectPreview;
     const list = view.frame.objects.map(o => o.id === preview?.id ? { ...o, ...preview } : o);
     const hierarchy = new Map(list.map(o => [o.id,o]));
@@ -1164,7 +1170,6 @@ export class ForgeTerrainViewport {
       this.boxKey = undefined;
     }
     const scene = this.objects!;
-    const forward = camera.forward;
     const moved = !this.lastEye?.every((v,i) => v === eye[i]);
     this.lastEye = eye;
     const projection = camera.viewProjectionMatrix(web.width/web.height);
@@ -1174,38 +1179,31 @@ export class ForgeTerrainViewport {
     const facesChanged = (eyeChanged || projectionChanged) && updateFaces(scene, eye, camera, eyeChanged);
     if (changed || facesChanged || projectionChanged) {
       const rasterChanged = (changed || projectionChanged) && updateRasterPrimitives(scene, camera, web);
-      const frustum = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().fromArray(projection),THREE.WebGPUCoordinateSystem);
-      const records = [...scene.records.values()].flatMap(record => record.draws)
-        .filter(draw => draw.surface.geometry.index?.count && (draw.imported?.thin || frustum.intersectsBox(draw.bounds)));
-      const layer = ({ scatter: { material } }: DisplayedDraw) =>
-        (material.transmissionFactor ?? 0) > 0 ? 1 : material.alphaMode === "blend" ? 2 : 0;
-      const transparent = records.filter(draw => layer(draw) !== 0);
-      if (transparent.length) {
-        const center = new THREE.Vector3(), direction = new THREE.Vector3(...forward);
-        const ordered = transparent.map(draw => ({ draw,
-          layer: layer(draw),
-          depth: (draw.sortCenter ? center.fromArray(draw.sortCenter) : draw.bounds.getCenter(center)).dot(direction) }));
-        ordered.sort((a, b) => a.layer - b.layer || b.depth - a.depth);
-        records.splice(0, records.length, ...records.filter(draw => layer(draw) === 0), ...ordered.map(item => item.draw));
-      }
+      const records = orderedObjectDraws(scene, camera.forward);
+      this.batchProjection = projectionKey;
       if (changed || facesChanged || rasterChanged || records.length !== scene.drawn.length || records.some((r,i) => r !== scene.drawn[i])
           || this.paletteSun !== sun.join(",")) {
         submitObjectBatches(this.module!, scene, records, sun);
-        const compactMap = !!this.mapScratch;
-        if (compactMap) {
-          // Replacing materials may temporarily reserve an HDR capture for
-          // the old batch list. Reinstall the map after both setters commit.
-          this.setVectors(web,null);
-          this.boxKey = undefined;
-        }
-        web.setMaterials(scene.materials);
-        web.setScatterBatches(scene.batches);
-        // W11 sizes its actual HDR capture on the first draw with the new
-        // batches. Resolve its temporary reservation before readmitting W12.
-        if (compactMap && !scene.solid) this.settleMaterialCapture(web);
         this.paletteSun = sun.join(",");
+        return {
+          commit: () => {
+            const compactMap = !!this.mapScratch;
+            if (compactMap) {
+              // Replacing materials may temporarily reserve an HDR capture for
+              // the old batch list. Reinstall the map after both setters commit.
+              this.setVectors(web,null);
+              this.boxKey = undefined;
+            }
+            web.setMaterials(scene.materials);
+            web.setScatterBatches(scene.batches);
+            // W11 sizes its actual HDR capture on the first draw with the new
+            // batches. Resolve its temporary reservation before readmitting W12.
+            if (compactMap && !scene.solid) this.settleMaterialCapture(web);
+          },
+          // scene.drawn already holds the staged list. Rebuild it next draw.
+          abandon: () => { this.objectsKey = undefined; },
+        };
       }
-      this.batchProjection = projectionKey;
     }
   }
 
@@ -1510,7 +1508,7 @@ export class ForgeTerrainViewport {
         : "WebGPU available";
       const adjustment = width < dimensions.width || height < dimensions.height ? ` · Preview limited to ${width} × ${height}` : "";
       const status = `Viewport forge3d-web · ${previewError ?? waiting ?? preparingAppearance ?? ready}${adjustment}`;
-      if (((waiting || previewError) && this.uploaded) || (waiting && this.recovery)) {
+      if (declineWaitingDraw({ waiting, previewError, uploaded: !!this.uploaded, recovery: !!this.recovery, presented: this.runtimePresented })) {
         if (!this.submitted && !this.recovery) this.report(status, previewError);
         return { submitted: false };
       }
@@ -1540,8 +1538,13 @@ export class ForgeTerrainViewport {
       let transform = objects.length && !terrain ? { scale: 1,
         translation: target.map(v => Math.round(v / 1024) * 1024) as typeof camera.eye } : emptyTransform;
       let presentedTerrain: SubmittedFrame["terrain"];
+      // Staged like the object batches: setTerrain compiles the terrain shader
+      // for the runtime's current shadow state (presentStaged).
+      let stagedTerrain: Staged | undefined;
       if (terrain && placement && !waiting && !previewError) {
         const uploaded = this.uploaded;
+        let upload = uploaded;
+        let commitUpload: (() => void) | undefined;
         const appearance = { drape: image, ramp };
         const [dx, dy, dz] = sun.direction;
         const sunVisibility: SunVisibilityOptions = settings.terrainSunShadows ? {
@@ -1555,25 +1558,34 @@ export class ForgeTerrainViewport {
           const hillshade = shade ? previousShade ?? hillshadePixels(terrain.preview) : undefined;
           const { r, g, b } = view.clay;
           const input = terrainInput(terrain.preview, terrain.zScale, [r, g, b], hillshade, appearance, terrain.heightOrigin);
-          web.setTerrain({ ...input, sunVisibility });
-          this.admittedRead = undefined;
           const dataset = this.module!.TerrainDataset.fromArray(input);
           const heightRange = input.material!.clamp!.heightRange!;
           const mapFrame = terrainMapFrame(terrain.preview);
-          this.uploaded = { terrain, image, ramp, hillshade, sunVisibilityKey, dataset, heightRange,
+          const next: UploadedTerrain = upload = { terrain, image, ramp, hillshade, sunVisibilityKey, dataset, heightRange,
             mapGrid: mapFrame && terrainGridArtwork(mapFrame, dataset, heightRange, terrain.preview.spanMetresPerUnit ?? 1) };
-          this.verifyUpload = true;
+          commitUpload = () => {
+            web.setTerrain({ ...input, sunVisibility });
+            this.admittedRead = undefined;
+            this.uploaded = next;
+            this.verifyUpload = true;
+          };
         } else if (image !== uploaded.image || ramp?.stops !== uploaded.ramp?.stops ||
             ramp?.strength !== uploaded.ramp?.strength || shade !== !!uploaded.hillshade) {
           const hillshade = shade ? uploaded.hillshade ?? hillshadePixels(terrain.preview) : undefined;
-          web.setTerrainOverlays(terrainOverlays(terrain.preview, hillshade, appearance) ?? { enabled: false });
-          this.uploaded = { ...uploaded, image, ramp, hillshade };
-          this.admittedRead = undefined;
-          this.verifyUpload = true;
+          const next: UploadedTerrain = upload = { ...uploaded, image, ramp, hillshade };
+          commitUpload = () => {
+            web.setTerrainOverlays(terrainOverlays(terrain.preview, hillshade, appearance) ?? { enabled: false });
+            this.uploaded = next;
+            this.admittedRead = undefined;
+            this.verifyUpload = true;
+          };
         }
-        if (this.verifyUpload && !this.gridReady(web, terrain)) return { submitted: false };
+        stagedTerrain = { abandon() {}, commit: () => {
+          commitUpload?.();
+          return !this.verifyUpload || this.gridReady(web, terrain);
+        } };
         transform = placement;
-        presentedTerrain = { upload: this.uploaded!, transform: placement };
+        presentedTerrain = { upload: upload!, transform: placement };
       }
 
       const lightExposure = toneMapped ? 1 : settings.exposure;
@@ -1596,8 +1608,9 @@ export class ForgeTerrainViewport {
         : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
       const { ready: imports, error: importError } = this.prepareImports(view, objects);
       const displayed = objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
-      this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
-      this.setSunShadows(web, frameCamera, settings, transform.scale, presentedTerrain);
+      const stagedObjects = this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
+      if (!presentStaged([stagedTerrain, stagedObjects],
+        () => this.setSunShadows(web, frameCamera, settings, transform.scale, presentedTerrain))) return { submitted: false };
       previewError ??= importError;
       const mapped = presentedTerrain && presentedTerrain.upload.terrain === view.mapTerrain;
       const strokes = mapped ? view.mapStrokes : undefined;
@@ -1696,6 +1709,7 @@ export class ForgeTerrainViewport {
         this.clipToCamera.copy(lens.projectionMatrixInverse);
       }
       this.acceptSelection(selection, selectionFrame);
+      this.runtimePresented = true;
       this.submitted = { owner, mapRevision: this.mapRevision, sequence: ++this.submissions, projectId: frame.projectId,
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),

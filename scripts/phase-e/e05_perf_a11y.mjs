@@ -10,8 +10,8 @@ import { launchStudio } from "../vp03/desktop.mjs";
 import { until } from "../viewport-desktop.mjs";
 import { invoke } from "../vp30-33/page.mjs";
 import { qualifyAccessibility } from "./e05_a11y.mjs";
-import { nvidiaState, referenceHardwareMatches, watchAllocation, windows } from "./e05_host.mjs";
-import { applicationMemory, evaluateClaim, interruptionReason, nearestRankPercentile, rendererIntervals, summarizeIntervals } from "./stats.mjs";
+import { nvidiaState, referenceHardwareMatches, watchProcessTree, windows } from "./e05_host.mjs";
+import { applicationMemory, evaluateClaim, evidenceSummary, interruptionReason, motionEvidence, nearestRankPercentile, rendererIntervals, summarizeIntervals } from "./stats.mjs";
 
 const { values } = parseArgs({
   options: {
@@ -186,6 +186,8 @@ const traceSource = `(() => {
   const submit = GPUQueue.prototype.submit;
   GPUQueue.prototype.submit = function (buffers) {
     const result = submit.call(this, buffers);
+    // Submission is not completion: keep the queue so a lane can wait for it.
+    trace.queue = this;
     if (trace.submissions !== null) trace.submissions.push(performance.now());
     return result;
   };
@@ -341,6 +343,7 @@ async function driveOrbit(cdp, durationMs, trace = false) {
       const start = ${trace ? startTrace : "null"};
       const began = start?.atMs ?? performance.now();
       let x = ${cx}, y = ${cy}, inputs = 0;
+      const moveTimes = [];
       await new Promise(resolve => {
         function move() {
           const elapsed = performance.now() - began;
@@ -348,6 +351,7 @@ async function driveOrbit(cdp, durationMs, trace = false) {
           const phase = elapsed / 750;
           x = ${cx} + 45 * Math.sin(phase);
           y = ${cy} + 14 * Math.sin(phase * 2);
+          moveTimes.push(elapsed);
           surface.dispatchEvent(new PointerEvent("pointermove", {
             bubbles: true, cancelable: true, pointerId: pointer.id, pointerType: pointer.type,
             isPrimary: true, buttons: 1, button: -1, clientX: x, clientY: y,
@@ -357,7 +361,7 @@ async function driveOrbit(cdp, durationMs, trace = false) {
         }
         requestAnimationFrame(move);
       });
-      return { inputs, x, y, start, end: performance.now() };
+      return { inputs, moveTimes, x, y, start, end: performance.now() };
     })()`);
   } finally {
     await send("mouseReleased", motion?.x ?? cx, motion?.y ?? cy, { button: "left", buttons: 0, clickCount: 1 });
@@ -384,8 +388,22 @@ async function frameTake(cdp, active, durationMs) {
     const events = trace.events.filter(event => event.at >= start.atMs && event.at <= end);
     return { events, assets: trace.assets, beginEpochMs: start.originMs + start.atMs, endEpochMs: start.originMs + end, elapsedMs: end - start.atMs,
       submittedQueueAtMs: submissions, marks, inputs: ${motion?.inputs ?? 0} };
+  })()`).then(run => ({ ...run, moveTimes: motion?.moveTimes ?? [] }));
+}
+
+// Scene loading leaves GPU work queued for many seconds after WebGPU reports
+// ready. Wait for it once so the warm-up measures the app, not the load.
+async function settleGpu(cdp, spec) {
+  if (spec.renderer !== "webgpu") return null;
+  return cdp.evaluate(`(async () => {
+    const queue = window.e05GpuTrace.queue, readyAtMs = performance.now();
+    if (!queue) throw Error("No WebGPU submission was seen before warm-up");
+    await queue.onSubmittedWorkDone();
+    return { readyAtMs, waitMs: performance.now() - readyAtMs };
   })()`);
 }
+
+const warmUpMs = 2500;
 
 async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
   const { cdp } = app;
@@ -402,19 +420,28 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
   });
   const active = spec.motion === "active";
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
-  if (active) await driveOrbit(cdp, 2500);
+  const gpuSettled = await settleGpu(cdp, spec);
+  // Warm-up and timed takes use the same sampler and the same interval rule.
+  const sample = durationMs => frameTake(cdp, active, durationMs);
+  const warmUp = active ? await sample(warmUpMs) : null;
+  const warmUpEvidence = warmUp && motionEvidence(warmUp, spec.renderer);
+  // A warm-up that stalls is a frozen app, not preparation.
+  const warmUpSmooth = !active || warmUpEvidence.sufficient;
+  if (warmUp) await writeJson(`warmup-${spec.id}.json`, { ...warmUp, evidence: warmUpEvidence });
   await delay(1200);
   const preparationEnd = await cdp.evaluate("performance.timeOrigin + performance.now()");
   const preparation = applicationMemory(allocation.samples, preparationStart, preparationEnd,
     supportScope.sampling.maximumAllocationSampleGapMs);
   const { samples: preparationSamples, ...preparationMemory } = preparation;
-  await writeJson(`preparation-${spec.id}.json`, { preparationStart, preparationEnd, memorySamples: preparationSamples });
+  const preparationMotion = { gpuSettled, warmUp: warmUpEvidence && evidenceSummary(warmUpEvidence), warmUpSmooth };
+  await writeJson(`preparation-${spec.id}.json`, { preparationStart, preparationEnd, ...preparationMotion, memorySamples: preparationSamples });
+  if (!warmUpSmooth) console.warn(`[E05] ${spec.id} warm-up stalled: ${JSON.stringify(preparationMotion.warmUp)}`);
   const nvidiaBefore = nvidiaState();
   const intervals = [];
   const runs = [];
   const interrupted = [];
   while (runs.length < runsPerLane) {
-    const run = await frameTake(cdp, active, runSeconds * 1000);
+    const run = await sample(runSeconds * 1000);
     const interruption = interruptionReason(run.events, active);
     // Let the sampler flush a record started near the end of the take.
     await delay(400);
@@ -426,10 +453,11 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
     const otherFrames = run.marks.filter(mark => mark.kind.startsWith("frame:") && mark.kind !== `frame:${spec.renderer}`).length;
     const submissionCount = run.submittedQueueAtMs?.length ?? null;
     const frameCount = frames.frameTimes.length;
-    const activeCoverage = !active || (
-      frameCount > 1 && run.inputs > 1 && navigationWakes > 1 &&
-      frames.frameTimes.at(0) <= 500 && run.elapsedMs - frames.frameTimes.at(-1) <= 500
-    );
+    const evidence = active ? motionEvidence(run, spec.renderer) : null;
+    const activeCoverage = !active || (navigationWakes > 1 && evidence.sufficient);
+    // Active statistics include the intervals from the take start to the
+    // first frame and from the last frame to the take end.
+    const takeIntervals = active ? evidence.framesIntervals ?? [] : frames.intervals;
     const submissionEvidence = spec.renderer === "webgpu" ? submissionCount >= frameCount :
       submissionCount === null || submissionCount === 0;
     const sufficient = !interruption && run.elapsedMs >= runSeconds * 1000 && otherFrames === 0 && activeCoverage && submissionEvidence;
@@ -440,7 +468,8 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
       interruption,
       trace, elapsedMs: run.elapsedMs, inputs: run.inputs, wakes, navigationWakes, frameCount, otherFrames,
       queueSubmissionCount: submissionCount, idleWakes: active ? null : wakes, activeCoverage, sufficient,
-      stats: frames.intervals.length ? summarizeIntervals(frames.intervals) : null,
+      evidence: evidence && evidenceSummary(evidence),
+      stats: takeIntervals.length ? summarizeIntervals(takeIntervals) : null,
       memory: memorySummary,
     };
     if (interruption) {
@@ -450,10 +479,10 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
       await delay(1500);
       continue;
     }
-    intervals.push(...frames.intervals);
+    intervals.push(...takeIntervals);
     runs.push(record);
   }
-  const sufficient = runs.length === runsPerLane && runs.every(run => run.sufficient);
+  const sufficient = warmUpSmooth && runs.length === runsPerLane && runs.every(run => run.sufficient);
   const memoryPhases = [preparationMemory, ...runs.concat(interrupted).map(run => run.memory)];
   const peak = (field, coverage) => memoryPhases.every(phase => phase[coverage])
     ? Math.max(...memoryPhases.map(phase => phase[field])) : null;
@@ -482,7 +511,7 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
     });
   }
   return {
-    ...spec, preset, observed, sufficient, preparationMemory, nvidiaBefore, nvidiaAfter: nvidiaState(),
+    ...spec, preset, observed, sufficient, preparationMemory, preparationMotion, nvidiaBefore, nvidiaAfter: nvidiaState(),
     stats: intervals.length ? summarizeIntervals(intervals) : null,
     peakPrivateBytes, peakGpuAllocationBytes, claims, runs, interrupted,
   };
@@ -491,10 +520,12 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
 async function measurePerformance() {
   console.log(`[E05] Capturing ${startSamples} cold and ${startSamples} warm starts`);
   summary.starts = await starts();
-  const app = await openApp("performance");
-  const allocation = watchAllocation(app.pid);
-  const { cdp } = app;
+  // Sample every Studio process from before launch until all have exited.
+  const allocation = watchProcessTree({ stopFile: join(evidence, "allocation-sampler.stop") });
+  let app;
   try {
+    app = await openApp("performance");
+    const { cdp } = app;
     await cdp.send("Page.enable");
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: traceSource, runImmediately: true });
     await cdp.send("Page.bringToFront");
@@ -533,9 +564,16 @@ async function measurePerformance() {
       } finally { await discardClose(cdp); }
     }
   } finally {
+    await app?.close();
     await allocation.close();
-    await writeJson("allocation-sampler.json", { samples: allocation.samples, errors: allocation.errors });
-    await app.close();
+    const final = allocation.final();
+    summary.processLifetime = {
+      samples: allocation.samples.length, errors: allocation.errors,
+      phases: Object.fromEntries(["prelaunch", "running", "teardown"].map(phase =>
+        [phase, allocation.samples.filter(sample => sample.phase === phase).length])),
+      shutdownComplete: final !== null && final.residual.length === 0, residual: final?.residual ?? null,
+    };
+    await writeJson("allocation-sampler.json", { samples: allocation.samples, errors: allocation.errors, final });
   }
 }
 

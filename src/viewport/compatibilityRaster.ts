@@ -70,6 +70,7 @@ interface Lighting {
 
 const tau = Math.PI * 2;
 const clay: Colour = [0.254, 0.296, 0.323, 1];
+const noSun: Point = [0, 0, 0];
 const srgb = Uint8ClampedArray.from({ length: 4096 }, (_, index) => {
   const value = index / 4095;
   return 255 * (value < 0.0031308 ? 12.92 * value : 1.055 * value ** (1 / 2.4) - 0.055);
@@ -79,7 +80,6 @@ const linear = Float32Array.from({ length: 256 }, (_, index) => {
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
 });
 
-const dot = (a: Point, b: Point) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const subtract = (a: Point, b: Point): Point => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const cross = (a: Point, b: Point): Point => [
   a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],
@@ -343,27 +343,35 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
   const background = lighting.solid ? 0xff13110e : 0xff1b1814;
   new Uint32Array(data.buffer, data.byteOffset, width * height).fill(background);
   const cleared = timing ? performance.now() : 0;
-  if (!lighting.solid && lighting.backdrop && lighting.backdropIntensity > 0) {
+  // The backdrop shows only where no opaque surface wrote depth. It is drawn
+  // after them, before blending, so covered pixels skip the sky lookup.
+  let backdropMs = 0;
+  const drawBackdrop = () => {
+    if (lighting.solid || !lighting.backdrop || lighting.backdropIntensity <= 0) return;
+    const beforeBackdrop = timing ? performance.now() : 0;
     const sky = lighting.backdrop;
     const { forward, up, right, focal } = projection;
     const exposure = lighting.exposure * lighting.backdropIntensity;
     for (let y = 0; y < height; y += 2) for (let x = 0; x < width; x += 2) {
+      const at = y * width + x;
+      const east = x + 1 < width, south = y + 1 < height;
+      const open = depth[at] === 0, openEast = east && depth[at + 1] === 0;
+      const openSouth = south && depth[at + width] === 0, openCorner = east && south && depth[at + width + 1] === 0;
+      if (!open && !openEast && !openSouth && !openCorner) continue;
       const u = (x + 1 - width / 2) / focal, v = (height / 2 - y - 1) / focal;
       const sample = skyOffset(sky, forward[0] + right[0] * u + up[0] * v,
         forward[1] + right[1] * u + up[1] * v, forward[2] + right[2] * u + up[2] * v);
       for (let channel = 0; channel < 3; channel++) {
         const value = encode(sky.data[sample + channel], exposure);
-        const offset = (y * width + x) * 4 + channel;
-        data[offset] = value;
-        if (x + 1 < width) data[offset + 4] = value;
-        if (y + 1 < height) {
-          data[offset + width * 4] = value;
-          if (x + 1 < width) data[offset + width * 4 + 4] = value;
-        }
+        const offset = at * 4 + channel;
+        if (open) data[offset] = value;
+        if (openEast) data[offset + 4] = value;
+        if (openSouth) data[offset + width * 4] = value;
+        if (openCorner) data[offset + width * 4 + 4] = value;
       }
     }
-  }
-
+    if (timing) backdropMs = performance.now() - beforeBackdrop;
+  };
   const backdrop = timing ? performance.now() : 0;
   let verticesMs = 0;
   const translucent: { depth: number; draw(): void }[] = [];
@@ -435,77 +443,153 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
       continue;
     }
 
+    const near = camera.near, far = camera.far;
+    const [eyeX, eyeY, eyeZ] = camera.eye;
+    const sunColour = lighting.sun?.color ?? noSun;
+    const cutoff = material.cutoff ?? 0.5;
+    const blend = alpha === "blend", mask = alpha === "mask";
     for (let index = 0; index + 2 < count; index += 3) {
       const ia = indices?.[index] ?? index, ib = indices?.[index + 1] ?? index + 1, ic = indices?.[index + 2] ?? index + 2;
-      const beforeClip = timing ? performance.now() : 0;
-      const polygon = clipDepth(clipDepth([vertices[ia], vertices[ib], vertices[ic]], camera.near, 1), camera.far, -1);
-      if (timing) timing.clip = (timing.clip ?? 0) + performance.now() - beforeClip;
-      if (polygon.length < 3) continue;
-      let normal = normalise(cross(subtract(world[ib], world[ia]), subtract(world[ic], world[ia])));
-      if (mirrored) normal = [-normal[0], -normal[1], -normal[2]];
-      if (material.doubleSided && dot(normal, subtract(camera.eye, world[ia])) < 0) {
-        normal = [-normal[0], -normal[1], -normal[2]];
+      const va = vertices[ia], vb = vertices[ib], vc = vertices[ic];
+      const za = va.position[2], zb = vb.position[2], zc = vc.position[2];
+      let polygon: Vertex[];
+      // Clip only triangles that cross the near or far plane.
+      if (za - near >= 0 && zb - near >= 0 && zc - near >= 0 && za - far <= 0 && zb - far <= 0 && zc - far <= 0) {
+        polygon = [va, vb, vc];
+      } else {
+        const beforeClip = timing ? performance.now() : 0;
+        polygon = clipDepth(clipDepth([va, vb, vc], near, 1), far, -1);
+        if (timing) timing.clip = (timing.clip ?? 0) + performance.now() - beforeClip;
+        if (polygon.length < 3) continue;
       }
-      const towardSun = lighting.sun && Math.max(0, -dot(normal, lighting.sun.direction));
-      const direct = typeof towardSun === "number" && lighting.sun ? towardSun * lighting.sun.intensity * 0.29 : 0;
-      const ambientSample = skyOffset(lighting.sky, ...normal);
-      const ambient = (channel: number) => material.unlit ? 1
-        : 0.24 + 0.42 * lighting.ambientIntensity * lighting.sky.data[ambientSample + channel];
-      const [ar, ag, ab] = [ambient(0), ambient(1), ambient(2)];
-      const [dr, dg, db] = (lighting.sun?.color ?? [0, 0, 0]).map(value => material.unlit ? 0 : value * direct);
-      const a = polygon[0], p = projection.screen(...a.position);
+      const wa = world[ia], wb = world[ib], wc = world[ic];
+      const e1x = wb[0] - wa[0], e1y = wb[1] - wa[1], e1z = wb[2] - wa[2];
+      const e2x = wc[0] - wa[0], e2y = wc[1] - wa[1], e2z = wc[2] - wa[2];
+      const crossX = e1y * e2z - e1z * e2y, crossY = e1z * e2x - e1x * e2z, crossZ = e1x * e2y - e1y * e2x;
+      const length = Math.hypot(crossX, crossY, crossZ) || 1;
+      let nx = crossX / length, ny = crossY / length, nz = crossZ / length;
+      if (mirrored) { nx = -nx; ny = -ny; nz = -nz; }
+      if (material.doubleSided && nx * (eyeX - wa[0]) + ny * (eyeY - wa[1]) + nz * (eyeZ - wa[2]) < 0) {
+        nx = -nx; ny = -ny; nz = -nz;
+      }
+      const sun = lighting.sun;
+      const towardSun = sun && Math.max(0, -(nx * sun.direction[0] + ny * sun.direction[1] + nz * sun.direction[2]));
+      const direct = typeof towardSun === "number" && sun ? towardSun * sun.intensity * 0.29 : 0;
+      const ambientSample = skyOffset(lighting.sky, nx, ny, nz);
+      const skyData = lighting.sky.data;
+      const ambientR = material.unlit ? 1 : 0.24 + 0.42 * lighting.ambientIntensity * skyData[ambientSample];
+      const ambientG = material.unlit ? 1 : 0.24 + 0.42 * lighting.ambientIntensity * skyData[ambientSample + 1];
+      const ambientB = material.unlit ? 1 : 0.24 + 0.42 * lighting.ambientIntensity * skyData[ambientSample + 2];
+      const directR = material.unlit ? 0 : sunColour[0] * direct;
+      const directG = material.unlit ? 0 : sunColour[1] * direct;
+      const directB = material.unlit ? 0 : sunColour[2] * direct;
+      const a = polygon[0], p = projection.screen(a.position[0], a.position[1], a.position[2]);
       for (let corner = 1; corner + 1 < polygon.length; corner++) {
         const b = polygon[corner], c = polygon[corner + 1];
-        const q = projection.screen(...b.position), r = projection.screen(...c.position);
+        const q = projection.screen(b.position[0], b.position[1], b.position[2]);
+        const r = projection.screen(c.position[0], c.position[1], c.position[2]);
         if (!material.doubleSided && edge(p, q, r.x, r.y) * (mirrored ? -1 : 1) >= 0) continue;
-        const draw = () => trianglePixels(p, q, r, width, height, (pixel, w0, w1, w2) => {
-          const aWeight = w0 / a.position[2], bWeight = w1 / b.position[2], cWeight = w2 / c.position[2];
-          const inverseDepth = aWeight + bWeight + cWeight;
-          if (inverseDepth <= depth[pixel]) return;
-          const u = aWeight / inverseDepth, v = bWeight / inverseDepth, w = cWeight / inverseDepth;
-          let tr = 1, tg = 1, tb = 1, ta = 1;
-          if (texture) {
-            const tx = textureCoordinate(a.u * u + b.u * v + c.u * w, texture.width, texture.wrapU);
-            const ty = textureCoordinate(a.v * u + b.v * v + c.v * w, texture.height, texture.wrapV);
-            const offset = (ty * texture.width + tx) * 4;
-            if (!lighting.solid) {
-              tr = linear[texture.data[offset]];
-              tg = linear[texture.data[offset + 1]];
-              tb = linear[texture.data[offset + 2]];
+        if (blend) {
+          translucent.push({ depth: a.position[2] + b.position[2] + c.position[2], draw: () => trianglePixels(p, q, r, width, height,
+            (pixel, w0, w1, w2) => {
+              const aWeight = w0 / a.position[2], bWeight = w1 / b.position[2], cWeight = w2 / c.position[2];
+              const inverseDepth = aWeight + bWeight + cWeight;
+              if (inverseDepth <= depth[pixel]) return;
+              const u = aWeight / inverseDepth, v = bWeight / inverseDepth, w = cWeight / inverseDepth;
+              let tr = 1, tg = 1, tb = 1, ta = 1;
+              if (texture) {
+                const tx = textureCoordinate(a.u * u + b.u * v + c.u * w, texture.width, texture.wrapU);
+                const ty = textureCoordinate(a.v * u + b.v * v + c.v * w, texture.height, texture.wrapV);
+                const offset = (ty * texture.width + tx) * 4;
+                if (!lighting.solid) {
+                  tr = linear[texture.data[offset]];
+                  tg = linear[texture.data[offset + 1]];
+                  tb = linear[texture.data[offset + 2]];
+                }
+                ta = texture.data[offset + 3] / 255;
+              }
+              const opacity = colour[3] * ta * (a.a * u + b.a * v + c.a * w);
+              if (opacity <= 0) return;
+              const light = shadows && direct > 0 ? shadows.light(
+                a.shadow[0] * u + b.shadow[0] * v + c.shadow[0] * w,
+                a.shadow[1] * u + b.shadow[1] * v + c.shadow[1] * w,
+                a.shadow[2] * u + b.shadow[2] * v + c.shadow[2] * w,
+              ) : 1;
+              const red = encode(colour[0] * tr * (a.r * u + b.r * v + c.r * w) * (ambientR + directR * light), exposure);
+              const green = encode(colour[1] * tg * (a.g * u + b.g * v + c.g * w) * (ambientG + directG * light), exposure);
+              const blue = encode(colour[2] * tb * (a.b * u + b.b * v + c.b * w) * (ambientB + directB * light), exposure);
+              const offset = pixel * 4;
+              const mix = Math.min(1, opacity);
+              data[offset] = red * mix + data[offset] * (1 - mix);
+              data[offset + 1] = green * mix + data[offset + 1] * (1 - mix);
+              data[offset + 2] = blue * mix + data[offset + 2] * (1 - mix);
+              if (record) {
+                record.owners[pixel] = surfaceIndex + 1;
+                record.inverseDepth[pixel] = inverseDepth;
+                record.elevation[pixel] = elevations ? a.elevation * u + b.elevation * v + c.elevation * w : 0;
+              }
+            }) });
+          continue;
+        }
+        // Opaque and masked triangles: the same coverage rule and shading as
+        // trianglePixels with the per-pixel callback, without per-triangle closures.
+        const beforeDraw = timing ? performance.now() : 0;
+        const area = edge(p, q, r.x, r.y);
+        if (Math.abs(area) < 1e-8) continue;
+        const x0 = Math.max(0, Math.ceil(Math.min(p.x, q.x, r.x) - 0.5));
+        const x1 = Math.min(width - 1, Math.floor(Math.max(p.x, q.x, r.x) - 0.5));
+        const y0 = Math.max(0, Math.ceil(Math.min(p.y, q.y, r.y) - 0.5));
+        const y1 = Math.min(height - 1, Math.floor(Math.max(p.y, q.y, r.y) - 0.5));
+        if (x1 < x0 || y1 < y0) continue;
+        const w0Step = (q.y - r.y) / area, w1Step = (r.y - p.y) / area, w2Step = (p.y - q.y) / area;
+        const az = a.position[2], bz = b.position[2], cz = c.position[2];
+        const shaded = !!shadows && direct > 0;
+        for (let y = y0; y <= y1; y++) {
+          let w0 = edge(q, r, x0 + 0.5, y + 0.5) / area;
+          let w1 = edge(r, p, x0 + 0.5, y + 0.5) / area;
+          let w2 = edge(p, q, x0 + 0.5, y + 0.5) / area;
+          let pixel = y * width + x0;
+          for (let x = x0; x <= x1; x++, pixel++, w0 += w0Step, w1 += w1Step, w2 += w2Step) {
+            if (!(w0 >= -1e-8 && w1 >= -1e-8 && w2 >= -1e-8)) continue;
+            const aWeight = w0 / az, bWeight = w1 / bz, cWeight = w2 / cz;
+            const inverseDepth = aWeight + bWeight + cWeight;
+            if (inverseDepth <= depth[pixel]) continue;
+            const u = aWeight / inverseDepth, v = bWeight / inverseDepth, w = cWeight / inverseDepth;
+            let tr = 1, tg = 1, tb = 1, ta = 1;
+            if (texture) {
+              const tx = textureCoordinate(a.u * u + b.u * v + c.u * w, texture.width, texture.wrapU);
+              const ty = textureCoordinate(a.v * u + b.v * v + c.v * w, texture.height, texture.wrapV);
+              const offset = (ty * texture.width + tx) * 4;
+              if (!lighting.solid) {
+                tr = linear[texture.data[offset]];
+                tg = linear[texture.data[offset + 1]];
+                tb = linear[texture.data[offset + 2]];
+              }
+              ta = texture.data[offset + 3] / 255;
             }
-            ta = texture.data[offset + 3] / 255;
+            if (mask && colour[3] * ta * (a.a * u + b.a * v + c.a * w) < cutoff) continue;
+            const light = shaded ? shadows!.light(
+              a.shadow[0] * u + b.shadow[0] * v + c.shadow[0] * w,
+              a.shadow[1] * u + b.shadow[1] * v + c.shadow[1] * w,
+              a.shadow[2] * u + b.shadow[2] * v + c.shadow[2] * w,
+            ) : 1;
+            const offset = pixel * 4;
+            data[offset] = encode(colour[0] * tr * (a.r * u + b.r * v + c.r * w) * (ambientR + directR * light), exposure);
+            data[offset + 1] = encode(colour[1] * tg * (a.g * u + b.g * v + c.g * w) * (ambientG + directG * light), exposure);
+            data[offset + 2] = encode(colour[2] * tb * (a.b * u + b.b * v + c.b * w) * (ambientB + directB * light), exposure);
+            if (record) {
+              record.owners[pixel] = surfaceIndex + 1;
+              record.inverseDepth[pixel] = inverseDepth;
+              record.elevation[pixel] = elevations ? a.elevation * u + b.elevation * v + c.elevation * w : 0;
+            }
+            depth[pixel] = inverseDepth;
           }
-          const opacity = alpha === "mask" || alpha === "blend" ? colour[3] * ta * (a.a * u + b.a * v + c.a * w) : 1;
-          if (alpha === "mask" && opacity < (material.cutoff ?? 0.5) || alpha === "blend" && opacity <= 0) return;
-          const light = shadows && direct > 0 ? shadows.light(
-            a.shadow[0] * u + b.shadow[0] * v + c.shadow[0] * w,
-            a.shadow[1] * u + b.shadow[1] * v + c.shadow[1] * w,
-            a.shadow[2] * u + b.shadow[2] * v + c.shadow[2] * w,
-          ) : 1;
-          const red = encode(colour[0] * tr * (a.r * u + b.r * v + c.r * w) * (ar + dr * light), exposure);
-          const green = encode(colour[1] * tg * (a.g * u + b.g * v + c.g * w) * (ag + dg * light), exposure);
-          const blue = encode(colour[2] * tb * (a.b * u + b.b * v + c.b * w) * (ab + db * light), exposure);
-          const offset = pixel * 4;
-          const mix = alpha === "blend" ? Math.min(1, opacity) : 1;
-          data[offset] = red * mix + data[offset] * (1 - mix);
-          data[offset + 1] = green * mix + data[offset + 1] * (1 - mix);
-          data[offset + 2] = blue * mix + data[offset + 2] * (1 - mix);
-          if (record) {
-            record.owners[pixel] = surfaceIndex + 1;
-            record.inverseDepth[pixel] = inverseDepth;
-            record.elevation[pixel] = elevations ? a.elevation * u + b.elevation * v + c.elevation * w : 0;
-          }
-          if (alpha !== "blend") depth[pixel] = inverseDepth;
-        });
-        if (alpha === "blend") translucent.push({ depth: a.position[2] + b.position[2] + c.position[2], draw });
-        else if (timing) {
-          const beforeDraw = performance.now();
-          draw();
-          timing.callbacks = (timing.callbacks ?? 0) + performance.now() - beforeDraw;
-        } else draw();
+        }
+        if (timing) timing.callbacks = (timing.callbacks ?? 0) + performance.now() - beforeDraw;
       }
     }
   }
+  drawBackdrop();
   const beforeSort = timing ? performance.now() : 0;
   translucent.sort((a, b) => b.depth - a.depth);
   const afterSort = timing ? performance.now() : 0;
@@ -516,8 +600,8 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
     timing.sort = (timing.sort ?? 0) + afterSort - beforeSort;
     timing.transparent = (timing.transparent ?? 0) + blended;
     Object.assign(timing, {
-      clearMs: cleared - started, backdropMs: backdrop - cleared, verticesMs,
-      rasterMs: Math.max(0, beforeSort - backdrop - verticesMs), sortMs: afterSort - beforeSort,
+      clearMs: cleared - started, backdropMs, verticesMs,
+      rasterMs: Math.max(0, beforeSort - backdrop - verticesMs - backdropMs), sortMs: afterSort - beforeSort,
       blendMs: blended, blendedTriangles: translucent.length,
     });
   }

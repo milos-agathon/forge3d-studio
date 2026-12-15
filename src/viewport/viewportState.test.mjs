@@ -6,8 +6,8 @@ import * as forge from "@forge3d/web";
 import { buildPolygonMesh, placePolygons } from "./polygonMesh.ts";
 import { compileVectorPacket } from "../../node_modules/@forge3d/web/dist/vector-geometry.js";
 import { prepareFill, orderFills, addMapFills } from "./mapPolygons.ts";
-import { Color, Vector3 } from "three";
-import { buildObjects, updateFaces, submitObjectBatches, objectMaskBatches, helperVectors } from "./viewportObjects.ts";
+import { Color, Frustum, Matrix4, Vector3, WebGPUCoordinateSystem } from "three";
+import { buildObjects, orderedObjectDraws, updateFaces, submitObjectBatches, objectMaskBatches, helperVectors } from "./viewportObjects.ts";
 import { TerrainDataset } from "@forge3d/web";
 import { queryTerrainDataset } from "./forge3dWebMapping.ts";
 import { worldPosition } from "./cartography.ts";
@@ -460,6 +460,31 @@ test("Solid emission preserves the three Field bulb colours at default exposure"
     return [0,1,2].map(c => Math.round(255 * sampleAtlasChannel(emission,u,v,c)));
   });
   assert.deepEqual(pixels, [[238,227,123], [231,235,136], [232,229,123]]);
+});
+
+test("flying past a light and back keeps the submitted draw list stable", () => {
+  const light = {
+    id: "sun", translation: [0, 0, 0], scale: [1, 1, 1], rotationDeg: [0, 0, 0],
+    kind: { type: "light", kind: "directional", intensity: 1, color: [1, .75, .02] },
+  };
+  const scene = buildObjects(forge, [light], new Map([[light.id, light]]),
+    { translation: [0, 0, 0], scale: 1 }, new Color(), { mode: "solid", exposure: 1 });
+  const bulb = scene.records.get(light.id).draws[0];
+  const camera = x => new forge.Camera({ position: [x, 0, 5], target: [x, 0, 0], near: .05, far: 100 });
+  const start = camera(0);
+  updateFaces(scene, start.position, start);
+  submitObjectBatches(forge, scene, orderedObjectDraws(scene, start.forward), [0, 0, -1]);
+  assert.equal(scene.drawn.length, 1);
+  for (const x of [10, 0]) {
+    const view = camera(x);
+    const projection = view.viewProjectionMatrix(1);
+    const frustum = new Frustum().setFromProjectionMatrix(new Matrix4().fromArray(projection), WebGPUCoordinateSystem);
+    assert.equal(frustum.intersectsBox(bulb.bounds), x === 0);
+    assert.equal(updateFaces(scene, view.position, view), false);
+    const draws = orderedObjectDraws(scene, view.forward);
+    assert.equal(draws.length, scene.drawn.length);
+    assert.equal(draws[0], bulb);
+  }
 });
 
 test("Orbit keeps opaque light bulb geometry stable until the near plane clips it", () => {

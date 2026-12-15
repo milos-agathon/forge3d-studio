@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -34,6 +35,41 @@ export function referenceHardwareMatches(inventory, engine, browserAdapter) {
       Number.isFinite(gpu.temperatureC) && Number.isFinite(gpu.powerW) && gpu.vramMiB >= 8192) &&
     engine.software === false && /RTX 3070/i.test(engine.adapter ?? "") && browserAdapter?.fallback === false &&
     /nvidia|10de/i.test([browserAdapter.vendor, browserAdapter.description].join(" ")));
+}
+
+/**
+ * Sample every Studio process below this Node process from before launch
+ * through final shutdown. Start it before launching Studio. `close()` asks the
+ * sampler to stop, then waits until every tracked process has exited (or the
+ * grace period ends) so teardown is sampled too. The last record has
+ * `final: true` and lists any process still alive as `residual`.
+ */
+export function watchProcessTree({ stopFile, graceMs = 30_000 }) {
+  const child = spawn("pwsh", ["-NoProfile", "-File", probeScript, "-Mode", "Tree", "-RootPid", String(process.pid),
+    "-StopFile", stopFile, "-GraceMs", String(graceMs)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const samples = [];
+  const errors = [];
+  const stdout = createInterface({ input: child.stdout });
+  stdout.on("line", line => {
+    try {
+      const record = JSON.parse(line);
+      if (record.error) errors.push(record.error); else samples.push(record);
+    } catch { errors.push("Windows process-tree sampler returned a malformed record"); }
+  });
+  child.stderr.setEncoding("utf8").on("data", data => errors.push(data.trim()));
+  child.on("error", error => errors.push(error.message));
+  const closed = new Promise(resolve => child.once("close", resolve));
+  return {
+    samples, errors, pid: child.pid,
+    final: () => samples.findLast(sample => sample.final) ?? null,
+    async close() {
+      if (child.exitCode === null) await writeFile(stopFile, "stop\n");
+      const timeout = setTimeout(() => { errors.push("Process-tree sampler did not finish teardown"); child.kill(); }, graceMs + 15_000);
+      await closed;
+      clearTimeout(timeout);
+      stdout.close();
+    },
+  };
 }
 
 export function watchAllocation(pid) {
