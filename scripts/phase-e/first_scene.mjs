@@ -56,11 +56,21 @@ function pixels(base64) {
   }
   return { width, height, channels, data };
 }
-/** A lit, textured surface has many colours. The empty canvas and the sky have few. */
+/** Colours in a patch and the share of the commonest one. */
 function colours({ data, channels }) {
-  const seen = new Set();
-  for (let i = 0; i < data.length; i += channels) seen.add(data[i] >> 2 << 12 | data[i + 1] >> 2 << 6 | data[i + 2] >> 2);
-  return seen.size;
+  const seen = new Map();
+  for (let i = 0; i < data.length; i += channels) {
+    const key = data[i] >> 2 << 12 | data[i + 1] >> 2 << 6 | data[i + 2] >> 2;
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+  }
+  return { count: seen.size, common: Math.max(...seen.values()) * channels / data.length };
+}
+/** A lit surface has many colours and none covers most of it. The empty canvas,
+ * the sky and a message over them have one that does. Compatibility shades
+ * whole facets, so it shows fewer colours. */
+function showsTerrain(view) {
+  const { count, common } = colours(view);
+  return common < .6 && count >= (values.renderer === "compatibility" ? 25 : 150);
 }
 function difference(a, b) {
   if (a.data.length !== b.data.length) return 255;
@@ -126,10 +136,11 @@ async function measure(cdp, spawned, dir, pressAfter) {
     const from = now(), { data } = await cdp.send("Page.captureScreenshot", { format: "png", clip, optimizeForSpeed: true });
     return { from, at: now(), base64: data, ...pixels(data) };
   };
-  let view;
+  let view, lastBlank = 0;
   for (row.samples = 1; ; row.samples++) {
     view = await patch();
-    if (colours(view) >= 150) break;
+    if (showsTerrain(view)) break;
+    lastBlank = view.from;
     // Keep what a ready viewport without terrain looked like.
     if (!row.blankAfterReady && await cdp.evaluate(`window.__ready && performance.timeOrigin + performance.now() - window.__ready > 1500`)) {
       row.blankAfterReady = { atMs: now() - selected, colours: colours(view) };
@@ -143,7 +154,7 @@ async function measure(cdp, spawned, dir, pressAfter) {
     const ready = await until("window.__ready", 90_000);
     await delay(Math.max(0, ready + pressAfter * 1000 - now()));
     view = await patch();
-    row.visibleAtPress = colours(view) >= 150;
+    row.visibleAtPress = showsTerrain(view);
   }
   // Drag until the captured patch changes. Terrain that merely finishes loading
   // also changes it, so the app must first present the view for a new camera.
@@ -170,8 +181,9 @@ async function measure(cdp, spawned, dir, pressAfter) {
   }
   row.readyMs = await until("window.__ready", 90_000) - selected;
   row.warmup = await cdp.evaluate(`performance.getEntriesByType("mark").filter(e => e.name.startsWith("forge3d:warmup:")).slice(0, 2).map(e => [e.name.slice(15), Math.round(performance.timeOrigin + e.startTime - ${selected})])`);
-  // The ready state must not come before terrain by more than one capture.
-  row.earlyReadyMs = Math.max(0, row.visibleMs - row.readyMs - (view.at - view.from));
+  // A capture that began after the ready state and shows no terrain is an early
+  // ready indication. One that began before it proves nothing.
+  row.earlyReadyMs = Math.max(0, lastBlank - selected - row.readyMs);
   row.gpuDoneMs = values.renderer === "compatibility" ? null : await cdp.evaluate(`(async () => { const t = performance.now(); await window.__queue?.onSubmittedWorkDone(); return performance.now() - t; })()`);
   row.longestFrameMs = await cdp.evaluate("window.__longest");
   row.status = await cdp.evaluate(`document.querySelector("[data-viewport-backend]")?.textContent?.trim()`);
