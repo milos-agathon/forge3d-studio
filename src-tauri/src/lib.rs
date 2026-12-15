@@ -9,6 +9,7 @@ mod forge3d;
 mod render;
 mod session;
 mod starters;
+mod terrain_samples;
 
 use std::{collections::BTreeMap, time::Duration};
 

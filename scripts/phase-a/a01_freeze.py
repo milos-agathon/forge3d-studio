@@ -768,7 +768,7 @@ def main() -> int:
         if (studio_repo / rel).is_file()
     }
 
-    tarball_rel = "vendor/forge3d-web/forge3d-web-d0569a15-vp26-studio.tgz"
+    tarball_rel = "vendor/forge3d-web/forge3d-web-d0569a15-p04-studio.tgz"
     tarball_path = studio_repo / tarball_rel
     runtime_tarball = {
         "path": tarball_rel,

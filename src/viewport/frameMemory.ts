@@ -142,44 +142,80 @@ export class FrameAllocationError extends Error {
 
 // wgpu 29 unwraps createTexture inside a mutable WASM borrow. Letting a
 // synchronous allocation exception cross that boundary traps the instance
-// and even dispose() fails. Scope this guard to one device and one synchronous
-// resize. The document's GPUDevice prototype is never changed.
-export function resizeFrame(resize: () => void, device?: GPUDevice) {
+// and even dispose() fails. Scope this guard to one device and one resize or
+// startup. The document's GPUDevice prototype is never changed.
+function guardTextures(device: GPUDevice | undefined, message: string) {
   const own = device && Object.getOwnPropertyDescriptor(device, "createTexture");
-  let refusal: FrameAllocationError | undefined;
-  let guarded = false;
-  if (device && (own ? own.configurable : Object.isExtensible(device))) {
-    const create = device.createTexture.bind(device);
-    const allocate = (descriptor: GPUTextureDescriptor) => {
-      if (!refusal) {
-        try { return create(descriptor); }
-        catch (error) {
-          if (!allocationFailure(error)) throw error;
-          refusal = new FrameAllocationError(error);
-          device.destroy();
-        }
+  const guard = { refusal: undefined as FrameAllocationError | undefined, release: () => {} };
+  if (!device || !(own ? own.configurable : Object.isExtensible(device))) return guard;
+  const create = device.createTexture.bind(device);
+  const allocate = (descriptor: GPUTextureDescriptor) => {
+    if (!guard.refusal) {
+      try { return create(descriptor); }
+      catch (error) {
+        if (!allocationFailure(error)) throw error;
+        guard.refusal = new FrameAllocationError(error, message);
+        device.destroy();
       }
-      // On a destroyed device this produces an invalid handle. It can only
-      // unwind the pending call. Never submit work or retry the failed size.
-      return create({ ...descriptor, size: [1,1,1], mipLevelCount: 1 });
-    };
-    Object.defineProperty(device, "createTexture", {value: allocate, configurable: true});
-    guarded = true;
-  }
+    }
+    // On a destroyed device this produces an invalid handle. It can only
+    // unwind the pending call. Never submit work or retry the failed size.
+    return create({ ...descriptor, size: [1,1,1], mipLevelCount: 1 });
+  };
+  Object.defineProperty(device, "createTexture", {value: allocate, configurable: true});
+  guard.release = () => {
+    if (own) Object.defineProperty(device, "createTexture", own);
+    else Reflect.deleteProperty(device, "createTexture");
+  };
+  return guard;
+}
+
+export function resizeFrame(resize: () => void, device?: GPUDevice) {
+  const guard = guardTextures(device, "WebGPU resize failed while replacing the frame buffers.");
   try { resize(); }
   catch (error) {
-    if (refusal) throw refusal;
+    if (guard.refusal) throw guard.refusal;
     // Keep the existing trap fallback for non-extensible browser objects.
     if (error instanceof Error && "code" in error && error.code === "INTERNAL_ERROR" && error.message === "unreachable")
       throw new FrameAllocationError(error);
     throw error;
-  } finally {
-    if (guarded && device) {
-      if (own) Object.defineProperty(device, "createTexture", own);
-      else Reflect.deleteProperty(device, "createTexture");
-    }
+  } finally { guard.release(); }
+  if (guard.refusal) throw guard.refusal;
+}
+
+/** Uploads map or helper vectors, which own attachments of the frame's size. */
+export function uploadFrameVectors(upload: () => void, device?: GPUDevice) {
+  const guard = guardTextures(device, "WebGPU ran out of memory while preparing the vector layers.");
+  try { upload(); }
+  catch (error) { throw guard.refusal ?? error; }
+  finally { guard.release(); }
+  if (guard.refusal) throw guard.refusal;
+}
+
+/** Creates a runtime, which requests one device. A refused frame buffer rejects
+ * here. Unguarded, it traps the startup and its promise never settles. */
+export async function startRuntime<T extends { dispose(): void }>(create: () => Promise<T>): Promise<T> {
+  const prototype = GPUAdapter.prototype, request = prototype.requestDevice;
+  let guard: ReturnType<typeof guardTextures> | undefined;
+  const restore = () => { if (prototype.requestDevice === guarded) prototype.requestDevice = request; };
+  async function guarded(this: GPUAdapter, descriptor?: GPUDeviceDescriptor) {
+    restore();
+    const device = await request.call(this, descriptor);
+    guard = guardTextures(device, "WebGPU startup failed while allocating the frame buffers.");
+    return device;
   }
-  if (refusal) throw refusal;
+  prototype.requestDevice = guarded;
+  try {
+    const runtime = await create();
+    if (!guard?.refusal) return runtime;
+    try { runtime.dispose(); } catch { /* Its device is already destroyed. */ }
+    throw guard.refusal;
+  } catch (error) {
+    throw guard?.refusal ?? error;
+  } finally {
+    restore();
+    guard?.release();
+  }
 }
 
 export function planFrame(size: Size, budget: Limits, limits: FrameConstraints = {}) {

@@ -24,6 +24,9 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    // Same isolation as the shell. The Compatibility renderer shares memory
+    // between threads only on an isolated page.
+    headers: { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" },
     watch: {
       ignored: ["**/src-tauri/**", "**/crates/**", "**/target/**", "**/node_modules/**"],
     },

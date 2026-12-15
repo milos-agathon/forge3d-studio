@@ -2,13 +2,16 @@
 //
 // usage: node scripts/phase-e/memory_cycles.mjs --exe <shell.exe> --out <dir>
 //          [--cycles 100] [--tier eco|high] [--renderer forge3d-web|compatibility]
-//          [--scenes swiss,bryce] [--entry <index-*.js>]
+//          [--scenes swiss,bryce] [--entry <index-*.js>] [--census 10]
 //
 // Every Studio process is sampled once a second from before launch until all
 // have exited. Each cycle opens a starter through File > New, waits until the
 // terrain is ready and the GPU queue is idle, closes it through File > Close,
 // and lets the app settle. --entry serves a locally built entry bundle in
 // place of the packaged one (diagnostics only; the receipt records it).
+// --census N counts the page's live GPU objects at idle after every Nth cycle.
+// The count forces a garbage collection, so a run with it separates retained
+// objects from ones still waiting for collection. It is not the release test.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -24,11 +27,12 @@ const { values } = parseArgs({ options: {
   exe: { type: "string" }, out: { type: "string" }, cycles: { type: "string", default: "100" },
   tier: { type: "string", default: "eco" }, renderer: { type: "string", default: "forge3d-web" },
   scenes: { type: "string", default: "swiss,bryce" }, entry: { type: "string" },
-  "settle-ms": { type: "string", default: "3000" },
+  "settle-ms": { type: "string", default: "3000" }, census: { type: "string", default: "0" },
 } });
 assert.ok(values.exe && values.out, "Usage: node scripts/phase-e/memory_cycles.mjs --exe <shell.exe> --out <dir>");
 const exe = resolve(values.exe), out = resolve(values.out);
-const cycles = Number(values.cycles), settleMs = Number(values["settle-ms"]);
+const cycles = Number(values.cycles), settleMs = Number(values["settle-ms"]), censusEvery = Number(values.census);
+assert.ok(Number.isSafeInteger(censusEvery) && censusEvery >= 0);
 assert.ok(Number.isSafeInteger(cycles) && cycles >= 1 && Number.isSafeInteger(settleMs) && settleMs >= 1000);
 assert.ok(["eco", "high"].includes(values.tier) && ["forge3d-web", "compatibility"].includes(values.renderer));
 const scenes = values.scenes.split(",");
@@ -38,7 +42,7 @@ const sha = async path => createHash("sha256").update(await readFile(path)).dige
 const writeJson = (name, value) => writeFile(join(out, name), JSON.stringify(value, null, 2) + "\n");
 const receipt = { startedUtc: new Date().toISOString(), exe, exeSha256: await sha(exe), entry: values.entry ?? null,
   entrySha256: values.entry ? await sha(values.entry) : null, cycles, tier: values.tier, renderer: values.renderer, scenes,
-  settleMs, ceilings, nvidiaBefore: nvidiaState(), cycleRecords: [], errors: [] };
+  settleMs, censusEvery, ceilings, nvidiaBefore: nvidiaState(), cycleRecords: [], errors: [] };
 
 const pageHook = `(() => {
   window.forge3dTraceViewportFrames = true;
@@ -62,6 +66,21 @@ async function until(cdp, expression, timeoutMs = 75_000) {
     await delay(80);
   } while (Date.now() < deadline);
   throw Error(`Timed out after ${timeoutMs} ms waiting for ${expression.slice(0, 300)}`);
+}
+
+const gpuTypes = ["GPUDevice", "GPUTexture", "GPUBuffer", "GPUShaderModule", "GPURenderPipeline", "GPUComputePipeline", "GPUBindGroup", "GPUCanvasContext"];
+async function liveObjects(cdp) {
+  const counts = {};
+  for (const type of gpuTypes) {
+    const { result: prototype } = await cdp.send("Runtime.evaluate", { expression: `globalThis.${type}?.prototype`, objectGroup: "census" });
+    if (!prototype.objectId) { counts[type] = null; continue; }
+    const { objects } = await cdp.send("Runtime.queryObjects", { prototypeObjectId: prototype.objectId, objectGroup: "census" });
+    const { result } = await cdp.send("Runtime.callFunctionOn", { objectId: objects.objectId, functionDeclaration: "function() { return this.length; }", returnByValue: true });
+    counts[type] = result.value;
+  }
+  await cdp.send("Runtime.releaseObjectGroup", { objectGroup: "census" });
+  const { usedSize, totalSize } = await cdp.send("Runtime.getHeapUsage");
+  return { ...counts, jsHeapUsed: usedSize, jsHeapTotal: totalSize };
 }
 
 const allocation = watchProcessTree({ stopFile: join(out, "sampler.stop") });
@@ -126,6 +145,14 @@ try {
     record.closedAt = Date.now();
     await delay(settleMs);
     record.idleAt = Date.now();
+    if (censusEvery && index % censusEvery === censusEvery - 1) {
+      // The page hook's own reference would otherwise keep the last queue alive.
+      await cdp.evaluate("window.__cycleQueue = undefined");
+      record.census = await liveObjects(cdp);
+      await delay(2000);
+      record.censusAt = Date.now();
+      console.log(`[census] ${index + 1} ${JSON.stringify(record.census)}`);
+    }
     if (index % 10 === 9) {
       await writeJson("progress.json", { ...receipt, samples: allocation.samples.length });
       console.log(`[cycles] ${index + 1}/${cycles}`);

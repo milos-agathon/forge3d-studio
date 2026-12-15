@@ -2,6 +2,7 @@ assets/tif/*.tif filter=lfs diff=lfs merge=lfs -text
 vendor/forge3d-web/vp13-materials.patch -text whitespace=-blank-at-eol
 vendor/forge3d-web/vp15-polygon-opacity.patch -text whitespace=-blank-at-eol
 vendor/forge3d-web/vp26-runtime.patch -text whitespace=-blank-at-eol
+vendor/forge3d-web/p04-vector-rows.patch -text whitespace=-blank-at-eol
 # These files are stored as CRLF in Git. Keep the standard checks
 # for trailing spaces, extra blank lines at EOF and spaces before tabs.
 scripts/phase-e/e01_matrix.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
@@ -10,3 +11,5 @@ scripts/phase-e/e02_payloads.py whitespace=blank-at-eol,blank-at-eof,space-befor
 scripts/phase-e/starter_relay.mjs whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 src/styles.css whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 src/components/AboutDialog.tsx whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+src-tauri/src/starter_samples.txt text eol=lf
+src/viewport/webgpuPipelines.json text eol=lf

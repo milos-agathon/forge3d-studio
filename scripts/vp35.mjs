@@ -96,8 +96,11 @@ const failureStatus = {
 };
 const compatibilityStatus = reason => `Viewport compatibility editor · ${reason}`;
 const waitBackend = (cdp, status) => until(cdp, `${backend} === ${JSON.stringify(status)}`);
-const viewportMode = (cdp, label) => activate(cdp,
-  `[...document.querySelectorAll('[aria-label="Viewport mode"] button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`);
+const viewportMode = async (cdp, label) => {
+  await activate(cdp,
+    `[...document.querySelectorAll('[aria-label="Viewport mode"] button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`);
+  await until(cdp, `${releaseProbe}.frame.settings.mode === ${JSON.stringify(label.toLowerCase())}`);
+};
 const pose = (cdp, eye, aim) => cdp.evaluate(`${releaseProbe}.setPose(${JSON.stringify(eye)}, ${JSON.stringify(aim)})`);
 const frame = cdp => cdp.evaluate(`${releaseProbe}.frame`);
 const gridReady = (cdp, ids) => until(cdp, `${JSON.stringify(ids)}.every(id => ${releaseProbe}.frame.terrains.has(id))`);

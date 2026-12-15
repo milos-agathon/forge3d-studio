@@ -1,0 +1,80 @@
+// Rebuilds src/viewport/webgpuPipelines.json after a forge3d-web update.
+// Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder>
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { launchStudio } from "./vp03/desktop.mjs";
+
+const [shellArg, outArg] = process.argv.slice(2);
+if (!shellArg || !outArg) throw Error("Usage: capture-webgpu-pipelines.mjs <shell.exe> <output folder>");
+const shell = resolve(shellArg), out = resolve(outArg), root = new URL("../", import.meta.url);
+await mkdir(join(out, "studio-profile"), { recursive: true });
+
+function record() {
+  // Refuse the current record, so that only the runtime's own requests remain.
+  const fetch = window.fetch;
+  window.fetch = function (resource, init) {
+    return /webgpuPipelines/.test(String(resource?.url ?? resource))
+      ? Promise.resolve(new Response("", { status: 404 })) : fetch.call(this, resource, init);
+  };
+  const found = window.__pipelines = { devices: [], modules: [], groups: [], layouts: [], render: [], compute: [] };
+  const ids = new WeakMap(), seen = new Map();
+  const plain = value => {
+    if (value === null || typeof value !== "object") return value;
+    if (ids.has(value)) return { $ref: ids.get(value) };
+    if (typeof value[Symbol.iterator] === "function") return Array.from(value, plain);
+    const copy = {};
+    for (const key in value) if (value[key] !== undefined) copy[key] = plain(value[key]);
+    return copy;
+  };
+  for (const [name, kind] of Object.entries({ createShaderModule: "modules", createBindGroupLayout: "groups",
+    createPipelineLayout: "layouts", createRenderPipeline: "render", createComputePipeline: "compute" })) {
+    const original = GPUDevice.prototype[name];
+    GPUDevice.prototype[name] = function (descriptor) {
+      const result = original.call(this, descriptor), entry = plain(descriptor);
+      const key = kind + JSON.stringify({ ...entry, label: undefined });
+      if (!seen.has(key)) seen.set(key, `${kind}:${found[kind].push(entry) - 1}`);
+      ids.set(result, seen.get(key));
+      return result;
+    };
+  }
+  const request = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = function (descriptor) {
+    found.devices.push(plain(descriptor ?? {}));
+    return request.call(this, descriptor);
+  };
+}
+
+const app = await launchStudio({ shell, root: dirname(shell), endpoint: new URL("http://127.0.0.1:0"), dir: join(out, "user"),
+  webviewProfile: join(out, "webview-profile"), blocked: true, packaged: true, deviceScaleFactor: null,
+  env: { FORGE3D_STUDIO_PROFILE_DIR: join(out, "studio-profile") } });
+try {
+  const { cdp } = app;
+  const until = async expression => {
+    for (const end = Date.now() + 120_000; !await cdp.evaluate(expression); await new Promise(done => setTimeout(done, 100))) {
+      if (Date.now() > end) throw Error(`Timed out waiting for ${expression}`);
+    }
+  };
+  const agent = id => `document.querySelector('[data-agent-id="${id}"]')`;
+  const click = async id => {
+    await until(`!!${agent(id)} && !${agent(id)}.disabled`);
+    await cdp.evaluate(`${agent(id)}.click()`);
+  };
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${record})()` });
+  await cdp.evaluate(`localStorage.setItem("studio.performance.tier", "eco"); localStorage.setItem("studio.viewport.renderer", "forge3d-web")`);
+  await cdp.send("Page.reload");
+  await until("!!window.__pipelines");
+  for (const id of ["menu.file", "file.new", "new.preset.swiss"]) await click(id);
+  await until(`!!document.querySelector('.viewport[data-terrain-ready="true"]')`);
+  // Capture and highlight pipelines follow the first frame.
+  await new Promise(done => setTimeout(done, 20_000));
+  const { devices, ...found } = await cdp.evaluate("window.__pipelines");
+  if (devices.length !== 1) throw Error(`Expected one device request, found ${devices.length}`);
+  const { dependencies } = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
+  const tarball = await readFile(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
+  const fields = { runtime: createHash("sha256").update(tarball).digest("hex"), device: devices[0], ...found };
+  const lines = Object.entries(fields).map(([key, value]) => `${JSON.stringify(key)}: ${Array.isArray(value)
+    ? `[\n${value.map(entry => JSON.stringify(entry)).join(",\n")}\n]` : JSON.stringify(value)}`);
+  await writeFile(new URL("src/viewport/webgpuPipelines.json", root), `{\n${lines.join(",\n")}\n}\n`);
+  console.log(`${found.render.length} render and ${found.compute.length} compute pipelines`);
+} finally { await app.close(); }

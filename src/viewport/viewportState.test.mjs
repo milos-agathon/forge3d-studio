@@ -912,7 +912,7 @@ test("the emitted fill preserves Field holes, saddle diagonal, shading and Float
     [[outer,rectangle(-2,-2,1,1).reverse()],8],
     [[outer,rectangle(-4,-4,1,1).reverse(),rectangle(-4,-2,1,1).reverse()],14],
   ]) {
-    const vertices = packet(part).vertices;
+    const vertices = [...packet(part).vertices];
     assert.equal(vertices.length,count*3);
     const field = buildPolygonMesh([part],color).geometry;
     assert.deepEqual(vertices.map(v=>v.slice(0,3)),Array.from(field.index.array,i=>
@@ -922,11 +922,12 @@ test("the emitted fill preserves Field holes, saddle diagonal, shading and Float
   saddle[0].forEach((p,i)=>{ p[1]=(i%2)*8+.01; });
   const shaded = packet(saddle);
   assert.equal(shaded.featureCount,1);
-  assert.ok(shaded.vertices.every(v=>v[20]===11));
+  const shadedRows = [...shaded.vertices];
+  assert.ok(shadedRows.every(v=>v[20]===11));
   // Every emitted vertex must remain on one of Field's two original planes.
-  for (const [x,y,z] of shaded.vertices)
+  for (const [x,y,z] of shadedRows)
     assert.ok(Math.abs(y-(.01+8*Math.abs(x-z)/1.5))<2e-6);
-  assert.ok(new Set(shaded.vertices.map(v=>v.slice(16,19).join(","))).size>3);
+  assert.ok(new Set(shadedRows.map(v=>v.slice(16,19).join(","))).size>3);
   const camera = {forward:[Math.SQRT1_2,-Math.SQRT1_2,0]};
   const ties = [0,1e-8].map((shift,i)=>prepareFill(String(i),color,[[rectangle(-1+shift,-1,2,2)]],grid));
   assert.deepEqual(ties.map(f=>f.center),[[0,0,0],[0,0,0]]);

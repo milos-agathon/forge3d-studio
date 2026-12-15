@@ -251,9 +251,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setError(message);
   }, []);
 
+  const recoveryRead = useRef(0);
   const refreshRecovery = useCallback(async () => {
+    const read = ++recoveryRead.current;
     try {
-      setRecovery(await bridge.listRecovery());
+      const snapshots = await bridge.listRecovery();
+      if (read === recoveryRead.current) setRecovery(snapshots);
     } catch (cause) {
       fail(cause);
     }
@@ -329,11 +332,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // One engine probe per session: the status bar reports whether the renderer
   // can run, without a whole workspace for it.
+  // It needs about 750 MB for a few seconds, so Eco keeps it away from a scene
+  // that is still loading. Rendering runs its own check when it comes first.
+  const engineChecked = useRef(false);
   useEffect(() => {
-    void refreshEngine();
+    if (engineChecked.current) return;
+    const check = () => { engineChecked.current = true; void refreshEngine(); };
+    if (!budget.eco) { check(); return; }
+    const timer = window.setTimeout(check, hasProject ? 30_000 : 5_000);
+    return () => window.clearTimeout(timer);
+  }, [budget.eco, hasProject, refreshEngine]);
+
+  useEffect(() => {
     void refreshStarters().catch(() => flash("Could not inspect starter data. Open New project to retry."));
     return () => { catalogVersion.current++; };
-  }, [refreshEngine, refreshStarters, flash]);
+  }, [refreshStarters, flash]);
 
   useEffect(() => {
     const reader = autosaveStatusReader(() => bridge.autosaveStatus(), setAutosave);
@@ -389,18 +402,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
       const guard = { expectedSession, expectedSequence: current?.projectSequence, decision };
       setBusy(true);
-      const reply = action === "new" ? await bridge.newProject(null, value ?? null, guard)
+      const reply = action === "new" ? await bridge.newProject(null, value ?? null, guard, terrainResolution)
         : action === "open" ? await bridge.openProject(value!, guard)
         : action === "restore" ? await bridge.restoreRecovery(value!, guard)
         : { sessionId: await bridge.closeProject(guard) };
       if (!replaceProject(reply)) throw new Error("A newer project is already open");
-      await refreshRecovery();
+      // The project has changed. A slow disk must not make New or Open ignore
+      // clicks. A restore still waits, so that its snapshot isn't offered twice.
+      const listed = refreshRecovery();
+      if (action === "restore") await listed;
       return "project" in reply ? reply : null;
     } finally {
       replacing.current = false;
       setBusy(false);
     }
-  }, [snapshots, replaceProject, refreshRecovery]);
+  }, [snapshots, replaceProject, refreshRecovery, terrainResolution]);
   const transitionError = useCallback((error: unknown) => {
     if (!(error instanceof DOMException && error.name === "AbortError")) fail(error);
   }, [fail]);

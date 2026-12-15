@@ -193,24 +193,51 @@ fn valid(path: &Path, asset: Asset) -> bool {
     std::io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == asset.sha
 }
 
+pub fn cached(relative: &str) -> Option<PathBuf> {
+    let asset = lookup(relative)?;
+    verified(destination(ROOT.get()?, asset), asset)
+}
+
+/// The pinned digest of a starter file, wherever it is installed. `None` for
+/// any other file and for a starter whose bytes do not match.
+pub(crate) fn pinned_sha(path: &Path) -> Option<&'static str> {
+    let asset = FILES.iter().find(|file| path.ends_with(file.relative))?;
+    verified(path.to_owned(), *asset).map(|_| asset.sha)
+}
+
+pub(crate) fn samples_dir() -> Option<PathBuf> {
+    Some(ROOT.get()?.with_file_name("samples-v1"))
+}
+
 // Avoid repeatedly hashing a 223 MiB drape during catalog refresh. Verify on
 // first access in each process and whenever size or modification time changes.
-pub fn cached(relative: &str) -> Option<PathBuf> {
-    static CHECKED: Mutex<Vec<(PathBuf, std::time::SystemTime)>> = Mutex::new(Vec::new());
-    let asset = lookup(relative)?;
-    let path = destination(ROOT.get()?, asset);
+fn verified(path: PathBuf, asset: Asset) -> Option<PathBuf> {
+    type Stamp = Arc<Mutex<Option<std::time::SystemTime>>>;
+    static CHECKED: Mutex<Vec<(PathBuf, Stamp)>> = Mutex::new(Vec::new());
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() != asset.bytes {
         return None;
     }
     let stamp = meta.modified().ok()?;
-    let mut checked = CHECKED.lock().ok()?;
-    if !checked.iter().any(|(p, time)| p == &path && time == &stamp) {
-        checked.retain(|(p, _)| p != &path);
+    // Lock one file at a time. Hashing the drape must not hold back a DEM.
+    let entry = {
+        let mut files = CHECKED.lock().ok()?;
+        match files.iter().find(|(known, _)| known == &path) {
+            Some((_, entry)) => entry.clone(),
+            None => {
+                let entry = Stamp::default();
+                files.push((path.clone(), entry.clone()));
+                entry
+            }
+        }
+    };
+    let mut checked = entry.lock().ok()?;
+    if *checked != Some(stamp) {
+        *checked = None;
         if !valid(&path, asset) {
             return None;
         }
-        checked.push((path.clone(), stamp));
+        *checked = Some(stamp);
     }
     Some(path)
 }
@@ -442,6 +469,22 @@ pub async fn download_starter(id: String, request_id: Option<String>) -> Result<
         .map_err(|e| e.to_string())?
 }
 
+// Test code stays below this line: the release checks read the pinned files
+// above the first `cfg(test)`.
+#[cfg(test)]
+pub(crate) fn dem_files() -> Vec<(&'static str, &'static str)> {
+    let used = |file: &&Asset| {
+        SCENE_PRESETS
+            .iter()
+            .any(|recipe| recipe.dem == file.relative)
+    };
+    FILES
+        .iter()
+        .filter(used)
+        .map(|file| (file.relative, file.sha))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +549,34 @@ mod tests {
         assert!(valid(&retained, asset));
         assert_eq!(pin_local_file(&root, &file, asset).unwrap(), retained);
         fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn only_intact_starter_files_have_a_pinned_digest() {
+        let root = std::env::temp_dir().join(studio_core::ids::new_id().to_string());
+        let asset = Asset {
+            relative: "assets/tif/example.tif",
+            bytes: 3,
+            sha: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        let file = root.join(asset.relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"abc").unwrap();
+        assert_eq!(verified(file.clone(), asset), Some(file.clone()));
+        // A rewrite of the same length is hashed again and refused.
+        fs::write(&file, b"abd").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let handle = fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(later).unwrap();
+        drop(handle);
+        assert_eq!(verified(file.clone(), asset), None);
+        // The example is not a starter, and a starter's name is not enough.
+        assert_eq!(pinned_sha(&file), None);
+        let impostor = root.join(FILES[0].relative);
+        fs::create_dir_all(impostor.parent().unwrap()).unwrap();
+        fs::write(&impostor, b"abc").unwrap();
+        assert_eq!(pinned_sha(&impostor), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

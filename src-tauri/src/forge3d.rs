@@ -1125,7 +1125,7 @@ main()
 "##;
 
 /// Sample a local DEM in the same physical units as the Gallery preview.
-const PREVIEW_SCRIPT: &str = concat!(
+pub(crate) const PREVIEW_SCRIPT: &str = concat!(
     include_str!("studio_cog.py"),
     "\n",
     r#"
@@ -1706,6 +1706,15 @@ impl Forge3dState {
         self.probe(false)
     }
 
+    /// Wait for an engine check that is already running. Never starts one.
+    pub(crate) fn finish_running_probe(&self) {
+        drop(
+            self.probe_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+
     /// Probe the engine once and cache the result. Automatically invalidates
     /// cached results if the interpreter or native extension bytes changed.
     pub fn probe(&self, force: bool) -> EngineStatus {
@@ -1949,8 +1958,18 @@ impl Forge3dState {
             overlay: None,
         };
 
-        let engine = self.probe(false);
-        match sample_terrain(&engine, &path_text, 48) {
+        // Reading metadata needs no renderer. The full capability probe takes
+        // seconds on a cold start and would hold back the first scene. Fall
+        // back to it only if the first interpreter cannot read the DEM.
+        let engine = self.data_engine();
+        let sampled = crate::terrain_samples::sample(&engine, &path_text, 48).or_else(|error| {
+            let probed = self.probe(false);
+            if probed.python == engine.python && probed.python_path == engine.python_path {
+                return Err(error);
+            }
+            crate::terrain_samples::sample(&probed, &path_text, 48)
+        });
+        match sampled {
             Ok(value) => {
                 seed.span_metres_per_unit = non_metre_ground_unit(&value);
                 let width = value.get("width").and_then(|v| v.as_u64());

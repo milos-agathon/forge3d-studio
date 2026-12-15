@@ -1,11 +1,12 @@
 import { resolveBudget, type Budget } from "../state/performanceProfile";
-import { AllocationRecovery, allocationFailure, checkDrapeHeader, drapeMemory, FrameAllocationError, measuredFramePeak, resizeFrame, runtimeFootprint, traceAllocation, type FrameConstraints } from "./frameMemory";
+import { AllocationRecovery, allocationFailure, checkDrapeHeader, drapeMemory, FrameAllocationError, measuredFramePeak, resizeFrame, runtimeFootprint, startRuntime, uploadFrameVectors, traceAllocation, type FrameConstraints } from "./frameMemory";
 import { disposeViewportResources } from "./presentation";
 import { addMapStrokes, type MapStrokeLayer } from "./mapStrokes";
 import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
+import { dropPreparedDevice, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
 import { buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
 import { base64ToArrayBuffer, loadAssetScene, type ReadMesh } from "./assets";
@@ -675,13 +676,15 @@ export class ForgeTerrainViewport {
       const { r, g, b } = new THREE.Color(0x14181b);
       traceAllocation("webgpu-start", { width, height, attempt: this.allocation.attempt,
         reserved: target.ledger.total, limit: this.budget.runtimeBytes, ledger: target.ledger, limits });
-      const web = await module.Forge3DRuntime.create(this.canvas, {
+      // After a device loss or a refused allocation, ask the adapter again.
+      if (this.recovery || this.allocation.attempt) dropPreparedDevice();
+      const web = await withPreparedDevice(this.budget.power, () => startRuntime(() => module.Forge3DRuntime.create(this.canvas, {
         width, height, devicePixelRatio: 1, powerPreference: this.budget.power,
         // W12 allocates full-size vector depth, colour and pick attachments.
         // A 3840 x 2160 Solid frame requires about 680 MiB before readback.
         memoryBudgetBytes: this.budget.runtimeBytes, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
         transmissionPreview: { backgroundColor: [r, g, b], exposureScale: 2 ** .75 },
-      });
+      })));
       const context = this.canvas.getContext("webgpu");
       const device = context?.getConfiguration()?.device;
       try {
@@ -738,7 +741,11 @@ export class ForgeTerrainViewport {
           // W12 requests a device for this canvas per creation. Drain the
           // last read before releasing it, including on a failed finalizer.
           try { context?.unconfigure(); }
-          finally { device?.destroy(); }
+          finally {
+            device?.destroy();
+            // Only now, so that there is never a second device beside a scene's.
+            refillPreparedDevice();
+          }
         }
       }
     };
@@ -1229,12 +1236,14 @@ export class ForgeTerrainViewport {
   }
 
   private setVectors(web: Forge3DRuntime, vectors: DisplayVectors["vectors"]) {
-    if (vectors && this.compactMaps.has(vectors)) {
-      this.mapScratch = uploadCompactMap(this.canvas,web,vectors);
-    } else {
-      web.setVectorLayers(vectors);
-      this.mapScratch = undefined;
-    }
+    uploadFrameVectors(() => {
+      if (vectors && this.compactMaps.has(vectors)) {
+        this.mapScratch = uploadCompactMap(this.canvas,web,vectors);
+      } else {
+        web.setVectorLayers(vectors);
+        this.mapScratch = undefined;
+      }
+    }, this.canvas.getContext("webgpu")?.getConfiguration()?.device);
     this.vectorUploads++;
   }
 
@@ -1262,7 +1271,8 @@ export class ForgeTerrainViewport {
     } catch (error) {
       // W11 initially reserves its largest HDR capture when scene batches
       // change. Settle the actual capture before admitting the map again.
-      if (!vectors || !hasMap || this.objects!.solid || !resourceLimit(error)) throw error;
+      // A refused texture has already ended this device.
+      if (!vectors || !hasMap || this.objects!.solid || !resourceLimit(error) || error instanceof FrameAllocationError) throw error;
       this.setVectors(web, null);
       this.settleMaterialCapture(web);
       this.setVectors(web, vectors);

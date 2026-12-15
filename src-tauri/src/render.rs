@@ -805,6 +805,15 @@ impl RenderState {
         Ok(true)
     }
 
+    /// Whether the Eco tier is active. See [`Self::configure`].
+    pub(crate) fn low_ram(&self) -> bool {
+        let activity = self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        activity.low_ram
+    }
+
     pub fn configure(&self, low_ram: bool, reserved: bool) -> Result<u64, String> {
         let mut activity = self.activity.lock().map_err(lock_error)?;
         activity.low_ram = low_ram;

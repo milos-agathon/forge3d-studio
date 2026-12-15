@@ -17,7 +17,7 @@ export interface CompatibilityGeometry {
   indices?: Uint32Array;
   uv?: Float32Array;
   colours?: Float32Array;
-  elevations?: readonly number[];
+  elevations?: ArrayLike<number>;
   topology?: "lines" | "points";
 }
 
@@ -55,7 +55,7 @@ export interface CompatibilitySky {
   data: Float32Array;
 }
 
-interface Lighting {
+export interface Lighting {
   solid: boolean;
   exposure: number;
   sky: CompatibilitySky;
@@ -183,13 +183,24 @@ function clipDepth(vertices: Vertex[], depth: number, sign: 1 | -1) {
   return clipped;
 }
 
+/** One of `count` interleaved sets of rows. Each 16-row block belongs to one
+ * lane, so lanes can be drawn on separate threads into the same planes. */
+export interface RasterLane { index: number; count: number }
+const laneShift = 4;
+const ownsRow = (lane: RasterLane | undefined, y: number) => !lane || (y >> laneShift) % lane.count === lane.index;
+function ownsRows(lane: RasterLane | undefined, from: number, to: number) {
+  if (!lane) return true;
+  const first = from >> laneShift, last = to >> laneShift;
+  return (lane.index - first % lane.count + lane.count) % lane.count <= last - first;
+}
+
 interface PixelPoint { x: number; y: number }
 
 const edge = (a: PixelPoint, b: PixelPoint, x: number, y: number) =>
   (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
 
 function trianglePixels(a: PixelPoint, b: PixelPoint, c: PixelPoint, width: number, height: number,
-  atPixel: (index: number, w0: number, w1: number, w2: number) => void) {
+  atPixel: (index: number, w0: number, w1: number, w2: number) => void, lane?: RasterLane) {
   const area = edge(a, b, c.x, c.y);
   if (Math.abs(area) < 1e-8) return;
   const x0 = Math.max(0, Math.ceil(Math.min(a.x, b.x, c.x) - 0.5));
@@ -201,6 +212,7 @@ function trianglePixels(a: PixelPoint, b: PixelPoint, c: PixelPoint, width: numb
   const w1Step = (c.y - a.y) / area;
   const w2Step = (a.y - b.y) / area;
   for (let y = y0; y <= y1; y++) {
+    if (!ownsRow(lane, y)) continue;
     let w0 = edge(b, c, x0 + 0.5, y + 0.5) / area;
     let w1 = edge(c, a, x0 + 0.5, y + 0.5) / area;
     let w2 = edge(a, b, x0 + 0.5, y + 0.5) / area;
@@ -236,8 +248,20 @@ function textureCoordinate(value: number, size: number, wrap?: Wrap) {
   return Math.min(size - 1, Math.max(0, Math.floor(value * size)));
 }
 
+/** Plain shadow data, so another thread can rebuild the same map. */
+export interface ShadowSource {
+  size: number;
+  unitsPerTexel: number;
+  center: Point;
+  right: Point;
+  up: Point;
+  direction: Point;
+  depth: Float32Array;
+}
+
 interface ShadowMap {
   bytes: number;
+  source: ShadowSource;
   project(point: Point, out?: Point): Point;
   light(x: number, y: number, z: number): number;
 }
@@ -254,13 +278,8 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
   const size = Math.max(128, Math.min(512, lighting.shadowResolution));
   const unitsPerTexel = 2 * radius / (size - 4);
   const depth = new Float32Array(size * size).fill(Infinity);
-  const project = (point: Point, out: Point = [0,0,0]): Point => {
-    const x = point[0]-center[0], y = point[1]-center[1], z = point[2]-center[2];
-    out[0] = size/2 + (x*right[0]+y*right[1]+z*right[2])/unitsPerTexel;
-    out[1] = size/2 + (x*up[0]+y*up[1]+z*up[2])/unitsPerTexel;
-    out[2] = x*direction[0]+y*direction[1]+z*direction[2];
-    return out;
-  };
+  const map = compatibilityShadowMap({ size, unitsPerTexel, center, right, up, direction, depth });
+  const { project } = map;
   for (const { geometry, terrain, material } of surfaces) {
     if (geometry.topology || material.alpha === "blend" || (!lighting.sunShadows && !terrain)) continue;
     const { indices, positions } = geometry;
@@ -278,7 +297,19 @@ export function compatibilityShadows(surfaces: readonly CompatibilitySurface[],
       });
     }
   }
-  return { bytes: depth.byteLength, project, light(x, y, z) {
+  return map;
+}
+
+export function compatibilityShadowMap(source: ShadowSource): ShadowMap {
+  const { size, unitsPerTexel, center, right, up, direction, depth } = source;
+  const project = (point: Point, out: Point = [0,0,0]): Point => {
+    const x = point[0]-center[0], y = point[1]-center[1], z = point[2]-center[2];
+    out[0] = size/2 + (x*right[0]+y*right[1]+z*right[2])/unitsPerTexel;
+    out[1] = size/2 + (x*up[0]+y*up[1]+z*up[2])/unitsPerTexel;
+    out[2] = x*direction[0]+y*direction[1]+z*direction[2];
+    return out;
+  };
+  return { bytes: depth.byteLength, source, project, light(x, y, z) {
     const tx = Math.floor(x), ty = Math.floor(y);
     if (tx < 0 || ty < 0 || tx + 1 >= size || ty + 1 >= size) return 1;
     const index = ty * size + tx;
@@ -332,16 +363,21 @@ export interface RasterTiming {
 
 export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, camera: ViewportCamera,
   surfaces: readonly CompatibilitySurface[], lighting: Lighting, shadowMap?: ShadowMap, picks?: CompatibilityPickBuffer,
-  scratch = rasterScratch(), timing?: RasterTiming) {
+  scratch = rasterScratch(), timing?: RasterTiming, lane?: RasterLane) {
   const started = timing ? performance.now() : 0;
   const { width, height, data } = image;
   const projection = compatibilityProjection(camera, width, height);
-  depth.fill(0);
-  picks?.owners.fill(0);
-  picks?.inverseDepth.fill(0);
-  picks?.elevation.fill(0);
   const background = lighting.solid ? 0xff13110e : 0xff1b1814;
-  new Uint32Array(data.buffer, data.byteOffset, width * height).fill(background);
+  const pixels = new Uint32Array(data.buffer, data.byteOffset, width * height);
+  const block = lane ? 1 << laneShift : height;
+  for (let row = lane ? lane.index * block : 0; row < height; row += block * (lane?.count ?? 1)) {
+    const from = row * width, to = Math.min(height, row + block) * width;
+    depth.fill(0, from, to);
+    picks?.owners.fill(0, from, to);
+    picks?.inverseDepth.fill(0, from, to);
+    picks?.elevation.fill(0, from, to);
+    pixels.fill(background, from, to);
+  }
   const cleared = timing ? performance.now() : 0;
   // The backdrop shows only where no opaque surface wrote depth. It is drawn
   // after them, before blending, so covered pixels skip the sky lookup.
@@ -352,7 +388,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
     const sky = lighting.backdrop;
     const { forward, up, right, focal } = projection;
     const exposure = lighting.exposure * lighting.backdropIntensity;
-    for (let y = 0; y < height; y += 2) for (let x = 0; x < width; x += 2) {
+    for (let y = 0; y < height; y += 2) if (ownsRow(lane, y)) for (let x = 0; x < width; x += 2) {
       const at = y * width + x;
       const east = x + 1 < width, south = y + 1 < height;
       const open = depth[at] === 0, openEast = east && depth[at + 1] === 0;
@@ -413,7 +449,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
     if (topology) {
       const paint = (x: number, y: number, d: number) => {
         const col = Math.floor(x), row = Math.floor(y);
-        if (col < 0 || col >= width || row < 0 || row >= height) return;
+        if (col < 0 || col >= width || row < 0 || row >= height || !ownsRow(lane, row)) return;
         const index = row * width + col;
         if (depth[index] > d + 1e-6) return;
         depth[index] = d;
@@ -461,6 +497,16 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
         polygon = clipDepth(clipDepth([va, vb, vc], near, 1), far, -1);
         if (timing) timing.clip = (timing.clip ?? 0) + performance.now() - beforeClip;
         if (polygon.length < 3) continue;
+      }
+      if (lane) {
+        let top = Infinity, bottom = -Infinity;
+        for (const vertex of polygon) {
+          const { y } = projection.screen(vertex.position[0], vertex.position[1], vertex.position[2]);
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y);
+        }
+        const y0 = Math.max(0, Math.ceil(top - 0.5)), y1 = Math.min(height - 1, Math.floor(bottom - 0.5));
+        if (y1 < y0 || !ownsRows(lane, y0, y1)) continue;
       }
       const wa = world[ia], wb = world[ib], wc = world[ic];
       const e1x = wb[0] - wa[0], e1y = wb[1] - wa[1], e1z = wb[2] - wa[2];
@@ -528,7 +574,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
                 record.inverseDepth[pixel] = inverseDepth;
                 record.elevation[pixel] = elevations ? a.elevation * u + b.elevation * v + c.elevation * w : 0;
               }
-            }) });
+            }, lane) });
           continue;
         }
         // Opaque and masked triangles: the same coverage rule and shading as
@@ -545,6 +591,7 @@ export function drawCompatibilityFrame(image: ImageData, depth: Float64Array, ca
         const az = a.position[2], bz = b.position[2], cz = c.position[2];
         const shaded = !!shadows && direct > 0;
         for (let y = y0; y <= y1; y++) {
+          if (!ownsRow(lane, y)) continue;
           let w0 = edge(q, r, x0 + 0.5, y + 0.5) / area;
           let w1 = edge(r, p, x0 + 0.5, y + 0.5) / area;
           let w2 = edge(p, q, x0 + 0.5, y + 0.5) / area;

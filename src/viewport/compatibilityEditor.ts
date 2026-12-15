@@ -5,6 +5,8 @@ import { compatibilityBounds, compatibilityFit, compatibilityShadows,
   scratchVertexLimit, vertexBytes,
   drawCompatibilityFrame, rasterScratch, type CompatibilityGeometry, type CompatibilityImage, type CompatibilityMaterial,
   type CompatibilityBounds, type CompatibilityPickBuffer, type CompatibilitySky, type CompatibilitySurface, type RasterTiming } from "./compatibilityRaster.ts";
+import { LaneFailure, sharedImage, sharedView, startLanePool, type LanePool, type LaneThreads,
+  type SharedPlanes } from "./compatibilityLanes.ts";
 import type { DisplayedPose } from "./transformRig";
 import type { Pixel, StudioHit } from "./viewportPicking";
 import type { TransformPreview, ViewportFrame, ViewportModel, ViewportObject, ViewportTerrain } from "./viewportState";
@@ -14,6 +16,8 @@ import type { Budget } from "../state/performanceProfile";
 
 type Point = [number, number, number];
 type Size = { width: number; height: number };
+
+export { browserLanes } from "./compatibilityLanes.ts";
 
 export interface CompatibilityPart {
   geometry: CompatibilityGeometry;
@@ -33,7 +37,12 @@ interface Options {
   worldMatrix(object: ViewportObject, hierarchy: ReadonlyMap<string, ViewportObject>): readonly number[];
   previewSun(objects: readonly ViewportObject[]): ViewportFrame["settings"]["sun"];
   invalidate(): void;
+  /** Threads for large frames. Without them every frame draws on this thread. */
+  lanes?: LaneThreads;
 }
+
+/** Waking the threads costs more than it saves on a small frame. */
+const laneMinPixels = 200_000;
 
 type TerrainFailures = ReadonlyMap<string, string>;
 
@@ -82,16 +91,18 @@ const clay = [0.254, 0.296, 0.323, 1] as const;
 const bytesPerPixel = 4 + Uint32Array.BYTES_PER_ELEMENT + 3 * Float64Array.BYTES_PER_ELEMENT;
 const vertexBookkeeping = 512;
 const blendRecordBudget = 3 * 512;
-function rasterPlanes(context: CanvasRenderingContext2D, width: number, height: number) {
+function rasterPlanes(context: CanvasRenderingContext2D, width: number, height: number, colour?: Uint8ClampedArray) {
   const count = width * height;
   const image = context.createImageData(width, height);
-  const depth = new Float64Array(count);
-  const picks: CompatibilityPickBuffer = { owners: new Uint32Array(count),
-    inverseDepth: new Float64Array(count), elevation: new Float64Array(count) };
+  const memory = (bytes: number) => colour ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes);
+  const depth = new Float64Array(memory(count * 8));
+  const picks: CompatibilityPickBuffer = { owners: new Uint32Array(memory(count * 4)),
+    inverseDepth: new Float64Array(memory(count * 8)), elevation: new Float64Array(memory(count * 8)) };
+  const shared: SharedPlanes | undefined = colour && { width, height, colour, depth, picks };
   const bytes = image.data.byteLength + depth.byteLength + picks.owners.byteLength +
     picks.inverseDepth.byteLength + picks.elevation.byteLength;
   if (bytes !== count * bytesPerPixel) throw new FrameAllocationError();
-  return { image, depth, picks, bytes };
+  return { image, depth, picks, bytes, shared };
 }
 type Planes = ReturnType<typeof rasterPlanes>;
 
@@ -100,7 +111,7 @@ type Planes = ReturnType<typeof rasterPlanes>;
 function sceneStorage(surfaces: readonly CompatibilitySurface[], solid: boolean, sourceBuffers: ReadonlySet<ArrayBufferLike>) {
   const buffers = new Set(sourceBuffers);
   const textures = new Set<ArrayBufferLike>();
-  const heights = new Set<readonly number[]>();
+  const heights = new Set<ArrayLike<number>>();
   let opaque = 0, blended = 0, records = 0, large = 0;
   for (const {geometry, material} of surfaces) {
     const n = geometry.positions.length / 3;
@@ -124,6 +135,12 @@ function sceneStorage(surfaces: readonly CompatibilitySurface[], solid: boolean,
   return {geometry, opaque, transient, overhead, textureBytes};
 }
 
+
+function shareGeometry(geometry: CompatibilityGeometry): CompatibilityGeometry {
+  const { positions, indices, uv, colours } = geometry;
+  return { ...geometry, positions: sharedView(positions), indices: indices && sharedView(indices),
+    uv: uv && sharedView(uv), colours: colours && sharedView(colours) };
+}
 
 function terrainGeometry(terrain: ViewportTerrain, ramp?: { stops: RampStop[]; strength: number }): CompatibilityGeometry {
   const { preview, zScale } = terrain;
@@ -167,9 +184,9 @@ function isMirrored(m: readonly number[]): boolean {
     m[8] * (m[1] * m[6] - m[2] * m[5]) < 0;
 }
 
-function place(part: CompatibilityPart, matrix: readonly number[], object: ViewportObject): CompatibilitySurface {
+function place(part: CompatibilityPart, matrix: readonly number[], object: ViewportObject, share: boolean): CompatibilitySurface {
   const local = part.geometry.positions;
-  const positions = new Float64Array(local.length);
+  const positions = share ? new Float64Array(new SharedArrayBuffer(local.byteLength)) : new Float64Array(local.length);
   for (let index = 0; index < local.length; index += 3) {
     const x = local[index], y = local[index + 1], z = local[index + 2];
     const point = part.matrix ? multiplyPoint(part.matrix, x, y, z) : [x, y, z] as const;
@@ -236,6 +253,24 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   let peak = 0;
   let reduced = false;
   const scratch = rasterScratch();
+  let sharing = !!options.lanes;
+  let pool: LanePool | undefined;
+  let colour: Uint8ClampedArray = new Uint8ClampedArray();
+  if (options.lanes) void startLanePool(options.lanes, signal).then(started => {
+    if (signal.aborted) started.dispose();
+    else pool = started;
+  }, () => { sharing = false; });
+  /** One colour buffer serves every generation. Each frame is copied into its own ImageData. */
+  function sharedColour(pixels: number) {
+    if (colour.length !== pixels * 4) colour = new Uint8ClampedArray(new SharedArrayBuffer(pixels * 4));
+    return colour;
+  }
+  function stopLanes() {
+    sharing = false;
+    pool?.dispose();
+    pool = undefined;
+    colour = new Uint8ClampedArray();
+  }
   let scene: ReturnType<typeof buildScene> | undefined;
   let displayed: { frame: ViewportFrame; size: Size; scene: ReturnType<typeof buildScene>; planes: Planes; storage: number;
     surfaces: readonly CompatibilitySurface[]; projection: ReturnType<typeof drawCompatibilityFrame> } | undefined;
@@ -277,7 +312,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     }
     const source = assetSource(frame, asset, revision);
     return read(frame, images, `${assetKey(source)}:${drape ? options.budget.drape : "texture"}`, `Could not load ${asset.name}`,
-      signal => options.readImage(source, drape, signal), source);
+      signal => options.readImage(source, drape, signal).then(image => sharing ? sharedImage(image) : image), source);
   }
 
   function prune<T>(cache: Map<string, AssetEntry<T>>) {
@@ -334,7 +369,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       } else opaque = Math.max(opaque, working);
       sceneBytes += geometry.positions.byteLength + (geometry.elevations?.length ?? 0) * Float64Array.BYTES_PER_ELEMENT;
       checkStorage(0);
-      return place(part, matrix, object);
+      return place(part, matrix, object, sharing);
     }
     for (const object of objects) {
       if (!object.visible) continue;
@@ -358,11 +393,14 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         const side = terrain.preview.resolution;
         // Position, transformed position, UV and optional RGBA, plus indices.
         checkStorage(side ** 2 * (48 + 8 + 8 + (ramp ? 16 : 0) + vertexBytes + vertexBookkeeping) + (side-1) ** 2 * 24);
-        surfaces.push(stage({ geometry: terrainGeometry(terrain, ramp),
+        const geometry = terrainGeometry(terrain, ramp);
+        if (sharing) geometry.elevations = sharedView(Float64Array.from(terrain.preview.heights));
+        surfaces.push(stage({ geometry: sharing ? shareGeometry(geometry) : geometry,
           material: { colour, texture, doubleSided: true } }, matrix, object));
       } else if (kind.type === "mesh" && kind.source.type === "primitive") {
         const key = kind.source.primitive;
-        const geometry = primitives.get(key) ?? scene?.primitives.get(key) ?? options.readPrimitive(key);
+        let geometry = primitives.get(key) ?? scene?.primitives.get(key) ?? options.readPrimitive(key);
+        if (sharing) geometry = shareGeometry(geometry);
         primitives.set(key, geometry);
         const texture = !solid && kind.material.texture ? readImage(frame, kind.material.texture, false) : undefined;
         surfaces.push(stage({ geometry, material: { colour: [...kind.material.baseColor, 1], texture,
@@ -377,7 +415,9 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         }
         const source = assetSource(frame, file, object.meshRevision);
         const parts = read(frame, models, JSON.stringify([assetKey(source), node]), `Could not load ${file.name}`,
-          signal => options.readModel(source, node, signal), source);
+          signal => options.readModel(source, node, signal).then(parts => !sharing ? parts : parts.map(part => ({ ...part,
+            geometry: shareGeometry(part.geometry), material: !part.material.texture ? part.material
+              : { ...part.material, texture: sharedImage(part.material.texture) } }))), source);
         for (const part of parts ?? []) surfaces.push(stage(part, matrix, object));
       } else {
         markers.push(stage(objectMarker(object), matrix, object));
@@ -401,7 +441,11 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     surfaces.push(...markers);
     if (frame.settings.gridVisible && !frame.objects.some(object => object.kind.type === "terrain")) surfaces.push(grid);
     const outlines = new Map<string, CompatibilitySurface | undefined>();
-    return { frame, failedTerrains, environment, previewKey, assetVersion, hierarchy, surfaces, bounds,
+    const shareSky = (sky: CompatibilitySky) => ({ ...sky, data: sharedView(sky.data) });
+    const lanes = !sharing ? undefined : { surfaces,
+      lighting: { ...lighting, sky: shareSky(lighting.sky), backdrop: environment && shareSky(environment) },
+      shadows: shadows && { ...shadows.source, depth: sharedView(shadows.source.depth) } };
+    return { lanes, frame, failedTerrains, environment, previewKey, assetVersion, hierarchy, surfaces, bounds,
       lighting, shadows, pending, problem, outlines, primitives, sourceBuffers };
   }
 
@@ -417,6 +461,8 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
     resetAllocation();
     canvas.hidden = true;
     canvas.width = canvas.height = 0;
+    pool?.release();
+    colour = new Uint8ClampedArray();
   }
 
   function present(view: Presentation, maxPixels = 2_500_000, memoryLimit = options.budget.runtimeBytes): PresentedFrame {
@@ -468,14 +514,18 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       if (outline) surfaces.push(outline);
     }
     const storage = sceneStorage(surfaces, scene.lighting.solid, scene.sourceBuffers);
-    const sceneBytes = storage.geometry + (scene.shadows?.bytes ?? 0) + scene.lighting.sky.data.byteLength;
+    // Threads read their own shared copies of the sky and shadow map.
+    const copies = scene.lanes ? scene.lighting.sky.data.byteLength + (scene.shadows?.bytes ?? 0) : 0;
+    const sceneBytes = storage.geometry + (scene.shadows?.bytes ?? 0) + scene.lighting.sky.data.byteLength + copies;
     const previous = displayed;
     const previousScene = previous && previous.scene !== scene ? previous.storage : retiredOutlines;
     const activeBytes = previous?.planes.bytes ?? 0;
     const retained = { cpu: activeBytes, attachments: activeBytes / bytesPerPixel * 4, staging: 0, readback: 0 };
     scratch.trim(storage.opaque);
     const extraBytes = sceneBytes + previousScene + storage.transient + storage.overhead +
-      Math.max(scratch.bytes, storage.opaque * vertexBytes);
+      Math.max(scratch.bytes, storage.opaque * vertexBytes) +
+      // The old and new colour buffers overlap during a resize.
+      (sharing ? colour.byteLength + Math.min(maxPixels, size.width * size.height) * 4 : 0);
     const limits = { pixels: maxPixels, retained, extraBytes };
     const outlinedAt = costs ? performance.now() : 0;
     for (;;) {
@@ -494,15 +544,19 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         if (!reuse) traceAllocation("compatibility-offer", {
           width, height, attempt: recovery.attempt, requestedWidth: size.width, requestedHeight: size.height,
         });
-        const next = spare ?? rasterPlanes(context!, width, height);
+        const next = spare ?? rasterPlanes(context!, width, height, sharing ? sharedColour(width * height) : undefined);
         spare = undefined;
         scratch.prepare(storage.opaque);
         const live = activeBytes + next.bytes + sceneBytes + previousScene + storage.transient +
           scratch.bytes + retained.attachments + width * height * 4;
         peak = Math.max(peak, live);
         const drawStart = costs ? performance.now() : 0;
-        const projection = drawCompatibilityFrame(next.image, next.depth, frame.camera, surfaces, scene.lighting,
-          scene.shadows, next.picks, scratch, costs);
+        const threaded = !!pool?.usable && !!scene.lanes && !!next.shared && width * height >= laneMinPixels;
+        const projection = threaded
+          ? pool!.draw(frame.camera, next.shared!, scene.lanes!, surfaces.slice(scene.surfaces.length), scratch, costs)
+          : drawCompatibilityFrame(next.image, next.depth, frame.camera, surfaces, scene.lighting,
+            scene.shadows, next.picks, scratch, costs);
+        if (threaded) next.image.data.set(next.shared!.colour);
         const resizeStart = costs ? performance.now() : 0;
         // Until putImageData succeeds, picking must see the old planes. A
         // canvas resize clears its bitmap, so restore it on failed transfer.
@@ -536,7 +590,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         if (costs) {
           const end = performance.now();
           performance.mark("forge3d:raster:frame", { detail: {
-            ...costs, sceneMs: Math.max(0, stagedAt - start - costs.shadowsMs), stageMs: drawStart - outlinedAt,
+            ...costs, threads: threaded ? pool!.threads : 1, sceneMs: Math.max(0, stagedAt - start - costs.shadowsMs), stageMs: drawStart - outlinedAt,
             outlinesMs: outlinedAt - stagedAt, drawMs: resizeStart - drawStart, resizeMs: copyStart - resizeStart,
             copyMs: copiedAt - copyStart, publishMs: end - copiedAt, totalMs: end - start,
             width, height, retainedBytes, scratchVertices: scratch.vertices.length,
@@ -546,6 +600,13 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         const warning = reduced ? "Preview reduced after a memory refusal. Retry the renderer to restore full size." : undefined;
         return {size:bufferSize, ready:!scene.pending, problem:scene.problem ?? warning};
       } catch (error) {
+        if (error instanceof LaneFailure) {
+          // A stopped thread may still write to this generation. Abandon it
+          // and draw the same frame here.
+          stopLanes();
+          spare = undefined;
+          continue;
+        }
         if (!allocationFailure(error)) throw error;
         spare = undefined;
         scratch.trim(0);
@@ -568,7 +629,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       return image && {width:image.width,height:image.height,level:0,settled:!displayed?.scene.pending};
     },
     memory() {
-      const raster = (displayed?.planes.bytes ?? 0) + (spare?.bytes ?? 0);
+      const raster = (displayed?.planes.bytes ?? 0) + (spare?.bytes ?? 0) + colour.byteLength;
       const canvasBytes = displayed ? displayed.size.width * displayed.size.height * 4 : 0;
       const sceneBytes = displayed?.storage ?? 0;
       return {retained:raster + scratch.bytes + sceneBytes + canvasBytes, peak, raster, scratch:scratch.bytes, scene:sceneBytes};
@@ -628,6 +689,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       prune(ramps);
       retireFrame();
       scene = undefined;
+      stopLanes();
       traceAllocation("compatibility-dispose", {
         retainedBytes: 0, scratchVertices: scratch.vertices.length, retainedAssets: models.size + images.size + ramps.size,
       });

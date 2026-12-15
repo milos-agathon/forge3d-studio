@@ -151,3 +151,53 @@ test("Eco sizes replacement shadows before allocation without losing the drape o
   const high=resolveBudget("high");
   assert.deepEqual(frameLedger(view,high,known),frameLedger(view,high,{webGpu:true}));
 });
+
+test("a texture refused during startup rejects instead of trapping the runtime", async () => {
+  const { startRuntime, FrameAllocationError, allocationFailure } = await api();
+  const run = async (refuse, settle) => {
+    const sizes = [], device = { destroyed: 0, destroy() { this.destroyed++; },
+      createTexture({ size }) { if (refuse && !this.destroyed) throw refuse; sizes.push(size); return {}; } };
+    const native = async () => device;
+    globalThis.GPUAdapter = class {};
+    GPUAdapter.prototype.requestDevice = native;
+    let disposed = 0;
+    const result = startRuntime(async () => {
+      const got = await new GPUAdapter().requestDevice({});
+      assert.equal(GPUAdapter.prototype.requestDevice, native, "only this startup is guarded");
+      got.createTexture({ size: [640, 480, 1] });
+      return settle({ dispose() { disposed++; } });
+    });
+    const outcome = await result.then(value => ({ value }), error => ({ error }));
+    assert.equal(GPUAdapter.prototype.requestDevice, native);
+    assert.equal(Object.hasOwn(device, "createTexture"), true);
+    return { ...outcome, device, sizes, disposed };
+  };
+  const refusal = new RangeError("Array buffer allocation refused by driver");
+  for (const settle of [value => value, () => { throw Error("device lost"); }]) {
+    const { error, device, sizes } = await run(refusal, settle);
+    assert.ok(error instanceof FrameAllocationError && error.cause === refusal);
+    assert.ok(allocationFailure(error));
+    assert.equal(device.destroyed, 1);
+    assert.deepEqual(sizes, [[1, 1, 1]]);
+  }
+  assert.equal((await run(refusal, value => value)).disposed, 1);
+  const good = await run(undefined, value => value);
+  assert.ok(good.value && !good.disposed && !good.device.destroyed);
+  assert.equal((await run(undefined, () => { throw Error("no adapter"); })).error.message, "no adapter");
+  assert.equal((await run(new TypeError("bad descriptor"), value => value)).error.message, "bad descriptor");
+  delete globalThis.GPUAdapter;
+});
+
+test("a texture refused during a vector upload ends that device without trapping", async () => {
+  const { uploadFrameVectors, FrameAllocationError } = await api();
+  const refusal = new RangeError("Array buffer allocation refused by driver"), sizes = [];
+  let destroyed = 0;
+  const device = { destroy() { destroyed++; }, createTexture({ size }) { if (!destroyed) throw refusal; sizes.push(size); return {}; } };
+  const native = device.createTexture;
+  assert.throws(() => uploadFrameVectors(() => device.createTexture({ size: [640, 480, 1] }), device),
+    error => error instanceof FrameAllocationError && error.cause === refusal);
+  assert.deepEqual([destroyed, sizes, device.createTexture], [1, [[1, 1, 1]], native]);
+  const trap = Object.assign(Error("unreachable"), { code: "INTERNAL_ERROR" });
+  assert.throws(() => uploadFrameVectors(() => { throw trap; }, device), error => error === trap);
+  uploadFrameVectors(() => {}, undefined);
+});

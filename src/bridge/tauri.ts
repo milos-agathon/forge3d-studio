@@ -40,8 +40,8 @@ export const tauriBridge: StudioBridge = {
   initialSession: () => invoke<[number, SessionState | null]>("initial_session"),
   sessionSnapshot: () => invoke("project_state", { withSessionId: true }),
 
-  newProject: (name, preset, guard) =>
-    invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard }),
+  newProject: (name, preset, guard, terrainResolution) =>
+    invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard, terrainResolution }),
 
   downloadStarter: (id, requestId) => invoke<void>("download_starter", {id, requestId}),
   cancelStarterDownload: requestId => invoke<boolean>("cancel_starter_download", {requestId}),

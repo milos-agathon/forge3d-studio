@@ -272,16 +272,39 @@ pub fn scene_presets(
     presets
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 pub fn new_project(
     forge: State<'_, Forge3dState>,
+    render: State<'_, RenderState>,
     state: State<'_, AppState>,
     name: Option<String>,
     preset: Option<String>,
     expected_session: Option<u64>,
     expected_sequence: Option<u64>,
     decision: Option<ReplacementDecision>,
+    terrain_resolution: Option<u32>,
 ) -> Result<SessionState, String> {
+    // The engine check needs about 750 MB for a few seconds. Beside a loading
+    // scene that would pass Eco's 1.5 GB limit.
+    if render.low_ram() {
+        forge.finish_running_probe();
+    }
+    // The viewport asks for this grid once the project opens. Sample it
+    // alongside the metadata, since both decode the whole DEM.
+    if let (Some(resolution), Some(dem)) = (
+        terrain_resolution,
+        preset
+            .as_deref()
+            .and_then(|id| forge.scene_recipe(Some(id)))
+            .and_then(|recipe| crate::forge3d::resolve_dem(recipe.dem)),
+    ) {
+        crate::terrain_samples::prefetch(
+            forge.data_engine(),
+            dem.to_string_lossy().into_owned(),
+            resolution,
+        );
+    }
     // A new project starts from the chosen bundled DEM (Bryce by default); the
     // core falls back to the primitive starter when none can be found.
     let mut seed = match preset.as_deref() {
@@ -1380,7 +1403,7 @@ pub fn terrain_preview(
 ) -> Result<serde_json::Value, String> {
     validate_local_path(Path::new(&path))?;
     let engine = forge.data_engine();
-    crate::forge3d::sample_terrain(&engine, &path, resolution.unwrap_or(96))
+    crate::terrain_samples::sample(&engine, &path, resolution.unwrap_or(96))
 }
 
 /// A polygon layer: filled areas draped on the terrain, holes and all.

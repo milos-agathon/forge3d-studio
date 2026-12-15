@@ -670,10 +670,11 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     const startCompatibility = () => {
       if (compatibilityRef.current || compatibilityLoad || compatibilityError) return;
       stopOrbit();
-      const request = import("./compatibilityEditor").then(({ mountCompatibilityEditor }) => {
+      const request = import("./compatibilityEditor").then(({ mountCompatibilityEditor, browserLanes }) => {
         if (!mounted || compatibilityLoad !== request || terrainViewport.backend(view()).backend !== "compatibility") return;
         compatibilityRef.current = mountCompatibilityEditor({
           container, model: viewport, sky: studioSkyRadiance(), budget: activeBudget,
+          lanes: activeBudget.eco ? undefined : browserLanes(),
           readPrimitive: compatibilityPrimitive,
           readModel: (source, node, signal) => readCompatibilityModel(source, readMesh, node, signal),
           readImage: (source, drape, signal) => readCompatibilityImage(source, drape, signal, activeBudget.drape),
