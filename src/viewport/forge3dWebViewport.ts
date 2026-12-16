@@ -1,4 +1,5 @@
 import { resolveBudget, type Budget } from "../state/performanceProfile";
+import { ReplacedTextures } from "./deviceCalls";
 import { AllocationRecovery, allocationFailure, checkDrapeHeader, drapeMemory, FrameAllocationError, measuredFramePeak, resizeFrame, runtimeFootprint, startRuntime, uploadFrameVectors, traceAllocation, type FrameConstraints } from "./frameMemory";
 import { disposeViewportResources } from "./presentation";
 import { addMapStrokes, type MapStrokeLayer } from "./mapStrokes";
@@ -488,6 +489,7 @@ export class ForgeTerrainViewport {
   private lightKey = "";
   private shadowFar?: number;
   private shadowKey?: string;
+  private readonly textures = new ReplacedTextures();
   private maxDimension?: number;
   private readonly allocation = new AllocationRecovery();
   private admitted?: { requestedWidth: number; requestedHeight: number;
@@ -629,6 +631,7 @@ export class ForgeTerrainViewport {
     this.lightKey = "";
     this.shadowFar = undefined;
     this.shadowKey = undefined;
+    this.textures.reset();
     if (readback) this.onReleased?.(readback,{backend:"webgpu",disposed:readback.disposed,cleanupErrors,reason,
       drape:drapeMemory(this.drape),imports:this.imports.size,boxes:this.boxes.size});
   }
@@ -1033,6 +1036,17 @@ export class ForgeTerrainViewport {
     }
   }
 
+  private replaceShadows(web: Forge3DRuntime, shadows: Parameters<Forge3DRuntime["setShadows"]>[0]) {
+    const device = this.canvas.getContext("webgpu")?.getConfiguration()?.device;
+    this.textures.track(device, "forge3d-shadow-", () => web.setShadows(shadows));
+  }
+
+  /** The capture targets of a changed scene are made by its first render. */
+  private renderNative(web: Forge3DRuntime) {
+    const device = this.canvas.getContext("webgpu")?.getConfiguration()?.device;
+    return this.textures.track(device, "forge3d-web-capture-", () => web.render());
+  }
+
   private setCamera(web: Forge3DRuntime, camera: CameraInput) {
     const module = this.module!;
     this.shadowFar ??= new module.CascadedShadowConfig().snapshot().maxDistance;
@@ -1043,7 +1057,7 @@ export class ForgeTerrainViewport {
       const scene = module.Forge3DScene.create();
       try {
         scene.setShadows({ enabled: false }, { enabled: false, maxDistance });
-        web.setShadows(scene.snapshot().shadows);
+        this.replaceShadows(web, scene.snapshot().shadows);
         this.shadowFar = maxDistance;
         this.shadowKey = undefined;
       } finally {
@@ -1078,7 +1092,7 @@ export class ForgeTerrainViewport {
     const scene = this.module!.Forge3DScene.create();
     try {
       scene.setShadows({ enabled, filter: settings.shadowTechnique, mapSize, normalBias }, { enabled: false, maxDistance });
-      web.setShadows(scene.snapshot().shadows);
+      this.replaceShadows(web, scene.snapshot().shadows);
       this.shadowFar = maxDistance;
       this.shadowKey = key;
     } finally {
@@ -1215,7 +1229,7 @@ export class ForgeTerrainViewport {
   }
 
   private settleMaterialCapture(web: Forge3DRuntime) {
-    if (!web.render()) {
+    if (!this.renderNative(web)) {
       this.objectsKey = undefined;
       throw skippedFrame;
     }
@@ -1364,7 +1378,7 @@ export class ForgeTerrainViewport {
     const web = this.#web!;
     const scene = this.objects!;
     if (grid) this.viewportGrid ??= new ViewportGrid(this.canvas);
-    const native = () => web.render();
+    const native = () => this.renderNative(web);
     const draw = grid ? () => this.viewportGrid!.render(grid, camera, web.width, web.height, exposure, origin, native) : native;
     if (display.vectors && this.mapOwners.has(display.vectors) &&
       this.needsMapResolve()) {

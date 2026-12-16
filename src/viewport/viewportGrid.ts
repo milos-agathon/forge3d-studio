@@ -3,7 +3,7 @@ import type { Camera, TerrainDataset } from "@forge3d/web";
 import { Color, SRGBColorSpace } from "three";
 import { EDGE_MARGIN, GRID_OPACITY, mapGridLayout, mapGridRulers, MEASURE_COLOUR, MODELLING_GRID_CENTRE,
   MODELLING_GRID_DIVISIONS, MODELLING_GRID_LINE, MODELLING_GRID_SIZE, type MapEdge, type MapFrame } from "./mapGrid";
-import { during } from "./mapPresentation";
+import { during } from "./deviceCalls";
 import { vectorDisplayColor } from "./viewportObjects";
 import shader from "./viewportGrid.wgsl?raw";
 
