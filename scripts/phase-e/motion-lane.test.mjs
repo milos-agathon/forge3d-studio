@@ -6,11 +6,13 @@ import { replayAll } from "./motion_replay.mjs";
 const source = readFileSync(new URL("./e05_perf_a11y.mjs", import.meta.url), "utf8");
 
 test("E05 rejects every injected stall in warm-up and takes and accepts the controls", async () => {
-  const decisions = await replayAll(source);
-  const wrong = decisions.filter(decision => !decision.correct)
-    .map(({ stage, fault, result }) => `${stage}/${fault}: sufficient=${result.sufficient} ${result.error ?? ""}`);
-  assert.deepEqual(wrong, []);
-  assert.equal(decisions.length, 15);
+  for (const renderer of ["webgpu", "compatibility"]) {
+    const decisions = await replayAll(source, { renderer });
+    const wrong = decisions.filter(decision => !decision.correct)
+      .map(({ stage, fault, result }) => `${renderer} ${stage}/${fault}: sufficient=${result.sufficient} ${result.error ?? ""}`);
+    assert.deepEqual(wrong, []);
+    assert.equal(decisions.length, 15);
+  }
 });
 
 test("E05 statistics include both take boundaries and the warm-up record", async () => {

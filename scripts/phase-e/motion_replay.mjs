@@ -48,7 +48,8 @@ export async function replayLane(source, { stage, fault, motion = "active", rend
         fault === "490 ms first" && t < 490)) return true;
       phase.frames.push(t);
       for (const kind of ["wake", "navigation", `frame:${renderer}`]) marks.push({ name: tracePrefix + kind, startTime: now });
-      trace.submissions?.push(now);
+      // Compatibility draws on the CPU, so its lanes must show no GPU submission.
+      if (renderer === "webgpu") trace.submissions?.push(now);
       return true;
     },
   };
