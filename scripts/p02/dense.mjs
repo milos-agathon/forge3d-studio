@@ -1,20 +1,31 @@
 // P02 dense and transparent scene: batch-rebuild causes, frustum crossings, active frame gaps and picks.
-// Opens p2scene/dense.studio3d (41 objects incl. alpha-blended and transmissive glTF boxes) on each renderer and tier.
+// Opens a pickable copy of p2scene/dense.studio3d (41 objects incl. alpha-blended and transmissive glTF boxes) on each renderer and tier.
 // Motion: 3 s orbit drag, 12 wheel steps in and out (objects leave and re-enter the frustum), 2 s fly each way.
 // Rebuild census (WebGPU only, frame tracing on): every object-batch rebuild with its causes; frustum-only must be 0.
 // Picks: at 3 camera poses, each pick target (a distinct saturated hue) is found in a compositor capture and
 // clicked at its pixel nearest the hue centroid; the session selection must be exactly that object.
-// usage: node p2_dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>]
-import { mkdir, readFile, writeFile } from "node:fs/promises"; import { dirname, join, resolve } from "node:path"; import { parseArgs } from "node:util"; import { setTimeout as delay } from "node:timers/promises";
+// usage: node scripts/p02/dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>]
+import { denseFixture } from "./dense-fixture.mjs";
+import { mkdir, writeFile } from "node:fs/promises"; import { dirname, join, resolve } from "node:path"; import { parseArgs } from "node:util"; import { setTimeout as delay } from "node:timers/promises";
 import { launchStudio } from "../vp03/desktop.mjs";
 import { pixels } from "../phase-e/terrain_pixels.mjs";
 const { values } = parseArgs({ options: { exe: { type: "string" }, out: { type: "string" }, scene: { type: "string" }, only: { type: "string", default: "." } } });
-const exe = resolve(values.exe), out = resolve(values.out), scene = resolve(values.scene), all = []; await mkdir(out, { recursive: true });
-const targets = JSON.parse(await readFile(join(dirname(scene), "picks.json"), "utf8"));
+const exe = resolve(values.exe), out = resolve(values.out), all = []; await mkdir(out, { recursive: true });
+const { scene, targets } = await denseFixture(resolve(values.scene), join(out, "fixture"));
 const hueOf = ([r, g, b]) => { const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min; if (!d) return [0, 0, max];
   const h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4; return [(h * 60 + 360) % 360, d / max, max]; };
-// The glTF opaque (orange, ~30 deg) and blended (blue, ~215 deg) boxes share hues with two targets: leave those out.
-const usable = targets.filter(t => t.id === "07fa0b0e-177a-43dd-a74b-17c8f67bd8af").map(t => ({ ...t, hue: hueOf(t.baseColor)[0] }));
+// Reject overlapping ±12° windows, including the background glTF sets.
+const distance = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
+const usable = targets.map(t => ({ ...t, hue: hueOf(t.baseColor)[0] }));
+for (const t of usable) {
+  if ([30, 215].some(h => distance(h, t.hue) < 24) ||
+      usable.some(other => other !== t && distance(other.hue, t.hue) < 24)) {
+    throw Error("Ambiguous pick hue for " + t.id);
+  }
+}
+for (const kind of ["opaque", "alpha-blended", "transmissive"]) {
+  if (!usable.some(t => t.material === kind)) throw Error("Missing pick target: " + kind);
+}
 for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["eco", "high"]) {
   const id = `dense-${tier}-${renderer}`; if (!new RegExp(values.only).test(id)) continue;
   const dir = join(out, id); await mkdir(join(dir, "profile"), { recursive: true });
@@ -58,36 +69,37 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
       // Keep that wait outside the motion census and outside the click deadline.
       // Do not wait for marker compilation or retry an unanswered click.
       const settled = await until('(() => { const last = performance.getEntriesByName("forge3d:display:present").at(-1); return last && performance.now()-last.startTime >= 450 && { revision: last.detail.revision, time: last.startTime }; })()', 10000);
-      const { data: png } = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });
-      await writeFile(join(dir, pose + ".png"), Buffer.from(png, "base64"));
-      const img = pixels(png), found = new Map();
-      for (let y = 2; y < img.height - 2; y += 2) for (let x = 2; x < img.width - 2; x += 2) {
-        const i = (y * img.width + x) * img.channels, [h, s, v] = hueOf([img.data[i], img.data[i + 1], img.data[i + 2]]);
-        // Leave out the toolbar, the axis gizmo and the bottom view buttons.
-        if (y < 60 || y > img.height - 100 || (x > img.width - 120 && y < 120) || s < .35 || v < 50) continue;
-        const t = usable.find(t => Math.abs(((h - t.hue + 540) % 360) - 180) < 12); if (!t) continue;
-        const list = found.get(t.id) ?? []; list.push([x, y]); found.set(t.id, list);
-      }
       for (const t of usable) {
-        const list = found.get(t.id); if (!list || list.length < 30) continue;
+        const { data: png } = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });
+        const bytes = Buffer.from(png, "base64");
+        if (t === usable[0]) await writeFile(join(dir, pose + ".png"), bytes);
+        await writeFile(join(dir, `pick-${row.picks.length + 1}.png`), bytes);
+        const img = pixels(png), list = [];
+        for (let y = 60; y <= img.height - 100; y += 2) for (let x = 2; x < img.width - 2; x += 2) {
+          if (x > img.width - 120 && y < 120) continue; // Axis gizmo.
+          const i = (y * img.width + x) * img.channels;
+          const [h, s, v] = hueOf([img.data[i], img.data[i + 1], img.data[i + 2]]);
+          // Tone mapping leaves the lit cyan target near 25% saturation.
+          if (s >= .20 && v >= 50 && distance(h, t.hue) < 12) list.push([x, y]);
+        }
+        if (list.length < 30) throw Error(`${pose}: no usable pixel for ${t.material} ${t.id} (${list.length} samples)`);
         const mx = list.reduce((s, p) => s + p[0], 0) / list.length, my = list.reduce((s, p) => s + p[1], 0) / list.length;
         const [px, py] = list.reduce((b, p) => Math.hypot(p[0] - mx, p[1] - my) < Math.hypot(b[0] - mx, b[1] - my) ? p : b);
         const selections = await ev('performance.getEntriesByName("forge3d:display:pick").length');
         const before = await ev(`__TAURI_INTERNALS__.invoke("project_state").then(s => JSON.stringify(s.project.selection))`);
-        const clickedAt = Math.round(await ev("performance.now()"));
+        const clickedAt = await ev("performance.now()");
         await mouse("mouseMoved", r.x + px, r.y + py); await mouse("mousePressed", r.x + px, r.y + py, { button: "left", buttons: 1, clickCount: 1 });
         await mouse("mouseReleased", r.x + px, r.y + py, { button: "left", buttons: 0, clickCount: 1 });
         let selection = null;
         let answeredMs = null;
         for (const end = Date.now() + 10000; Date.now() < end; await delay(40)) {
           selection = await ev(`__TAURI_INTERNALS__.invoke("project_state").then(s => s.project.selection)`);
-          if ((JSON.stringify(selection) !== before || JSON.stringify(selection) === JSON.stringify([t.id])) && await ev(`performance.getEntriesByName("forge3d:display:pick").length > ${selections}`)) { answeredMs = Math.round(await ev("performance.now()")) - clickedAt; break; }
+          if ((JSON.stringify(selection) !== before || JSON.stringify(selection) === JSON.stringify([t.id])) && await ev(`performance.getEntriesByName("forge3d:display:pick").length > ${selections}`)) { answeredMs = Math.ceil(await ev("performance.now()") - clickedAt); break; }
         }
         const fresh = await ev(`performance.getEntriesByName("forge3d:display:pick")[${selections}]?.detail?.object`);
         const ok = fresh === t.id && answeredMs !== null && answeredMs <= 10000 && selection?.length === 1 && selection[0] === t.id;
         const changes = await ev('performance.getEntriesByName("forge3d:display:present").filter(e => e.startTime > ' + settled.time + ').map(e => [e.startTime,e.detail.revision])');
-        row.picks.push({ pose, settled, changes, clickedAt, answeredMs, target: t.id, pixel: [px, py], pixels: list.length, selection, fresh, ok });
-        await writeFile(join(dir, `pick-${row.picks.length}.png`), Buffer.from(png, "base64"));
+        row.picks.push({ pose, settled, changes, clickedAt, answeredMs, target: t.id, material: t.material, hue: t.hue, pixel: [px, py], pixels: list.length, selection, fresh, ok });
         await mouse("mouseMoved", 4, 4); await delay(150);
       }
     };
@@ -112,4 +124,4 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
   finally { await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1)); await app.close(); }
 }
 
-if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3 || row.picks.some(p => !p.ok) || row.summary.over500 || row.summary.frustumOnly || !row.phases.fly.frames)) process.exitCode = 1;
+if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3 * usable.length || row.picks.some(p => !p.ok) || row.summary.over500 || row.summary.frustumOnly || !row.phases.fly.frames)) process.exitCode = 1;
