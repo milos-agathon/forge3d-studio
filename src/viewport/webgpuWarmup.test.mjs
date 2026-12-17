@@ -252,3 +252,39 @@ test("a failed pick pipeline settles, and the runtime compiles it itself", async
     assert.equal(warm.pendingObjectPipelines(device), undefined);
   } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
 });
+
+test("a failed object pipeline doesn't release the objects while another still compiles", async () => {
+  let release, calls = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    if (entry.label === "scatter-pipeline") {
+      calls++;
+      if (calls === 1) throw Error("refused");
+      if (calls === 2) await held;
+    }
+    return compileRender.call(this, entry);
+  };
+  warm.keepDeviceReady("low-power", load);
+  const device = await warm.withPreparedDevice("low-power", runtime());
+  const objects = warm.pendingObjectPipelines(device);
+  assert.ok(objects instanceof Promise);
+  let done = false;
+  void objects.then(() => { done = true; });
+  await settle();
+  assert.equal(done, false);
+  release();
+  await objects;
+  assert.equal(warm.pendingObjectPipelines(device), undefined);
+  await warm.pendingPickPipelines(device);
+});
+
+test("a runtime holding the prepared device gets no second one beside it", async () => {
+  warm.keepDeviceReady("low-power", load);
+  assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "warm");
+  warm.keepDeviceReady("low-power", load);
+  await settle();
+  assert.equal(log.filter(x => x === "device:warm").length, 1);
+  warm.refillPreparedDevice();
+  assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "warm");
+  assert.equal(log.filter(x => x === "device:warm").length, 2);
+});

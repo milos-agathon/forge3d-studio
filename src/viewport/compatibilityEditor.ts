@@ -262,8 +262,21 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   }, () => { sharing = false; });
   /** One colour buffer serves every generation. Each frame is copied into its own ImageData. */
   function sharedColour(pixels: number) {
-    if (colour.length !== pixels * 4) colour = new Uint8ClampedArray(new SharedArrayBuffer(pixels * 4));
+    if (colour.length !== pixels * 4) {
+      colour = new Uint8ClampedArray(new SharedArrayBuffer(pixels * 4));
+      // The buffer stays held even if the rest of this frame's allocation is refused.
+      peak = Math.max(peak, retainedMemory().retained);
+    }
     return colour;
+  }
+  /** Each distinct colour buffer counts once: the lanes' current one and any a kept generation still holds. */
+  function retainedMemory() {
+    const colours = new Set([colour, displayed?.planes.shared?.colour, spare?.shared?.colour]);
+    const colourBytes = [...colours].reduce((sum, buffer) => sum + (buffer?.byteLength ?? 0), 0);
+    const raster = (displayed?.planes.bytes ?? 0) + (spare?.bytes ?? 0) + colourBytes;
+    const canvasBytes = displayed ? displayed.size.width * displayed.size.height * 4 : 0;
+    const sceneBytes = displayed?.storage ?? 0;
+    return {retained:raster + scratch.bytes + sceneBytes + canvasBytes, raster, scratch:scratch.bytes, scene:sceneBytes};
   }
   function stopLanes() {
     sharing = false;
@@ -632,10 +645,8 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
       return image && {width:image.width,height:image.height,level:0,settled:!displayed?.scene.pending};
     },
     memory() {
-      const raster = (displayed?.planes.bytes ?? 0) + (spare?.bytes ?? 0) + colour.byteLength;
-      const canvasBytes = displayed ? displayed.size.width * displayed.size.height * 4 : 0;
-      const sceneBytes = displayed?.storage ?? 0;
-      return {retained:raster + scratch.bytes + sceneBytes + canvasBytes, peak, raster, scratch:scratch.bytes, scene:sceneBytes};
+      const current = retainedMemory();
+      return {...current, peak: Math.max(peak, current.retained)};
     },
     pick(frame, [x, y], revision) {
       const start = traceCosts ? performance.now() : 0;

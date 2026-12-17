@@ -4,8 +4,11 @@ import * as THREE from "three";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds.ts";
 import { orderedObjectDraws } from "./viewportObjects.ts";
 
-const camera = (target) => {
-  const lens = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 1000);
+// forge3d-web cameras project into WebGPU clip space (depth 0..1).
+const camera = (target, near = 0.1) => {
+  const lens = new THREE.PerspectiveCamera(50, 16 / 9, near, 1000);
+  lens.coordinateSystem = THREE.WebGPUCoordinateSystem;
+  lens.updateProjectionMatrix();
   lens.position.set(0, 0, 0);
   lens.lookAt(...target);
   lens.updateMatrixWorld();
@@ -46,4 +49,12 @@ test("authored draws stay resident and in order when objects leave the frustum",
   assert.equal(frustumCrossings(frustumMembers(bounds, camera([0, 0, -1])), frustumMembers(bounds, camera([1, 0, 0]))), 2);
   assert.equal(turned.length, facing.length);
   assert.ok(turned.every((d, i) => d === facing[i]));
+});
+
+test("the near plane is the WebGPU one, not three's WebGL default", () => {
+  // Read as WebGL clip space, a WebGPU projection puts the near plane at about half its distance.
+  const near = 1, between = new THREE.Box3(new THREE.Vector3(-.05, -.05, -.8), new THREE.Vector3(.05, .05, -.7));
+  assert.deepEqual([...frustumMembers([["between", between]], camera([0, 0, -1], near))], []);
+  const past = between.clone().translate(new THREE.Vector3(0, 0, -.5));
+  assert.deepEqual([...frustumMembers([["past", past]], camera([0, 0, -1], near))], ["past"]);
 });

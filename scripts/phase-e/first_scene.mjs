@@ -201,7 +201,13 @@ for (let i = 0; i < runs; i++) {
   await attempt(result.cold, `cold-${i}`, join(to, "webview"), join(to, "profile"));
   await rm(join(to, "webview"), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {});
 }
-if (values["cold-only"]) { result.summary = summarize(["cold"]); await save(); process.exit(0); }
+if (values["cold-only"]) {
+  result.summary = summarize(["cold"]);
+  result.finishedUtc = new Date().toISOString();
+  await save();
+  console.log(JSON.stringify(result.summary));
+  process.exit(result.summary.cold.passed ? 0 : 1);
+}
 const warm = await copy("warm-prime");
 await attempt(result.primed = [], "warm-prime", join(warm, "webview"), join(warm, "profile"));
 for (let i = 0; i < runs; i++) await attempt(result.warm, `warm-${i}`, join(warm, "webview"), join(warm, "profile"));

@@ -46,6 +46,8 @@ const pickCompiles = new WeakMap<GPUDevice, Promise<void>>();
 /** Pipelines that only scene objects use. They can finish after the terrain is shown. */
 const objectPipeline = (entry: { label?: string }) => entry.label === "scatter-pipeline";
 const compileLimitMs = 20_000;
+/** The longest that objects and picks wait for their deferred pipelines. */
+export const deferredLimitMs = 30_000;
 // Each object pipeline compiles on its own lane (P01). The pick pipelines follow on the same lanes.
 const objectLanes = 4;
 // The other 28 pipelines share four lanes.
@@ -132,9 +134,20 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     })();
   }
   const objectCount = renders.filter(({ entry, pick }) => !pick && objectPipeline(entry)).length;
-  const settle = (tasks: typeof deferred, name: string) => Promise.all(tasks.map(task => task.result)).then(() => {}, error => {
-    console.info(`WebGPU ${name} pipeline warm-up incomplete`, error);
-  });
+  // Ready means every attempt in the group finished or failed. A compile that never
+  // settles must not hold the objects or the picks for good: past the limit the
+  // runtime compiles what is left itself.
+  const settle = (tasks: typeof deferred, name: string) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const all = Promise.allSettled(tasks.map(task => task.result)).then(results => {
+      const failed = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+      if (failed.length) console.info(`WebGPU ${name} pipeline warm-up incomplete`, failed);
+    });
+    const late = new Promise<void>(resolve => {
+      timer = setTimeout(() => { console.info(`WebGPU ${name} pipeline warm-up timed out`); resolve(); }, deferredLimitMs);
+    });
+    return Promise.race([all, late]).finally(() => clearTimeout(timer));
+  };
   const objects = settle(deferred.slice(0, objectCount), "object");
   const picks = settle(deferred, "pick");
   const terrain = run([
@@ -218,10 +231,16 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
 }
 
 let wanted: GPUPowerPreference | undefined;
+/** A runtime adopted the prepared device and has not released it yet. */
+let claimed = false;
 
 /** Keeps one device ready for this preference. Undefined releases it. */
 export function keepDeviceReady(power: GPUPowerPreference | undefined, load = loadManifest) {
+  // A runtime that took the spare refills it when it retires (refillPreparedDevice).
+  // Until then, the same request must not prepare a second device beside the scene's.
+  if (power && power === wanted && claimed) return;
   wanted = power;
+  claimed = false;
   if (power) prepareDevice(power, load);
   else dropPreparedDevice();
 }
@@ -231,6 +250,7 @@ export function dropPreparedDevice() { prepared?.discard(); }
 
 /** Replaces a device that a runtime has taken, for the next project. */
 export function refillPreparedDevice() {
+  claimed = false;
   if (wanted) prepareDevice(wanted);
 }
 
@@ -256,7 +276,7 @@ export async function withPreparedDevice<T>(power: GPUPowerPreference, create: (
       const late = new Promise<undefined>(resolve => { timer = setTimeout(resolve, limitMs); });
       const device = await Promise.race([spare!.ready, late]);
       clearTimeout(timer);
-      if (device) { used = true; return device; }
+      if (device) { used = true; claimed = true; return device; }
     }
     return request.call(this, descriptor);
   }

@@ -186,3 +186,12 @@ test("the peak includes the lanes' shared colour buffer, so it never reads below
   }
   h.editor.dispose?.();
 });
+
+test("a refused frame's shared colour buffer counts in the peak", () => {
+  const h = host({ lanes: 2 });
+  h.refuse(10);
+  assert.throws(() => h.show(frame()), /memory budget/i);
+  const { retained, peak } = h.editor.memory();
+  assert.ok(retained > 0 && peak >= retained, JSON.stringify({ retained, peak }));
+  h.editor.dispose?.();
+});

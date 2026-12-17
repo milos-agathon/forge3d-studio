@@ -24,7 +24,8 @@ const matrix = new THREE.Matrix4();
 
 /** IDs whose bounds intersect the frustum of a column-major view-projection matrix. */
 export function frustumMembers(bounds: Iterable<readonly [string, THREE.Box3]>, viewProjection: ArrayLike<number>) {
-  planes.setFromProjectionMatrix(matrix.fromArray(Array.from(viewProjection)));
+  // forge3d-web projects into WebGPU clip space (depth 0..1), not three's WebGL default.
+  planes.setFromProjectionMatrix(matrix.fromArray(Array.from(viewProjection)), THREE.WebGPUCoordinateSystem);
   const inside = new Set<string>();
   for (const [id, box] of bounds) if (!box.isEmpty() && planes.intersectsBox(box)) inside.add(id);
   return inside;
