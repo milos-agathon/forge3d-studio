@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
-import { Box3, Vector3 } from "three";
+import { Box3, BoxGeometry, Vector3 } from "three";
 import { deferredLimitMs } from "./webgpuWarmup.ts";
 
 // Load the viewport's extensionless imports and TS parameter properties in Node.
@@ -22,7 +22,8 @@ const hooks = registerHooks({
     const module = source => ({ format: "module", source, shortCircuit: true });
     if (url.endsWith("/bridge/env.ts")) return module("export const bridge = {};");
     if (url.endsWith("?raw")) return module("export default '';");
-    if (url.endsWith(".ts")) return module(stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), { mode: "transform" }));
+    if (url.endsWith(".ts")) return module(stripTypeScriptTypes(readFileSync(new URL(url), "utf8")
+      .replace("export class ForgeTerrainViewport {", "export class ForgeTerrainViewport { set testRuntime(web) { this.#web = web; }"), { mode: "transform" }));
     return next(url, context);
   },
 });
@@ -331,4 +332,113 @@ test("objects wait for the first successful terrain submission and its GPU fence
   await h.yieldFrame();
   assert.equal(hold(true), undefined);
   assert.deepEqual(h.invalidations, [h.owner]);
+});
+for (const failure of ["none", "prepare", "restore", "async"]) {
+  test("marker warm-up leaves vectors and presentation alone · " + failure, async t => {
+    const warn = t.mock.method(console, "warn", () => {});
+    const scene = { drawn: [{ object: { id: "mesh" }, surface: { geometry: new BoxGeometry() }, scatter: {} }],
+      batches: ["original"], materials: "original" };
+    const module = {
+      LightCollection: class { setExposure() {} snapshot() { return "dark"; } },
+      MaterialCollection: class { set() {} snapshot() { return "mask"; } },
+      MeshLayer: class { toBatch() { return { snapshot: () => "mask" }; } dispose() {} },
+    };
+    let invalidated = 0, vectors = 0, presents = 0, prepared = 0, batches;
+    const runtime = {
+      getCapabilities: () => ({ deviceState: "ready" }),
+      setLighting() {}, setMaterials() {},
+      setScatterBatches(value) {
+        if (failure === "restore" && value === scene.batches) throw Error("restore");
+        batches = value;
+      },
+      prepareObjectPipelines() {
+        prepared++;
+        if (failure === "prepare") throw Error("prepare");
+        return { ready: failure === "async" ? Promise.reject(Error("compile")) : Promise.resolve() };
+      },
+    };
+    const owner = new ViewportReadback(runtime, null, () => invalidated++, () => presents++, () => vectors++);
+    owner.warmMarkers(module, { scene }, { snapshot: () => "light" }, () => true);
+    await flush();
+    assert.equal(prepared, 1);
+    assert.equal(vectors, 0);
+    assert.equal(presents, 0);
+    assert.equal(invalidated > 0, failure !== "none");
+    assert.equal(warn.mock.callCount() > 0, failure !== "none");
+    if (failure === "none") assert.equal(batches, scene.batches);
+  });
+}
+
+for (const kind of ["objects", "terrain"]) {
+  test(kind + " renews bounded waits past two deadlines until ready", async t => {
+    const h = redraw(t), job = Promise.withResolvers();
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const packet = { generation: 1, pending: 1, ready: job.promise };
+    if (kind === "terrain") h.viewport.terrainReady(h.owner, "scene", { prepareObjectPipelines: () => packet });
+    else h.viewport.holdObjects(h.owner, "scene", packet);
+    for (let i = 0; i < 2; ++i) {
+      now += deferredLimitMs;
+      t.mock.timers.tick(deferredLimitMs);
+      await flush();
+      await h.yieldFrame();
+      assert.equal(h.viewport.preparationError, undefined);
+      assert.ok(kind === "terrain" ? h.viewport.terrainWait : h.viewport.preparing);
+      assert.deepEqual(h.invalidations, []);
+    }
+    job.resolve();
+    await flush();
+    await h.yieldFrame();
+    assert.deepEqual(h.invalidations, [h.owner]);
+  });
+}
+
+test("a rejected compile reports status and keeps the owner alive", async t => {
+  const h = redraw(t);
+  const statuses = [];
+  h.viewport.onStatus = value => statuses.push(value);
+  h.viewport.holdObjects(h.owner, "scene", { generation: 1, ready: Promise.reject(Error("bad shader")) });
+  await flush();
+  await h.yieldFrame();
+  assert.match(statuses.at(-1) ?? "", /bad shader/);
+  assert.equal(h.viewport.readback, h.owner);
+  assert.equal(h.viewport.preparationError.revision, "scene");
+});
+
+test("preview failure with no upload bypasses the first terrain fence in draw", t => {
+  const h = redraw(t), v = h.viewport;
+  const device = { queue: {} };
+  v.canvas.getContext = () => ({ getConfiguration: () => ({ device }) });
+  v.testRuntime = { width: 10, height: 10, setPostFx() {} };
+  v.admitted = { requestedWidth: 10, requestedHeight: 10, target: { width: 10, height: 10 } };
+  v.sync = () => {};
+  v.backend = () => ({ terrain: { preview: { spanXz: [1, 1], resolution: 2 } },
+    object: { translation: [0,0,0], scale: [1,1,1] }, objects: [{}] });
+  const stop = Error("stop after deciding whether to gate");
+  let reached = false;
+  const before = v.beforeObjects.bind(v);
+  v.beforeObjects = (...args) => { before(...args); reached = true; throw stop; };
+  v.rejectDisplay = (_, error) => assert.equal(error, stop);
+  v.draw({ frame: { camera: { fovYDegrees: 45 }, settings: { exposure: 1 },
+    dimensions: { width: 10, height: 10, cssWidth: 10, cssHeight: 10 } } }, "preview failed");
+  assert.ok(reached);
+  assert.equal(v.firstTerrain, undefined);
+});
+
+test("owner retirement cancels renewed display waits even if ready never settles", async t => {
+  const h = redraw(t);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const packet = { generation: 1, pending: 1, ready: new Promise(() => {}) };
+  const wait = h.viewport.holdObjects(h.owner, "scene", packet);
+  h.viewport.terrainReady(h.owner, "scene", { prepareObjectPipelines: () => packet });
+  now = deferredLimitMs;
+  t.mock.timers.tick(now);
+  await flush();
+  h.viewport.release();
+  t.mock.timers.tick(100);
+  await wait;
+  await flush();
+  assert.equal(h.viewport.preparationError, undefined);
+  assert.deepEqual(h.invalidations, []);
 });

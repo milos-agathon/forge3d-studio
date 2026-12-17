@@ -1,21 +1,21 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "9737f45d307b64a1b01d24334dd8927b71e6294f",
-  "tree": "bef15583a1005a37dff4cb1aa1416e6bdc4f5811",
-  "package": "forge3d-web-9737f45d-p2async-studio.tgz",
+  "commit": "9717fcc2539008e8842606eed8880d51b7466c83",
+  "tree": "16a4d2f56bb221180f9219f0683bebac211212f0",
+  "package": "forge3d-web-9717fcc2-p2async-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
     "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
     "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "2bc604679818af47be21395798ddaff622fd5370efb4239e07f4dd0b9a337a56",
-  "integrity": "sha512-4IQyzXucRwwLHb5JcrrvdhzjQdSTmZsTtZY/v3169rRjCQLvgv/D06Jn7/+JhwOj/VNgQK7jl/aBhDC9etUHcQ==",
+  "sha256": "77f708d404f0737e49cdca12b0b8c4dd71bd85a3f428ebbe7e95930bd582b97e",
+  "integrity": "sha512-pHJ3siO/0x9v/XtIKQ1f6PF7iPw2iUrmvZnDZbCh2ltCp+NLustN3G2un3wH+5l3KNj8vjMKe16op5VJpH6S2A==",
   "artifacts": {
-    "dist/index.js": "07ba2dd84246874bf55d653a19f185790b3b284ead546e9493c35dfded83ee18",
+    "dist/index.js": "a790f7bc18b53b73d7099a9b2f76fc5291609a6baf9cea7d80f6e383f5857410",
     "dist/forge3d_web.js": "0395a28bad3630d6bd50cd04d800fdc9b4ca05bbfbceb4383eeeb5fff0dac9f5",
-    "dist/forge3d_web_bg.wasm": "0d753bfd88699415d3fe77e9b8b6e32c038226c9ca62f8c23a06318e9325e479",
-    "types/index.d.ts": "66fa7c00aaa20a9afe9d6ea48b24a05999c27bf78d5faa6e3c499363847dcc44",
+    "dist/forge3d_web_bg.wasm": "72d60eaa66b4074c34ff863808e28dd6fc2de3451bcd1de882fa42809ada913e",
+    "types/index.d.ts": "d1dbcdabf6a6562d0041ec9922b50acd2658edad873a600aec4fe9f48c76700e",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
   },
@@ -43,7 +43,7 @@
     "wasmOptFlags": [
       "-O"
     ],
-    "cargoLockSha256": "1a8f846d09ac898358aea99fbc003670fa0e7338d4869eb48b1fe5f41d537119",
+    "cargoLockSha256": "d71974484962e1960799b696dec9d8a894f5752f77c908b37da321b02ef4f772",
     "npmLockSha256": "173c995bf187b2df57ec23c76413b7982b12e92de008098e19f745b277f7fefd"
   },
   "wgpu": {

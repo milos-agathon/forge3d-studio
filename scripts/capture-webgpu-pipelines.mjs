@@ -1,3 +1,4 @@
+import { refreshSources as refreshModules } from "./p02/refresh-sources.mjs";
 // Rebuilds src/viewport/webgpuPipelines.json after a forge3d-web update.
 // Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder> [--refresh-sources]
 // Use --refresh-sources when only the embedded WGSL line endings changed.
@@ -103,15 +104,8 @@ try {
   const fields = { runtime: createHash("sha256").update(tarball).digest("hex"), device: devices[0], ...found };
   if (refreshSources) {
     const previous = JSON.parse(await readFile(new URL("src/viewport/webgpuPipelines.json", root), "utf8"));
-    const normalize = code => code.replace(/\r\n/g, "\n");
-    const updated = [];
-    for (const [index, module] of previous.modules.entries()) {
-      const match = found.modules.find(entry => normalize(entry.code) === normalize(module.code));
-      if (match && match.code !== module.code) {
-        module.code = match.code;
-        updated.push([index, module.label]);
-      }
-    }
+    await writeFile(join(out, "captured-modules.json"), JSON.stringify(found.modules, null, 2));
+    const updated = refreshModules(previous, found);
     console.log("Refreshed shader sources", updated);
     Object.assign(fields, previous, { runtime: fields.runtime });
   }

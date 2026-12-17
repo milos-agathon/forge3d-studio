@@ -189,13 +189,18 @@ class PendingMarker extends Error {
 
 // The timer belongs to the waiter. A retired owner never depends on a
 // browser compilation promise settling before it can finish teardown.
-function waitForPreparation(ready: Promise<void>, current: () => boolean, end: number) {
+function waitForPreparation(ready: Promise<void>, current: () => boolean, end: number, renew = false) {
   return new Promise<void>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout>;
     const poll = () => {
-      if (!current()) reject(new DOMException("Retired pipeline request", "AbortError"));
-      else if (performance.now() >= end) reject(new Error("Object pipeline preparation timed out"));
-      else timer = setTimeout(poll, Math.min(100, end - performance.now()));
+      if (!current()) return reject(new DOMException("Retired pipeline request", "AbortError"));
+      const now = performance.now();
+      if (now >= end) {
+        if (!renew) return reject(new Error("Object pipeline preparation timed out"));
+        // Display waits renew without retaining another listener on a stuck job.
+        end = now + deferredLimitMs;
+      }
+      timer = setTimeout(poll, Math.min(100, end - now));
     };
     poll();
     ready.then(() => { clearTimeout(timer); resolve(); }, error => { clearTimeout(timer); reject(error); });
@@ -407,21 +412,28 @@ export class ViewportReadback {
     }
   }
 
-  warmMarkers(module: WebModule, submitted: SubmittedFrame, lights: LightingSnapshot,
-    display: DisplayVectors, current: () => boolean) {
-    if (!current() || this.idle || !submitted.scene.drawn.length) return;
-    const web = this.#web;
-    const dark = new module.LightCollection();
-    dark.setExposure(0);
-    const mask = warmMarkerPass(module, submitted.scene);
+  warmMarkers(module: WebModule, submitted: SubmittedFrame, lights: LightCollection, current: () => boolean) {
+    const failed = (error: unknown) => {
+      console.warn("Marker preparation failed", error);
+      this.invalidateUploads();
+    };
     try {
-      if (display.vectors) this.setVectors(null);
+      if (!current() || this.idle || !submitted.scene.drawn.length) return;
+      const web = this.#web;
+      const original = lights.snapshot();
+      const dark = new module.LightCollection();
+      dark.setExposure(0);
+      const mask = warmMarkerPass(module, submitted.scene);
+      // No read or presentation here. Leave the admitted vector pass alone.
       web.setLighting(dark.snapshot());
       web.setMaterials(mask.materials);
       web.setScatterBatches(mask.batches);
-      void web.prepareObjectPipelines().ready.catch(error => console.warn("Marker preparation failed", error));
-    } finally {
-      this.restoreScene(submitted, lights, display, current);
+      void web.prepareObjectPipelines().ready.catch(error => { if (current()) failed(error); });
+      web.setLighting(original);
+      web.setMaterials(submitted.scene.materials);
+      web.setScatterBatches(submitted.scene.batches);
+    } catch (error) {
+      failed(error);
     }
   }
 
@@ -548,7 +560,7 @@ export class ForgeTerrainViewport {
   private firstTerrain?: TerrainFence;
   private terrainWait?: { owner: ViewportReadback; revision: string; generation: number };
   private warmedMarkers?: string;
-  private preparationError?: { revision: string; error: unknown };
+  private preparationError?: { revision: string; message: string };
   // Objects inside the view frustum on the last traced frame (P02 rebuild census).
   private inFrustum?: Set<string>;
   private lastEye?: THREE.Vector3Tuple;
@@ -1561,7 +1573,7 @@ export class ForgeTerrainViewport {
         gate.start = () => {
           gate.start = undefined;
           const current = () => this.firstTerrain === gate && this.owns(owner);
-          void waitForPreparation(device.queue.onSubmittedWorkDone(), current, performance.now() + deferredLimitMs)
+          void waitForPreparation(device.queue.onSubmittedWorkDone(), current, performance.now() + deferredLimitMs, true)
             .catch(error => { if (current()) gate.error = new Error("First terrain frame failed", { cause: error }); })
             .then(() => { gate.pending = undefined; resolve(); });
         };
@@ -1573,6 +1585,12 @@ export class ForgeTerrainViewport {
 
   private terrainSubmitted() { this.firstTerrain?.start?.(); }
 
+  private preparationFailed(revision: string, error: unknown) {
+    const message = "Viewport forge3d-web · Object preparation failed · " + viewportErrorReason(error);
+    this.preparationError = { revision, message };
+    this.report(message);
+  }
+
   // The terrain-only MSAA resolve uses a cached blitter too. Its completion
   // must wake the viewport independently of the much slower object shaders.
   private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime) {
@@ -1581,6 +1599,10 @@ export class ForgeTerrainViewport {
       this.terrainWait = undefined;
       return true;
     }
+    if (failed && this.preparationError?.revision === revision) {
+      void ready.catch(() => {});
+      return false;
+    }
     const last = this.terrainWait;
     if (last?.owner === owner && last.revision === revision && last.generation === generation) {
       void ready.catch(() => {});
@@ -1588,8 +1610,8 @@ export class ForgeTerrainViewport {
     }
     const request = this.terrainWait = { owner, revision, generation };
     const current = () => this.terrainWait === request && this.owns(owner);
-    void waitForPreparation(ready, current, performance.now() + deferredLimitMs)
-      .catch(error => { if (current()) this.preparationError = { revision, error }; })
+    void waitForPreparation(ready, current, performance.now() + deferredLimitMs, true)
+      .catch(error => { if (current()) this.preparationFailed(revision, error); })
       .then(() => {
         if (!current()) return;
         this.terrainWait = undefined;
@@ -1604,8 +1626,8 @@ export class ForgeTerrainViewport {
     this.preparing = request;
     const current = () => this.preparing === request && this.preparing.generation === generation &&
       this.preparing.revision === revision && this.owns(owner);
-    const barrier = waitForPreparation(ready, current, performance.now() + deferredLimitMs)
-      .catch(error => { if (current()) this.preparationError = { revision, error }; });
+    const barrier = waitForPreparation(ready, current, performance.now() + deferredLimitMs, true)
+      .catch(error => { if (current()) this.preparationFailed(revision, error); });
     this.redrawWhenObjectsReady(owner, barrier, current);
     return barrier;
   }
@@ -1754,13 +1776,14 @@ export class ForgeTerrainViewport {
       // A warm-up device may still be compiling the scatter pipelines that draw
       // objects (P01). The terrain is shown without them until they finish, so
       // the runtime never compiles them on the GPU process's main thread.
+      const waiting = object && !terrain ? "Loading terrain"
+        : skyIntensity && !ibl?.snapshot ? (hdri ? "Preparing HDRI lighting" : "Preparing studio sky") : undefined;
+      const drawsTerrain = !!terrain && !!placement && !waiting && !previewError;
       let objectPipelines = objects.length
-        ? this.beforeObjects(owner, this.canvas.getContext("webgpu")?.getConfiguration()?.device, !!terrain) : undefined;
+        ? this.beforeObjects(owner, this.canvas.getContext("webgpu")?.getConfiguration()?.device, drawsTerrain) : undefined;
       if (objectPipelines) this.redrawWhenObjectsReady(owner, objectPipelines);
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
         : rampRequest && !ramp ? "Preparing elevation ramp" : objectPipelines ? "Preparing objects" : undefined;
-      const waiting = object && !terrain ? "Loading terrain"
-        : skyIntensity && !ibl?.snapshot ? (hdri ? "Preparing HDRI lighting" : "Preparing studio sky") : undefined;
       const ready = terrain?.admission
         ? `WebGPU available · ${terrain.preview.resolution} × ${terrain.preview.resolution} terrain (${terrain.admission.requestedResolution} × ${terrain.admission.requestedResolution} requested)`
         : "WebGPU available";
@@ -1799,7 +1822,7 @@ export class ForgeTerrainViewport {
       // Staged like the object batches: setTerrain compiles the terrain shader
       // for the runtime's current shadow state (presentStaged).
       let stagedTerrain: Staged | undefined;
-      if (terrain && placement && !waiting && !previewError) {
+      if (drawsTerrain) {
         const uploaded = this.uploaded;
         let upload = uploaded;
         let commitUpload: (() => void) | undefined;
@@ -1875,9 +1898,8 @@ export class ForgeTerrainViewport {
         this.preparing = undefined;
       }
       if (this.preparationError?.revision !== revision) this.preparationError = undefined;
-      if (this.preparationError) throw this.preparationError.error;
       if (this.preparing) objectPipelines = this.awaitedObjectPipelines;
-      const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
+      const displayed = objectPipelines || this.preparationError ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       const stage = (list: ViewportObject[]) => this.submitObjects(web, list, imports, transform, view, frameCamera, sun.direction);
       const compactMap = !!this.mapScratch;
       const stagedObjects = stage(displayed);
@@ -1891,14 +1913,15 @@ export class ForgeTerrainViewport {
           stage([])?.commit();
         }
       }
-      if (objectPipelines) status = "Viewport forge3d-web · Preparing objects" + adjustment;
+      const objectsHeld = !!objectPipelines || !!this.preparationError;
+      if (objectsHeld) status = (this.preparationError?.message ?? "Viewport forge3d-web · Preparing objects") + adjustment;
       if (this.objects!.batches.length) this.terrainWait = undefined;
       else if (!this.terrainReady(owner, revision, web)) {
-        if (!this.submitted && !this.recovery) this.report(objectPipelines ? status : "Viewport forge3d-web · Preparing terrain");
+        if (!this.submitted && !this.recovery) this.report(objectsHeld ? status : "Viewport forge3d-web · Preparing terrain");
         return { submitted: false };
       }
       if (compactMap && stagedObjects && !this.objects!.solid) this.settleMaterialCapture(web);
-      if (!objectPipelines && this.objects!.records.size && this.objectsInstalled !== web) {
+      if (!objectsHeld && this.objects!.records.size && this.objectsInstalled !== web) {
         this.objectsInstalled = web;
         performance.measure("forge3d:load:objects-installed", { start, end: performance.now(), detail: this.objects!.records.size });
       }
@@ -1957,7 +1980,7 @@ export class ForgeTerrainViewport {
         this.invalidate();
         return { submitted: false };
       }
-      if (this.needsMemoryCheck(frame, !!objectPipelines, imports.size)) {
+      if (this.needsMemoryCheck(frame, objectsHeld, imports.size)) {
         const report = web.getMemoryReport();
         const actual = this.memoryInUse(web, report);
         const {ledger} = this.admitted.target;
@@ -2005,16 +2028,16 @@ export class ForgeTerrainViewport {
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
-        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld: !!objectPipelines, importsPending, importsInstalled: imports.size };
+        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld, importsPending, importsInstalled: imports.size };
       this.canvas.hidden = false;
       this.uploadsCurrent = true;
       this.incompleteSurface = false;
       this.surfaceRetries = 0;
       this.recovery = undefined;
-      if (!objectPipelines && !importsPending && this.objects!.drawn.length && this.warmedMarkers !== revision) {
+      if (!objectsHeld && !importsPending && this.objects!.drawn.length && this.warmedMarkers !== revision) {
         const submitted = this.submitted;
         this.warmedMarkers = revision;
-        owner.warmMarkers(this.module!, submitted, this.lights!.snapshot(), this.display!, () => this.submissionCurrent(submitted));
+        owner.warmMarkers(this.module!, submitted, this.lights!, () => this.submissionCurrent(submitted));
       }
       if (presentedTerrain && drape && draped) drape.presented = draped;
       this.presentedAppearance = { skyIntensity: appliedSky, iblEnvironmentRevision: appliedSky ? source?.assetRevision : undefined,
