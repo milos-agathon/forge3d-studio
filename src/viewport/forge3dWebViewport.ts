@@ -519,6 +519,13 @@ export class ViewportReadback {
     ? this.pixels().then(pixels => this.encodePng(this.width, this.height, pixels)) : this.#web.screenshot()); }
 }
 
+// Object kinds include materials. Use the import revisions on the frame, since
+// releasing a failed runtime discards its decoded imports.
+function preparationInputs({ frame, objectPreview, mapGridOn, clay }: View) {
+  return JSON.stringify([frame.projectId, frame.projectGeneration, frame.objects, objectPreview,
+    frame.settings, clay, mapGridOn, [...frame.assetRevisions]]);
+}
+
 function drawInputs({ frame, sampling, mapGridOn }: View) {
   // Capture only inputs to the failed scene. A corrected camera, placement or
   // sampling request may draw again, even when the editor backend is unavailable.
@@ -529,7 +536,7 @@ function drawInputs({ frame, sampling, mapGridOn }: View) {
 // A new canvas can mount while the previous runtime is still retiring.
 const waitingHosts = new WeakMap<Document, Set<() => void>>();
 
-type TerrainFence = { start?: () => void; pending?: Promise<void>; error?: Error };
+type TerrainFence = { start?: () => void; pending?: Promise<void> };
 
 export class ForgeTerrainViewport {
   #web?: Forge3DRuntime;
@@ -543,10 +550,11 @@ export class ForgeTerrainViewport {
   private signalRelease?: () => void;
   private owner = 0;
   private mounted = true;
-  private failure?: { reason: string; inputs?: string; strokes?: MapStrokeLayer[]; fills?: MapFillLayer[] };
+  private failure?: { reason: string; content?: string; inputs?: string; strokes?: MapStrokeLayer[]; fills?: MapFillLayer[] };
   private recovery?: string;
   private scope?: ProjectScope & { preference: RendererPreference };
-  private currentFrame?: ViewportFrame;
+  private currentView?: View;
+  private get currentFrame() { return this.currentView?.frame; }
   private uploaded?: UploadedTerrain;
   private imports = new Map<string, ImportedDraws>();
   private objects?: ReturnType<typeof buildObjects>;
@@ -766,7 +774,7 @@ export class ForgeTerrainViewport {
     this.mounted = false;
     waitingHosts.get(this.canvas.ownerDocument)?.delete(this.invalidate);
     this.release();
-    this.currentFrame = undefined;
+    this.currentView = undefined;
     this.desiredTerrain = this.desiredMap = this.desiredFills = undefined;
   }
 
@@ -1073,7 +1081,7 @@ export class ForgeTerrainViewport {
   sync(view: View) {
     const { frame, preference } = view;
     const previous = this.currentFrame;
-    this.currentFrame = frame;
+    this.currentView = view;
     const projectChanged = !this.scope || !sameProject(this.scope, frame);
     if (projectChanged || this.scope?.preference !== preference) {
       this.scope = { projectId: frame.projectId, projectGeneration: frame.projectGeneration, preference };
@@ -1122,6 +1130,7 @@ export class ForgeTerrainViewport {
         }
       }
     }
+    if (this.failure?.content !== undefined && this.failure.content !== preparationInputs(view)) this.failure = undefined;
     if (this.failure?.inputs !== undefined && (this.failure.inputs !== drawInputs(view) ||
       this.failure.strokes !== view.mapStrokes || this.failure.fills !== view.mapFills)) this.failure = undefined;
     if (this.submitted?.terrain && !this.visibleSubmission(frame)) {
@@ -1571,12 +1580,11 @@ export class ForgeTerrainViewport {
           gate.start = undefined;
           const current = () => this.firstTerrain === gate && this.owns(owner);
           void waitForPreparation(device.queue.onSubmittedWorkDone(), current, performance.now() + deferredLimitMs, true)
-            .catch(error => { if (current()) gate.error = new Error("First terrain frame failed", { cause: error }); })
+            .catch(error => { if (current()) this.rejectPreparation(new Error("First terrain frame failed", { cause: error })); })
             .then(() => { gate.pending = undefined; resolve(); });
         };
       });
     }
-    if (this.firstTerrain?.error) throw this.firstTerrain.error;
     return pendingObjectPipelines(device) ?? (terrain ? this.firstTerrain?.pending : undefined);
   }
 
@@ -1584,7 +1592,7 @@ export class ForgeTerrainViewport {
 
   // The terrain-only MSAA resolve uses a cached blitter too. Its completion
   // must wake the viewport independently of the much slower object shaders.
-  private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime, view: View) {
+  private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime) {
     const { pending, failed, ready, generation } = web.prepareObjectPipelines();
     if (!pending && !failed) {
       this.terrainWait = undefined;
@@ -1598,7 +1606,7 @@ export class ForgeTerrainViewport {
     const request = this.terrainWait = { owner, revision, generation };
     const current = () => this.terrainWait === request && this.owns(owner);
     void waitForPreparation(ready, current, performance.now() + deferredLimitMs, true)
-      .catch(error => { if (current()) this.rejectDisplay(view, error); })
+      .catch(error => { if (current()) this.rejectPreparation(error); })
       .then(() => {
         if (!current()) return;
         this.terrainWait = undefined;
@@ -1607,14 +1615,14 @@ export class ForgeTerrainViewport {
     return false;
   }
 
-  private holdObjects(owner: ViewportReadback, revision: string, preparation: ReturnType<Forge3DRuntime["prepareObjectPipelines"]>, view: View) {
+  private holdObjects(owner: ViewportReadback, revision: string, preparation: ReturnType<Forge3DRuntime["prepareObjectPipelines"]>) {
     const { generation, ready } = preparation;
     const request = { owner, revision, generation, ready };
     this.preparing = request;
     const current = () => this.preparing === request && this.preparing.generation === generation &&
       this.preparing.revision === revision && this.owns(owner);
     const barrier = waitForPreparation(ready, current, performance.now() + deferredLimitMs, true)
-      .catch(error => { if (current()) this.rejectDisplay(view, error); });
+      .catch(error => { if (current()) this.rejectPreparation(error); });
     this.redrawWhenObjectsReady(owner, barrier, current);
     return barrier;
   }
@@ -1895,14 +1903,14 @@ export class ForgeTerrainViewport {
       if (displayed.length) {
         const preparation = web.prepareObjectPipelines();
         if (preparation.failed || preparation.pending) {
-          objectPipelines = this.holdObjects(owner, revision, preparation, view);
+          objectPipelines = this.holdObjects(owner, revision, preparation);
           stage([])?.commit();
         }
       }
       const objectsHeld = !!objectPipelines;
       if (objectsHeld) status = "Viewport forge3d-web · Preparing objects" + adjustment;
       if (this.objects!.batches.length) this.terrainWait = undefined;
-      else if (!this.terrainReady(owner, revision, web, view)) {
+      else if (!this.terrainReady(owner, revision, web)) {
         if (!this.submitted && !this.recovery) this.report(objectsHeld ? status : "Viewport forge3d-web · Preparing terrain");
         return { submitted: false };
       }
@@ -2072,7 +2080,12 @@ export class ForgeTerrainViewport {
     this.invalidate();
   }
 
-  private rejectDisplay(view: View, error: unknown) {
+  private rejectPreparation(error: unknown) {
+    // Navigation and scene edits may have arrived while this owner was waiting.
+    if (this.currentView) this.rejectDisplay(this.currentView, error, "preparation");
+  }
+
+  private rejectDisplay(view: View, error: unknown, stage: "draw" | "preparation" = "draw") {
     const reason = viewportErrorReason(error);
     const deviceFailure = error && typeof error === "object" && "code" in error &&
       (error.code === "DEVICE_LOST" || error.code === "RUNTIME_DISPOSED");
@@ -2087,7 +2100,8 @@ export class ForgeTerrainViewport {
       return;
     }
     if (this.lost()) return;
-    this.failure = this.recovery ? { reason: `WebGPU recovery failed · ${reason}` }
+    this.failure = stage === "preparation" ? { reason, content: preparationInputs(view) }
+      : this.recovery ? { reason: `WebGPU recovery failed · ${reason}` }
       : { reason, inputs: drawInputs(view), strokes: view.mapStrokes, fills: view.mapFills };
     this.recovery = undefined;
     this.release(reason);

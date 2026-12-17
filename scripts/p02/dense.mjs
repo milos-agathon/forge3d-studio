@@ -5,6 +5,7 @@
 // Picks: at 3 camera poses, each pick target (a distinct saturated hue) is found in a compositor capture and
 // clicked at its pixel nearest the hue centroid; the session selection must be exactly that object.
 // usage: node scripts/p02/dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>]
+import { checkDenseRenderer } from "./renderer-evidence.mjs";
 import { denseFixture } from "./dense-fixture.mjs";
 import { mkdir, writeFile } from "node:fs/promises"; import { dirname, join, resolve } from "node:path"; import { parseArgs } from "node:util"; import { setTimeout as delay } from "node:timers/promises";
 import { launchStudio } from "../vp03/desktop.mjs";
@@ -116,6 +117,8 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
     await ev(`${fly}.click()`);
     row.presentation = await ev('performance.getEntriesByType("mark").filter(e => e.name.startsWith("forge3d:display:")).map(e => [e.name.slice(16),e.startTime,e.detail?.revision])');
     row.gpu = await ev(`__m`); row.gaps = await ev(`__gaps`); row.pickMarks = await ev(`performance.getEntriesByName("forge3d:display:pick").length`);
+    row.compatibilityFrames = await ev('performance.getEntriesByName("forge3d:viewport:frame:compatibility").length');
+    checkDenseRenderer(row);
     const phases = Object.values(row.phases);
     row.summary = { rebuilds: phases.reduce((s, p) => s + p.rebuilds, 0), frustumOnly: phases.reduce((s, p) => s + p.frustumOnly, 0), crossings: phases.reduce((s, p) => s + p.crossings, 0),
       over500: phases.reduce((s, p) => s + p.over500 + p.rafGapsOver500, 0), picks: `${row.picks.filter(p => p.ok).length}/${row.picks.length}` };

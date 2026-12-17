@@ -1,3 +1,4 @@
+import { checkDenseRenderer } from "./renderer-evidence.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -5,7 +6,7 @@ const dir = process.argv[2];
 const rows = JSON.parse(await readFile(join(dir, "dense.json")));
 assert.ok(rows.length);
 for (const row of rows) {
-  assert.equal(row.error, undefined);
+  checkDenseRenderer(row);
   const initial = row.picks.filter(p => p.pose === "initial").map(p => p.target).sort();
   for (const pose of ["initial", "after-orbit", "after-zoom"]) {
     const picks = row.picks.filter(p => p.pose === pose);

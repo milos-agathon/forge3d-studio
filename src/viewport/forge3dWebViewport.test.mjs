@@ -160,7 +160,7 @@ function submitted() {
     terrains: new Map(), settings: {}, dimensions: {} };
   const bounds = new Box3(new Vector3(-2, 0, -3), new Vector3(2, 4, 3));
   viewport.readback = owner;
-  viewport.currentFrame = frame;
+  viewport.currentView = { frame };
   viewport.uploadsCurrent = true;
   viewport.submitted = {
     owner, source: frame, mapRevision: 0, placement: { translation: [0, 0, 0], scale: 1 },
@@ -354,7 +354,10 @@ for (const failure of ["none", "prepare", "restore", "async"]) {
       prepareObjectPipelines() {
         prepared++;
         if (failure === "prepare") throw Error("prepare");
-        return { pending: 0, ready: failure === "async" && prepared === 1 ? Promise.reject(Error("compile")) : Promise.resolve() };
+        if (failure === "async" && batches !== scene.batches) {
+          return { pending: prepared === 1 ? 1 : 0, failed: prepared > 1, ready: Promise.reject(Error("compile")) };
+        }
+        return { pending: 0, ready: Promise.resolve() };
       },
     };
     const { viewport } = submitted();
@@ -364,17 +367,15 @@ for (const failure of ["none", "prepare", "restore", "async"]) {
       viewport.hide();
     }, () => presents++, () => vectors++, { lost: new Promise(() => {}) });
     viewport.readback = displayed.owner = owner;
-    const pick = Promise.withResolvers();
-    runtime.readRgba = () => pick.promise;
+    runtime.readRgba = t.mock.fn();
     owner.warmMarkers(module, { scene }, { snapshot: () => "light" }, () => true);
     if (failure === "async") {
       const current = () => viewport.submissionCurrent(displayed);
-      const pending = owner.readObjectMask(module, "mesh", { scene: { ...scene, drawn: [] } }, "light", {}, current);
-      const result = pending.catch(error => error);
-      await flush();
-      pick.resolve(Uint8Array.of(255, 0, 0, 255));
+      const pending = owner.readObjectMask(module, "mesh", { scene }, "light", {}, current);
+      await assert.rejects(pending, /compile/);
+      assert.equal(runtime.readRgba.mock.callCount(), 0);
       assert.ok(!viewport.canvas.hidden);
-      assert.deepEqual(await result, Uint8Array.of(255));
+      assert.ok(prepared >= 2);
       assert.ok(current());
     }
     await flush();
@@ -390,9 +391,10 @@ for (const failure of ["none", "prepare", "restore", "async"]) {
 for (const kind of ["objects", "terrain"]) {
   function wait(h, job, view) {
     h.viewport.onStatus = () => {};
+    h.viewport.currentView = view;
     const packet = { generation: 1, pending: 1, ready: job.promise };
-    if (kind === "terrain") h.viewport.terrainReady(h.owner, "scene", { prepareObjectPipelines: () => packet }, view);
-    else h.viewport.holdObjects(h.owner, "scene", packet, view);
+    if (kind === "terrain") h.viewport.terrainReady(h.owner, "scene", { prepareObjectPipelines: () => packet });
+    else h.viewport.holdObjects(h.owner, "scene", packet);
   }
 
   test(kind + " renews twice and falls back at the total deadline", async t => {
@@ -432,7 +434,7 @@ for (const kind of ["objects", "terrain"]) {
     await flush();
     await h.yieldFrame();
     assert.equal(fallback.mock.callCount(), 1);
-    assert.deepEqual(fallback.mock.calls[0].arguments, [view, error]);
+    assert.deepEqual(fallback.mock.calls[0].arguments, [view, error, "preparation"]);
     assert.deepEqual(h.invalidations, []);
   });
 }
@@ -475,3 +477,55 @@ test("owner retirement cancels renewed display waits even if ready never settles
   assert.equal(h.viewport.preparing, undefined);
   assert.deepEqual(h.invalidations, []);
 });
+
+for (const kind of ["objects", "terrain", "fence", "draw"]) {
+  for (const fault of kind === "draw" ? ["error"] : ["rejection", "timeout"]) {
+    test(kind + " " + fault + " retries WebGPU once on the appropriate input change", async t => {
+      const { viewport: v, owner } = redraw(t);
+      let now = 0;
+      t.mock.method(performance, "now", () => now);
+      const gpu = Object.getOwnPropertyDescriptor(navigator, "gpu");
+      Object.defineProperty(navigator, "gpu", { configurable: true, value: {} });
+      t.after(() => gpu ? Object.defineProperty(navigator, "gpu", gpu) : delete navigator.gpu);
+      v.onStatus = v.onPresentationInterrupted = () => {};
+      const start = t.mock.method(v, "start", () => { v.holdsRuntimeSlot = true; });
+      const frame = { projectId: "p", projectGeneration: 1, settings: { mode: "solid" }, objects: [],
+        assetRevisions: new Map(), terrains: new Map(), dimensions: { width: 10, height: 10 }, camera: { x: 0 } };
+      const view = { frame, preference: "forge3d-web", compatibilityReady: true };
+      v.sync(view);
+      v.readback = owner;
+      const job = Promise.withResolvers();
+      const packet = { generation: 1, pending: 1, ready: job.promise };
+      if (kind === "objects") v.holdObjects(owner, "scene", packet);
+      if (kind === "terrain") v.terrainReady(owner, "scene", { prepareObjectPipelines: () => packet });
+      if (kind === "fence") {
+        v.beforeObjects(owner, { queue: { onSubmittedWorkDone: () => job.promise } }, true);
+        v.terrainSubmitted();
+      }
+      const latest = { ...view, frame: { ...frame, settings: { ...frame.settings, exposure: 2 }, camera: { x: 1 } } };
+      v.sync(latest);
+      if (kind === "draw") v.rejectDisplay(latest, Error("draw"));
+      else if (fault === "timeout") {
+        now = 3 * deferredLimitMs;
+        t.mock.timers.tick(now);
+      } else job.reject(Error("compile"));
+      await flush();
+      const moved = { ...latest, frame: { ...latest.frame, camera: { x: 2 } } };
+      if (kind === "draw") {
+        assert.equal(v.prepare(latest).backend, "unavailable");
+      } else {
+        for (const pose of [latest, moved, { ...moved, sampling: { terrainResolution: 64 },
+          frame: { ...moved.frame, dimensions: { width: 20, height: 20 } } }]) {
+          assert.equal(v.prepare(pose).backend, "compatibility");
+          assert.equal(start.mock.callCount(), 0);
+        }
+        if (kind === "terrain") moved.frame = { ...moved.frame, assetRevisions: new Map([["mesh", "new"]]) };
+        else if (kind === "objects") moved.frame = { ...moved.frame, objects: [{ id: "mesh", kind: { type: "mesh" } }] };
+        else moved.frame = { ...moved.frame, settings: { ...moved.frame.settings, exposure: 3 } };
+      }
+      assert.equal(v.prepare(moved).backend, "forge3d-web");
+      assert.equal(v.prepare(moved).backend, "forge3d-web");
+      assert.equal(start.mock.callCount(), 1);
+    });
+  }
+}

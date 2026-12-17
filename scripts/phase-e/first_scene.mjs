@@ -10,6 +10,7 @@
 // visible once a patch of the canvas, captured from the compositor, shows it.
 // A trusted mouse drag then runs until the same patch changes. --presses adds
 // launches that press 0, 5 and 30 s after the app reports the terrain ready.
+import { checkRenderer } from "../p02/renderer-evidence.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -205,7 +206,8 @@ async function measure(cdp, spawned, dir, pressAfter) {
   row.firstFrameGpuDoneMs = await cdp.evaluate("window.__firstFence ?? null");
   row.longestFrameMs = await cdp.evaluate("window.__longest");
   row.status = await cdp.evaluate(`document.querySelector("[data-viewport-backend]")?.textContent?.trim()`);
-  assert.ok(row.status.startsWith(`Viewport ${values.renderer === "compatibility" ? "compatibility" : "forge3d-web"}`), row.status);
+  row.compatibilityFrames = await cdp.evaluate(`${marks("frame:compatibility")}.length`);
+  checkRenderer(row, values.renderer);
   await writeFile(join(dir, "after-drag.png"), Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
   return row;
 }
