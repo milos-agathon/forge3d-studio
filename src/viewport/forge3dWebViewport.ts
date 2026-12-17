@@ -224,6 +224,17 @@ class ViewportReadback {
     return result;
   }
 
+  // A warm-up device may still be compiling the scatter pipelines (P01). Any
+  // scatter batch drawn before they finish, even a pick marker, makes the
+  // runtime compile them on the GPU process's main thread and stalls every
+  // frame. Wait inside the tracked read: draws hold the displayed frame meanwhile.
+  private async objectPipelines(current?: () => boolean) {
+    const pending = pendingObjectPipelines(this.device);
+    if (!pending) return;
+    await pending;
+    this.checkCurrent(current);
+  }
+
   private async readGpu<T>(result: Promise<T>) {
     try { return await result; }
     catch (error) {
@@ -340,6 +351,7 @@ class ViewportReadback {
   readObjectMask(module: WebModule, id: string, submitted: SubmittedFrame, lights: LightingSnapshot,
     display: ReturnType<typeof helperVectors>, current: () => boolean) {
     return this.track(async () => {
+      await this.objectPipelines(current);
       const web = this.#web;
       const dark = new module.LightCollection();
       dark.setExposure(0);
@@ -369,6 +381,7 @@ class ViewportReadback {
   readPixelDepth(module: WebModule, submitted: SubmittedFrame, pixel: Pixel, depths: PixelDepthHints,
     display: ReturnType<typeof helperVectors>, lights: LightingSnapshot, current: () => boolean, owner?: string) {
     return this.track(async () => {
+      await this.objectPipelines(current);
       const web = this.#web, { camera } = submitted;
       const dark = new module.LightCollection();
       dark.setExposure(0);
