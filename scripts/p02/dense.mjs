@@ -54,6 +54,10 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
           rafGapsOver500: __gaps.slice(${n.g}).filter(g => g[1] > 500).length }; })()`);
     };
     const pickPass = async pose => {
+      // A click on a camera still decelerating can legitimately be cancelled.
+      // Keep that wait outside the motion census and outside the click deadline.
+      // Do not wait for marker compilation or retry an unanswered click.
+      const settled = await until('(() => { const last = performance.getEntriesByName("forge3d:display:present").at(-1); return last && performance.now()-last.startTime >= 450 && { revision: last.detail.revision, time: last.startTime }; })()', 10000);
       const { data: png } = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });
       await writeFile(join(dir, pose + ".png"), Buffer.from(png, "base64"));
       const img = pixels(png), found = new Map();
@@ -81,7 +85,8 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
         }
         const fresh = await ev(`performance.getEntriesByName("forge3d:display:pick")[${selections}]?.detail?.object`);
         const ok = fresh === t.id && answeredMs !== null && answeredMs <= 10000 && selection?.length === 1 && selection[0] === t.id;
-        row.picks.push({ pose, clickedAt, answeredMs, target: t.id, pixel: [px, py], pixels: list.length, selection, fresh, ok });
+        const changes = await ev('performance.getEntriesByName("forge3d:display:present").filter(e => e.startTime > ' + settled.time + ').map(e => [e.startTime,e.detail.revision])');
+        row.picks.push({ pose, settled, changes, clickedAt, answeredMs, target: t.id, pixel: [px, py], pixels: list.length, selection, fresh, ok });
         await writeFile(join(dir, `pick-${row.picks.length}.png`), Buffer.from(png, "base64"));
         await mouse("mouseMoved", 4, 4); await delay(150);
       }
@@ -97,6 +102,7 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
     await census("fly", async () => { for (const [k, c, vk] of [["w", "KeyW", 87], ["s", "KeyS", 83]]) { await key(k, "keyDown", c, vk); await delay(2000); await key(k, "keyUp", c, vk); } });
     await writeFile(join(dir, "after-fly.png"), Buffer.from((await cdp.send("Page.captureScreenshot", {format:"png", clip:{x:r.x,y:r.y,width:r.w,height:r.h,scale:1}})).data, "base64"));
     await ev(`${fly}.click()`);
+    row.presentation = await ev('performance.getEntriesByType("mark").filter(e => e.name.startsWith("forge3d:display:")).map(e => [e.name.slice(16),e.startTime,e.detail?.revision])');
     row.gpu = await ev(`__m`); row.gaps = await ev(`__gaps`); row.pickMarks = await ev(`performance.getEntriesByName("forge3d:display:pick").length`);
     const phases = Object.values(row.phases);
     row.summary = { rebuilds: phases.reduce((s, p) => s + p.rebuilds, 0), frustumOnly: phases.reduce((s, p) => s + p.frustumOnly, 0), crossings: phases.reduce((s, p) => s + p.crossings, 0),
@@ -106,4 +112,4 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
   finally { await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1)); await app.close(); }
 }
 
-if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3)) process.exitCode = 1;
+if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3 || row.picks.some(p => !p.ok) || row.summary.over500 || row.summary.frustumOnly || !row.phases.fly.frames)) process.exitCode = 1;
