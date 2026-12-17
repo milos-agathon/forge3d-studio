@@ -1574,7 +1574,12 @@ export class ForgeTerrainViewport {
         ? pendingObjectPipelines(this.canvas.getContext("webgpu")?.getConfiguration()?.device) : undefined;
       if (objectPipelines && this.awaitedObjectPipelines !== objectPipelines) {
         this.awaitedObjectPipelines = objectPipelines;
-        void objectPipelines.then(() => {
+        void objectPipelines.then(async () => {
+          if (this.awaitedObjectPipelines !== objectPipelines) return;
+          // A pick may have waited for these pipelines (readObjectMask, readPixelDepth).
+          // Let it resolve and commit on the displayed frame before the redraw retires it.
+          for (let idle = this.readback?.idle; idle; idle = this.readback?.idle) await idle;
+          await new Promise(resolve => setTimeout(resolve, 0));
           if (this.awaitedObjectPipelines !== objectPipelines) return;
           this.awaitedObjectPipelines = undefined;
           this.invalidate();
