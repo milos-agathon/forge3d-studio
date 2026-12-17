@@ -1,20 +1,20 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "e49c37701e718e1423a5cd0591eb1e9338d96adc",
-  "tree": "1d339c133d93b5ecc2568736383bf0e7147f1ca2",
-  "package": "forge3d-web-e49c3770-p2async-studio.tgz",
+  "commit": "9737f45d307b64a1b01d24334dd8927b71e6294f",
+  "tree": "bef15583a1005a37dff4cb1aa1416e6bdc4f5811",
+  "package": "forge3d-web-9737f45d-p2async-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
     "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
     "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "f4ecbe3bb65a6e9889d4b2e16d22619895c3a72fe80ed049314776eb045eb0e7",
-  "integrity": "sha512-m4zKvmInzvVZ8D/2WZ1fd2QsU5u0lRSJIuaN/NrVR5vd0jW84oLI+Dg8mjCglKVkuzAq7/bZFaFZKC+6nBw6TQ==",
+  "sha256": "2bc604679818af47be21395798ddaff622fd5370efb4239e07f4dd0b9a337a56",
+  "integrity": "sha512-4IQyzXucRwwLHb5JcrrvdhzjQdSTmZsTtZY/v3169rRjCQLvgv/D06Jn7/+JhwOj/VNgQK7jl/aBhDC9etUHcQ==",
   "artifacts": {
     "dist/index.js": "07ba2dd84246874bf55d653a19f185790b3b284ead546e9493c35dfded83ee18",
     "dist/forge3d_web.js": "0395a28bad3630d6bd50cd04d800fdc9b4ca05bbfbceb4383eeeb5fff0dac9f5",
-    "dist/forge3d_web_bg.wasm": "a923ad1d628f4b7bc39c9bb9044b0d432169d58661399f5e9ea87c798ac3d681",
+    "dist/forge3d_web_bg.wasm": "0d753bfd88699415d3fe77e9b8b6e32c038226c9ca62f8c23a06318e9325e479",
     "types/index.d.ts": "66fa7c00aaa20a9afe9d6ea48b24a05999c27bf78d5faa6e3c499363847dcc44",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
@@ -44,7 +44,7 @@
       "-O"
     ],
     "cargoLockSha256": "1a8f846d09ac898358aea99fbc003670fa0e7338d4869eb48b1fe5f41d537119",
-    "npmLockSha256": "791b31a486144335dbffcc8f5562b928718ea69e118be25dab5cf9d6d47cd8f9"
+    "npmLockSha256": "173c995bf187b2df57ec23c76413b7982b12e92de008098e19f745b277f7fefd"
   },
   "wgpu": {
     "version": "29.0.3",

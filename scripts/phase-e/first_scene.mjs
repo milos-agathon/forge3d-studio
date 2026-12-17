@@ -46,6 +46,27 @@ async function launch(dir, webview, profile, act) {
 
 async function measure(cdp, spawned, dir, pressAfter) {
   const row = { attachedMs: now() - spawned };
+  await cdp.evaluate(`(() => {
+    window.__tasks = [];
+    new PerformanceObserver(list => window.__tasks.push(...list.getEntries().map(e => [e.startTime,e.duration])))
+      .observe({ type: "longtask", buffered: true });
+    window.__frames = [];
+    new PerformanceObserver(list => window.__frames.push(...list.getEntries().map(e => e.toJSON())))
+      .observe({ type: "long-animation-frame", buffered: true });
+    // For older builds, adapterKey reads info at adapter resolution and
+    // compilePipelines creates the first module at device resolution.
+    const info = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, "info");
+    Object.defineProperty(GPUAdapter.prototype, "info", { ...info, get() {
+      window.__adapterAt ??= performance.now();
+      return info.get.call(this);
+    } });
+    const module = GPUDevice.prototype.createShaderModule;
+    GPUDevice.prototype.createShaderModule = function (...args) {
+      window.__deviceAt ??= performance.now();
+      return module.apply(this, args);
+    };
+    addEventListener("click", () => window.__clicked ??= performance.now(), true);
+  })()`);
   const until = async (expression, ms) => {
     for (const end = now() + ms; ; await delay(8)) {
       const value = await cdp.evaluate(expression);
@@ -53,6 +74,33 @@ async function measure(cdp, spawned, dir, pressAfter) {
       if (now() > end) throw Error(`Timed out waiting for ${expression.slice(0, 200)}`);
     }
   };
+  const times = {};
+  const step = name => times[name] = now();
+  const settings = await cdp.evaluate(`[localStorage.getItem("studio.performance.tier"), localStorage.getItem("studio.viewport.renderer")]`);
+  assert.deepEqual(settings, [values.tier, values.renderer]);
+  step("settings");
+  await cdp.evaluate(`(() => { window.forge3dTraceViewportFrames = true; const submit = GPUQueue.prototype.submit;
+    GPUQueue.prototype.submit = function (b) { window.__queue = this; return submit.call(this, b); };
+    // Sample the queue at first present. The original gpuDoneMs probe
+    // below measures the tail after the drag and ready signal.
+    const mark = performance.mark.bind(performance);
+    performance.mark = (name, options) => {
+      const entry = mark(name, options);
+      if (name === "forge3d:load:first-present" && window.__queue && !window.__firstFence) {
+        window.__firstFence = window.__queue.onSubmittedWorkDone().then(() => performance.now() - entry.startTime);
+      }
+      return entry;
+    };
+    window.__ready = null; window.__longest = 0; let last = performance.now();
+    const tick = t => { window.__longest = Math.max(window.__longest, t - last); last = t;
+      // The person reads this status. "Starting WebGPU" ends when terrain is presented.
+      if (!window.__ready && document.querySelector('.viewport[data-terrain-ready="true"]') &&
+        /available|compatibility/i.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "")) window.__ready = performance.timeOrigin + performance.now();
+      requestAnimationFrame(tick); }; requestAnimationFrame(tick); })()`);
+  step("trace");
+  const mouse = (type, x, y, buttons) => cdp.send("Input.dispatchMouseEvent", { type, x, y, buttons, button: type === "mouseMoved" && !buttons ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
+  await cdp.send("Page.bringToFront"); // Windows takes the capture from a window in the background.
+  step("front");
   const card = agent(`preset-${values.scene}`);
   // Two animation frames after the card is enabled, the controls are on screen.
   const usable = await until(`(async () => { const menu = ${agent("menu.file")}, card = ${card};
@@ -62,29 +110,23 @@ async function measure(cdp, spawned, dir, pressAfter) {
     const box = card.getBoundingClientRect();
     return { seen, painted: performance.timeOrigin + performance.now(), x: box.x + box.width / 2, y: box.y + box.height / 2,
       origin: performance.timeOrigin }; })()`, 90_000);
+  step("waitReturned");
   row.pageMs = usable.origin - spawned;
   row.controlsMs = usable.painted - spawned;
+  const selected = now();
+  // A hover acknowledgement can wait for the next compositor frame.
+  // Send both events in order without waiting for a round trip.
+  await Promise.all([
+    mouse("mousePressed", usable.x, usable.y, 1).then(() => step("press")),
+    mouse("mouseReleased", usable.x, usable.y, 0).then(() => step("release")),
+  ]);
   // Milliseconds since the page started.
   row.page = await cdp.evaluate(`(() => { const n = performance.getEntriesByType("navigation")[0], r = Math.round;
     return { html: r(n.responseEnd), parsed: r(n.domInteractive), loaded: r(n.loadEventEnd), seen: r(window.__usable - performance.timeOrigin), painted: r(${usable.painted} - performance.timeOrigin),
       paint: performance.getEntriesByType("paint").map(e => [e.name, r(e.startTime)]),
       files: performance.getEntriesByType("resource").map(e => [e.name.split("/").pop().slice(0, 40), r(e.startTime), r(e.responseEnd)]) }; })()`);
-  const settings = await cdp.evaluate(`[localStorage.getItem("studio.performance.tier"), localStorage.getItem("studio.viewport.renderer")]`);
-  assert.deepEqual(settings, [values.tier, values.renderer]);
-  await cdp.evaluate(`(() => { window.forge3dTraceViewportFrames = true; const submit = GPUQueue.prototype.submit;
-    GPUQueue.prototype.submit = function (b) { window.__queue = this; return submit.call(this, b); };
-    window.__ready = null; window.__longest = 0; let last = performance.now();
-    const tick = t => { window.__longest = Math.max(window.__longest, t - last); last = t;
-      // The person reads this status. "Starting WebGPU" ends when terrain is presented.
-      if (!window.__ready && document.querySelector('.viewport[data-terrain-ready="true"]') &&
-        /available|compatibility/i.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "")) window.__ready = performance.timeOrigin + performance.now();
-      requestAnimationFrame(tick); }; requestAnimationFrame(tick); })()`);
-  const mouse = (type, x, y, buttons) => cdp.send("Input.dispatchMouseEvent", { type, x, y, buttons, button: type === "mouseMoved" && !buttons ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
-  await cdp.send("Page.bringToFront"); // Windows takes the capture from a window in the background.
-  await mouse("mouseMoved", usable.x, usable.y, 0);
-  const selected = now();
-  await mouse("mousePressed", usable.x, usable.y, 1);
-  await mouse("mouseReleased", usable.x, usable.y, 0);
+  step("page");
+  row.steps = Object.fromEntries(Object.entries(times).map(([k, t]) => [k, t - usable.painted]));
   const box = await until(`(() => { const b = document.querySelector(".viewport")?.getBoundingClientRect(); return b && b.width > 200 ? { x: b.x, y: b.y, w: b.width, h: b.height } : null; })()`, 90_000);
   const clip = terrainClip({ x: box.x, y: box.y, width: box.w, height: box.h });
   const patch = async () => {
@@ -103,6 +145,10 @@ async function measure(cdp, spawned, dir, pressAfter) {
     }
     if (now() - selected > 90_000) { await writeFile(join(dir, "blank.png"), Buffer.from(view.base64, "base64")); throw Error("No terrain became visible"); }
   }
+  row.selectedEpochMs = selected;
+  row.paintToClickMs = selected - usable.painted;
+  row.paintToEventMs = await cdp.evaluate(`performance.timeOrigin + window.__clicked - ${usable.painted}`);
+  row.lateClick = row.paintToClickMs > 50 || !(row.paintToEventMs <= 50);
   row.visibleMs = view.at - selected;
   row.colours = colours(view);
   if (pressAfter !== undefined) {
@@ -145,6 +191,18 @@ async function measure(cdp, spawned, dir, pressAfter) {
   // ready indication. One that began before it proves nothing.
   row.earlyReadyMs = Math.max(0, lastBlank - selected - row.readyMs);
   row.gpuDoneMs = values.renderer === "compatibility" ? null : await cdp.evaluate(`(async () => { const t = performance.now(); await window.__queue?.onSubmittedWorkDone(); return performance.now() - t; })()`);
+  const offset = usable.origin - selected;
+  const trace = await cdp.evaluate(`({ tasks: __tasks, frames: __frames, adapter: window.__adapterAt, device: window.__deviceAt })`);
+  row.longTasks = trace.tasks.map(([start, duration]) => [Math.round(start + offset), duration]);
+  row.longFrames = trace.frames;
+  const stage = name => row.stages.find(([key]) => key === name)?.[1];
+  row.adapterMs = stage("warmup:adapter") ?? (trace.adapter == null ? null : Math.round(trace.adapter + offset));
+  row.deviceMs = stage("warmup:device") ?? (trace.device == null ? null : Math.round(trace.device + offset));
+  row.firstPresentMs = values.renderer === "compatibility"
+    ? await cdp.evaluate(`(() => { const frame = ${marks("frame:compatibility")}[0];
+        return frame ? Math.round(performance.timeOrigin + frame.startTime - ${selected}) : null; })()`)
+    : stage("load:first-present") ?? null;
+  row.firstFrameGpuDoneMs = await cdp.evaluate("window.__firstFence ?? null");
   row.longestFrameMs = await cdp.evaluate("window.__longest");
   row.status = await cdp.evaluate(`document.querySelector("[data-viewport-backend]")?.textContent?.trim()`);
   assert.ok(row.status.startsWith(`Viewport ${values.renderer === "compatibility" ? "compatibility" : "forge3d-web"}`), row.status);
@@ -160,7 +218,7 @@ const attempt = async (list, name, webview, profile, pressAfter) => {
   try {
     const row = { name, startedUtc, pressAfter, ...await launch(dir, webview, profile, (cdp, spawned) => measure(cdp, spawned, dir, pressAfter)) };
     list.push(row);
-    console.log(`${name} controls ${Math.round(row.controlsMs)} visible ${Math.round(row.visibleMs)} interactive ${Math.round(row.interactiveMs)} response ${Math.round(row.responseMs)} ready ${Math.round(row.readyMs)}`);
+    console.log(`${name} lag ${Math.round(row.paintToClickMs)} event ${Math.round(row.paintToEventMs)}${row.lateClick ? " LATE" : ""} controls ${Math.round(row.controlsMs)} visible ${Math.round(row.visibleMs)} interactive ${Math.round(row.interactiveMs)} response ${Math.round(row.responseMs)} ready ${Math.round(row.readyMs)}`);
   } catch (error) {
     list.push({ name, startedUtc, pressAfter, failed: true });
     result.failures.push({ name, error: String(error.stack ?? error).slice(0, 1500) });
@@ -189,10 +247,10 @@ const copy = async name => {
 const rank = (rows, field, p) => { const sorted = rows.map(row => row[field]).sort((a, b) => a - b); return sorted[Math.ceil(sorted.length * p) - 1]; };
 function summarize(kinds) {
   return Object.fromEntries(kinds.map(kind => {
-    const rows = result[kind].filter(row => !row.failed);
-    const stats = Object.fromEntries(["pageMs", "controlsMs", "visibleMs", "interactiveMs", "responseMs", "earlyReadyMs"].map(field =>
+    const rows = result[kind].filter(row => !row.failed && !row.lateClick);
+    const stats = Object.fromEntries(["paintToClickMs", "pageMs", "controlsMs", "visibleMs", "interactiveMs", "responseMs", "earlyReadyMs"].map(field =>
       [field, rows.length ? { p50: rank(rows, field, .5), p95: rank(rows, field, .95), worst: rank(rows, field, 1) } : null]));
-    return [kind, { attempted: result[kind].length, measured: rows.length, ...stats,
+    return [kind, { attempted: result[kind].length, lateClicks: result[kind].filter(row => row.lateClick).map(row => row.name), measured: rows.length, ...stats,
       passed: rows.length === runs && stats.controlsMs.p95 <= limits[kind].controlsMs && stats.interactiveMs.p95 <= limits[kind].sceneMs && stats.earlyReadyMs.worst === 0 }];
   }));
 }

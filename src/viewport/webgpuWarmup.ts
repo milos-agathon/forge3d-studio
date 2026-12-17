@@ -1,13 +1,6 @@
-// The runtime compiles its 32 pipelines on the GPU process's main thread, one
-// after another. On a cold shader cache that holds the first picture back for
-// about 8 s. This compiles the same pipelines in parallel on a device prepared
-// in advance, and the runtime then receives that device.
-//
-// The four scatter pipelines draw scene objects, such as the sun's gizmo, and
-// take about 3.7 s each on a cold cache (P01). The device is handed over once
-// the other 28 are ready; the viewport installs objects when the scatter
-// pipelines finish (pendingObjectPipelines), so the runtime never compiles
-// them itself on the GPU process's main thread.
+// Precompile the runtime's fixed pipelines on one device. The viewport can
+// adopt it when terrain is ready, while scatter and pick work continues on
+// separate lanes. Keep both lane limits low to bound GPU process memory.
 //
 // `webgpuPipelines.json` records what the vendored runtime asks for. It never
 // changes what is drawn: the runtime still makes its own requests. An
@@ -50,7 +43,7 @@ const compileLimitMs = 20_000;
 export const deferredLimitMs = 30_000;
 // Each object pipeline compiles on its own lane (P01). The pick pipelines follow on the same lanes.
 const objectLanes = 4;
-// The other 28 pipelines share four lanes.
+// The terrain group shares four lanes.
 const terrainLanes = 4;
 let manifest: Promise<PipelineManifest | undefined> | undefined;
 let prepared: Prepared | undefined;
@@ -112,7 +105,7 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   const renders = recorded.render.map((entry, i) => ({ entry, pick: picked.has(`render:${i}`) }));
   const computes = recorded.compute.map((entry, i) => ({ entry, pick: picked.has(`compute:${i}`) }));
   // The object pipelines start at once on lanes of their own, so at most eight
-  // compiles run together. Compiling all 32 at once needed 175 MB more in the
+  // compiles run together. Compiling all pipelines at once needed 175 MB more in the
   // GPU process; the P01 runs record the process memory of this schedule.
   // The pick pipelines queue behind them, so they never delay the objects.
   const deferred = [
@@ -152,10 +145,21 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   };
   const objects = settle(deferred.slice(0, objectCount), "object");
   const picks = settle(deferred, "pick");
-  const terrain = run([
-    ...renders.filter(({ entry, pick }) => !pick && !objectPipeline(entry)).map(({ entry }) => render(entry)),
-    ...computes.filter(({ pick }) => !pick).map(({ entry }) => computed(entry)),
-  ], terrainLanes).then(async () => {
+  // Cold P01 traces: postfx ~550 ms, terrain variants ~400 ms, expand
+  // and highlight ~90 ms. Schedule by cost, preserving ties in record order.
+  const priority = ({ label }: Recorded) => {
+    switch (label) {
+      case "postfx:compute": return 3;
+      case "forge3d-web-terrain-pipeline": return 2;
+      case "expand": case "fs_highlight": return 1;
+      default: return 0;
+    }
+  };
+  const jobs = [
+    ...renders.filter(({ entry, pick }) => !pick && !objectPipeline(entry)).map(({ entry }) => ({ entry, job: render(entry) })),
+    ...computes.filter(({ pick }) => !pick).map(({ entry }) => ({ entry, job: computed(entry) })),
+  ].sort((a, b) => priority(b.entry) - priority(a.entry));
+  const terrain = run(jobs.map(({ job }) => job), terrainLanes).then(async () => {
     const error = await invalid;
     if (error) throw Error(error.message);
     return pipelines;
@@ -196,14 +200,19 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
   const prepare = async () => {
     performance.mark("forge3d:warmup:start");
     try {
-      const recorded = await (manifest ??= load());
-      if (abandoned) return undefined;
-      const found = await navigator.gpu.requestAdapter({ powerPreference: power });
+      const [recorded, found] = await Promise.all([
+        manifest ??= load(),
+        navigator.gpu.requestAdapter({ powerPreference: power }).then(value => {
+          performance.mark("forge3d:warmup:adapter");
+          return value;
+        }),
+      ]);
       if (abandoned) return undefined;
       if (!recorded || !found) throw Error("No pipeline record or adapter");
       named(adapterKey(found));
       const created = device = await found.requestDevice(recorded.device);
       if (abandoned) { created.destroy(); return undefined; }
+      performance.mark("forge3d:warmup:device");
       let lost = false;
       void created.lost.then(() => {
         lost = true;

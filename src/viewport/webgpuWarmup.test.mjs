@@ -49,6 +49,7 @@ test("the record belongs to the vendored runtime", () => {
   const { dependencies } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
   const tarball = readFileSync(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
   assert.equal(recorded.runtime, createHash("sha256").update(tarball).digest("hex"));
+  for (const { code, label } of recorded.modules) assert.ok(!code.includes("\r"), label);
   assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [28, 13, 7]);
 });
 
@@ -317,4 +318,49 @@ test("a runtime that fails after taking the prepared device lets the warm-up sta
   warm.keepDeviceReady("low-power", load);
   await settle();
   assert.equal(log.filter(x => x === "device:warm").length, 2);
+});
+
+test("the adapter starts while the pipeline manifest is still in flight", async () => {
+  const started = [];
+  const adapter = navigator.gpu.requestAdapter;
+  navigator.gpu.requestAdapter = new Proxy(adapter, {
+    apply(target, receiver, args) {
+      started.push("adapter");
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+  const manifest = Promise.withResolvers();
+  warm.keepDeviceReady("low-power", () => { started.push("manifest"); return manifest.promise; });
+  try {
+    assert.deepEqual(started.sort(), ["adapter", "manifest"]);
+    assert.deepEqual(log, []);
+  } finally {
+    manifest.resolve(recorded);
+    await settle();
+    warm.dropPreparedDevice();
+  }
+});
+
+test("postfx and expensive terrain variants lead the four terrain lanes", async () => {
+  const device = new FakeDevice({ name: "warm" });
+  const order = [];
+  const gate = Promise.withResolvers();
+  device.createComputePipelineAsync = device.createRenderPipelineAsync = async entry => {
+    if (entry.label !== "scatter-pipeline") {
+      order.push(entry.label);
+      await gate.promise;
+    }
+    return entry;
+  };
+  const jobs = warm.compilePipelines(device, { ...recorded, render: recorded.render.slice(0, 21), picks: [] });
+  try {
+    await Promise.resolve();
+    assert.deepEqual(order, ["postfx:compute", ...Array(3).fill("forge3d-web-terrain-pipeline")]);
+  } finally {
+    gate.resolve();
+    await jobs.terrain;
+    jobs.stop();
+  }
+  assert.equal(order[4], "forge3d-web-terrain-pipeline");
+  assert.equal(order.length, terrainCount);
 });

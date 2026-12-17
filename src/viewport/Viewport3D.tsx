@@ -1592,6 +1592,9 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         },
         queryTerrain: (x: number, z: number) => terrainViewport.queryTerrain(viewport.current, x, z) }) });
     }
+    // WebView2 can withhold animation frames while the adapter initializes.
+    // Start the runtime import and terrain requests on mount in that case.
+    if (!document.hidden && terrainViewport.backend(view()).backend === "forge3d-web") drawFrame();
     scheduleFrame();
     return () => {
       health.dispose();
