@@ -190,15 +190,16 @@ class PendingMarker extends Error {
 // The timer belongs to the waiter. A retired owner never depends on a
 // browser compilation promise settling before it can finish teardown.
 function waitForPreparation(ready: Promise<void>, current: () => boolean, end: number, renew = false) {
+  const deadline = renew ? end + 2 * deferredLimitMs : end;
   return new Promise<void>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout>;
     const poll = () => {
       if (!current()) return reject(new DOMException("Retired pipeline request", "AbortError"));
       const now = performance.now();
       if (now >= end) {
-        if (!renew) return reject(new Error("Object pipeline preparation timed out"));
+        if (now >= deadline) return reject(new Error("Object pipeline preparation timed out"));
         // Display waits renew without retaining another listener on a stuck job.
-        end = now + deferredLimitMs;
+        end = Math.min(deadline, now + deferredLimitMs);
       }
       timer = setTimeout(poll, Math.min(100, end - now));
     };
@@ -413,10 +414,6 @@ export class ViewportReadback {
   }
 
   warmMarkers(module: WebModule, submitted: SubmittedFrame, lights: LightCollection, current: () => boolean) {
-    const failed = (error: unknown) => {
-      console.warn("Marker preparation failed", error);
-      this.invalidateUploads();
-    };
     try {
       if (!current() || this.idle || !submitted.scene.drawn.length) return;
       const web = this.#web;
@@ -428,12 +425,13 @@ export class ViewportReadback {
       web.setLighting(dark.snapshot());
       web.setMaterials(mask.materials);
       web.setScatterBatches(mask.batches);
-      void web.prepareObjectPipelines().ready.catch(error => { if (current()) failed(error); });
+      void web.prepareObjectPipelines().ready.catch(error => { if (current()) console.warn("Marker preparation failed", error); });
       web.setLighting(original);
       web.setMaterials(submitted.scene.materials);
       web.setScatterBatches(submitted.scene.batches);
     } catch (error) {
-      failed(error);
+      console.warn("Marker preparation failed", error);
+      this.invalidateUploads();
     }
   }
 
@@ -560,7 +558,6 @@ export class ForgeTerrainViewport {
   private firstTerrain?: TerrainFence;
   private terrainWait?: { owner: ViewportReadback; revision: string; generation: number };
   private warmedMarkers?: string;
-  private preparationError?: { revision: string; message: string };
   // Objects inside the view frustum on the last traced frame (P02 rebuild census).
   private inFrustum?: Set<string>;
   private lastEye?: THREE.Vector3Tuple;
@@ -712,7 +709,7 @@ export class ForgeTerrainViewport {
     // An outgoing runtime's objects-ready callback must not redraw its replacement.
     this.firstTerrain = undefined;
     this.awaitedObjectPipelines = this.objectsInstalled = undefined;
-    this.preparing = this.terrainWait = this.warmedMarkers = this.preparationError = undefined;
+    this.preparing = this.terrainWait = this.warmedMarkers = undefined;
     this.surfaceRetries = 0;
     if (readback) readback.overlay = readback.map = readback.grid = undefined;
     // A thrown JS GPU call can leave a borrowed WASM object that rejects
@@ -1585,23 +1582,13 @@ export class ForgeTerrainViewport {
 
   private terrainSubmitted() { this.firstTerrain?.start?.(); }
 
-  private preparationFailed(revision: string, error: unknown) {
-    const message = "Viewport forge3d-web · Object preparation failed · " + viewportErrorReason(error);
-    this.preparationError = { revision, message };
-    this.report(message);
-  }
-
   // The terrain-only MSAA resolve uses a cached blitter too. Its completion
   // must wake the viewport independently of the much slower object shaders.
-  private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime) {
+  private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime, view: View) {
     const { pending, failed, ready, generation } = web.prepareObjectPipelines();
     if (!pending && !failed) {
       this.terrainWait = undefined;
       return true;
-    }
-    if (failed && this.preparationError?.revision === revision) {
-      void ready.catch(() => {});
-      return false;
     }
     const last = this.terrainWait;
     if (last?.owner === owner && last.revision === revision && last.generation === generation) {
@@ -1611,7 +1598,7 @@ export class ForgeTerrainViewport {
     const request = this.terrainWait = { owner, revision, generation };
     const current = () => this.terrainWait === request && this.owns(owner);
     void waitForPreparation(ready, current, performance.now() + deferredLimitMs, true)
-      .catch(error => { if (current()) this.preparationFailed(revision, error); })
+      .catch(error => { if (current()) this.rejectDisplay(view, error); })
       .then(() => {
         if (!current()) return;
         this.terrainWait = undefined;
@@ -1620,14 +1607,14 @@ export class ForgeTerrainViewport {
     return false;
   }
 
-  private holdObjects(owner: ViewportReadback, revision: string, preparation: ReturnType<Forge3DRuntime["prepareObjectPipelines"]>) {
+  private holdObjects(owner: ViewportReadback, revision: string, preparation: ReturnType<Forge3DRuntime["prepareObjectPipelines"]>, view: View) {
     const { generation, ready } = preparation;
     const request = { owner, revision, generation, ready };
     this.preparing = request;
     const current = () => this.preparing === request && this.preparing.generation === generation &&
       this.preparing.revision === revision && this.owns(owner);
     const barrier = waitForPreparation(ready, current, performance.now() + deferredLimitMs, true)
-      .catch(error => { if (current()) this.preparationFailed(revision, error); });
+      .catch(error => { if (current()) this.rejectDisplay(view, error); });
     this.redrawWhenObjectsReady(owner, barrier, current);
     return barrier;
   }
@@ -1897,9 +1884,8 @@ export class ForgeTerrainViewport {
       if (this.preparing && (this.preparing.revision !== revision || this.preparing.owner !== owner)) {
         this.preparing = undefined;
       }
-      if (this.preparationError?.revision !== revision) this.preparationError = undefined;
       if (this.preparing) objectPipelines = this.awaitedObjectPipelines;
-      const displayed = objectPipelines || this.preparationError ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
+      const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       const stage = (list: ViewportObject[]) => this.submitObjects(web, list, imports, transform, view, frameCamera, sun.direction);
       const compactMap = !!this.mapScratch;
       const stagedObjects = stage(displayed);
@@ -1909,14 +1895,14 @@ export class ForgeTerrainViewport {
       if (displayed.length) {
         const preparation = web.prepareObjectPipelines();
         if (preparation.failed || preparation.pending) {
-          objectPipelines = this.holdObjects(owner, revision, preparation);
+          objectPipelines = this.holdObjects(owner, revision, preparation, view);
           stage([])?.commit();
         }
       }
-      const objectsHeld = !!objectPipelines || !!this.preparationError;
-      if (objectsHeld) status = (this.preparationError?.message ?? "Viewport forge3d-web · Preparing objects") + adjustment;
+      const objectsHeld = !!objectPipelines;
+      if (objectsHeld) status = "Viewport forge3d-web · Preparing objects" + adjustment;
       if (this.objects!.batches.length) this.terrainWait = undefined;
-      else if (!this.terrainReady(owner, revision, web)) {
+      else if (!this.terrainReady(owner, revision, web, view)) {
         if (!this.submitted && !this.recovery) this.report(objectsHeld ? status : "Viewport forge3d-web · Preparing terrain");
         return { submitted: false };
       }

@@ -1,21 +1,21 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "9717fcc2539008e8842606eed8880d51b7466c83",
-  "tree": "16a4d2f56bb221180f9219f0683bebac211212f0",
-  "package": "forge3d-web-9717fcc2-p2async-studio.tgz",
+  "commit": "63d10456a3865f712e191223b4dec13e5f3e34a5",
+  "tree": "bd070be0a7206691307a46f7ee2162f84a6036bc",
+  "package": "forge3d-web-63d10456-p2async-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
     "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
     "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "77f708d404f0737e49cdca12b0b8c4dd71bd85a3f428ebbe7e95930bd582b97e",
-  "integrity": "sha512-pHJ3siO/0x9v/XtIKQ1f6PF7iPw2iUrmvZnDZbCh2ltCp+NLustN3G2un3wH+5l3KNj8vjMKe16op5VJpH6S2A==",
+  "sha256": "1f86e224849cca5bac9a551e089a786942ad6eb188e4c49e2d6fdc8b682cf841",
+  "integrity": "sha512-2DwFMUyGHvVEB5iXsI9SoCrez0n92CjBrLKEtpoUy448ke7xUN75TW6nhAtiY5OLU25CroqDnx5hbOd/oAv4qA==",
   "artifacts": {
-    "dist/index.js": "a790f7bc18b53b73d7099a9b2f76fc5291609a6baf9cea7d80f6e383f5857410",
+    "dist/index.js": "86490614aa6f93d938d2184f154035f1ed2e342be7c74c19822dc30fe6aee312",
     "dist/forge3d_web.js": "0395a28bad3630d6bd50cd04d800fdc9b4ca05bbfbceb4383eeeb5fff0dac9f5",
-    "dist/forge3d_web_bg.wasm": "72d60eaa66b4074c34ff863808e28dd6fc2de3451bcd1de882fa42809ada913e",
-    "types/index.d.ts": "d1dbcdabf6a6562d0041ec9922b50acd2658edad873a600aec4fe9f48c76700e",
+    "dist/forge3d_web_bg.wasm": "19c1a0c94d9929f9a3f47b875ade856c2bcc00a5d46fea2a9c7100c889c3fb70",
+    "types/index.d.ts": "cae33adf892549dc7ff8f736655d131c2d25cd24f9c1fd91f71719f41c3a6daf",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
   },

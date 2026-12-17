@@ -45,12 +45,18 @@ beforeEach(async () => {
   warm = await import(`./webgpuWarmup.ts?${next++}`);
 });
 
+test("every recorded shader module is used by a pipeline", () => {
+  const stages = [...recorded.render.flatMap(p => [p.vertex, p.fragment]), ...recorded.compute.map(p => p.compute)];
+  const used = new Set(stages.map(stage => stage?.module?.$ref));
+  recorded.modules.forEach(({ label }, i) => assert.ok(used.has(`modules:${i}`), `${i} ${label}`));
+});
+
 test("the record belongs to the vendored runtime", () => {
   const { dependencies } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
   const tarball = readFileSync(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
   assert.equal(recorded.runtime, createHash("sha256").update(tarball).digest("hex"));
   for (const { code, label } of recorded.modules) assert.ok(!code.includes("\r"), label);
-  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [28, 13, 7]);
+  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [29, 13, 7]);
 });
 
 test("a runtime receives the prepared device once", async () => {
@@ -352,7 +358,7 @@ test("postfx and expensive terrain variants lead the four terrain lanes", async 
     }
     return entry;
   };
-  const jobs = warm.compilePipelines(device, { ...recorded, render: recorded.render.slice(0, 21), picks: [] });
+  const jobs = warm.compilePipelines(device, { ...recorded, render: recorded.render.filter((_, i) => !recorded.picks.includes(`render:${i}`)), picks: [] });
   try {
     await Promise.resolve();
     assert.deepEqual(order, ["postfx:compute", ...Array(3).fill("forge3d-web-terrain-pipeline")]);
@@ -362,6 +368,7 @@ test("postfx and expensive terrain variants lead the four terrain lanes", async 
     jobs.stop();
   }
   assert.equal(order[4], "forge3d-web-terrain-pipeline");
+  assert.ok(order.includes("wgpu::util::TextureBlitter::pipeline"));
   assert.equal(order.length, terrainCount);
 });
 

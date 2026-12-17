@@ -354,56 +354,88 @@ for (const failure of ["none", "prepare", "restore", "async"]) {
       prepareObjectPipelines() {
         prepared++;
         if (failure === "prepare") throw Error("prepare");
-        return { ready: failure === "async" ? Promise.reject(Error("compile")) : Promise.resolve() };
+        return { pending: 0, ready: failure === "async" && prepared === 1 ? Promise.reject(Error("compile")) : Promise.resolve() };
       },
     };
-    const owner = new ViewportReadback(runtime, null, () => invalidated++, () => presents++, () => vectors++);
+    const { viewport } = submitted();
+    const displayed = viewport.submitted;
+    const owner = new ViewportReadback(runtime, null, () => {
+      invalidated++;
+      viewport.hide();
+    }, () => presents++, () => vectors++, { lost: new Promise(() => {}) });
+    viewport.readback = displayed.owner = owner;
+    const pick = Promise.withResolvers();
+    runtime.readRgba = () => pick.promise;
     owner.warmMarkers(module, { scene }, { snapshot: () => "light" }, () => true);
+    if (failure === "async") {
+      const current = () => viewport.submissionCurrent(displayed);
+      const pending = owner.readObjectMask(module, "mesh", { scene: { ...scene, drawn: [] } }, "light", {}, current);
+      const result = pending.catch(error => error);
+      await flush();
+      pick.resolve(Uint8Array.of(255, 0, 0, 255));
+      assert.ok(!viewport.canvas.hidden);
+      assert.deepEqual(await result, Uint8Array.of(255));
+      assert.ok(current());
+    }
     await flush();
-    assert.equal(prepared, 1);
+    assert.ok(prepared >= 1);
     assert.equal(vectors, 0);
     assert.equal(presents, 0);
-    assert.equal(invalidated > 0, failure !== "none");
+    assert.equal(invalidated > 0, failure === "prepare" || failure === "restore");
     assert.equal(warn.mock.callCount() > 0, failure !== "none");
     if (failure === "none") assert.equal(batches, scene.batches);
   });
 }
 
 for (const kind of ["objects", "terrain"]) {
-  test(kind + " renews bounded waits past two deadlines until ready", async t => {
-    const h = redraw(t), job = Promise.withResolvers();
+  function wait(h, job, view) {
+    h.viewport.onStatus = () => {};
+    const packet = { generation: 1, pending: 1, ready: job.promise };
+    if (kind === "terrain") h.viewport.terrainReady(h.owner, "scene", { prepareObjectPipelines: () => packet }, view);
+    else h.viewport.holdObjects(h.owner, "scene", packet, view);
+  }
+
+  test(kind + " renews twice and falls back at the total deadline", async t => {
+    const h = redraw(t), job = Promise.withResolvers(), view = {};
     let now = 0;
     t.mock.method(performance, "now", () => now);
-    const packet = { generation: 1, pending: 1, ready: job.promise };
-    if (kind === "terrain") h.viewport.terrainReady(h.owner, "scene", { prepareObjectPipelines: () => packet });
-    else h.viewport.holdObjects(h.owner, "scene", packet);
+    const fallback = t.mock.method(h.viewport, "rejectDisplay", () => h.viewport.release());
+    wait(h, job, view);
     for (let i = 0; i < 2; ++i) {
       now += deferredLimitMs;
       t.mock.timers.tick(deferredLimitMs);
       await flush();
       await h.yieldFrame();
-      assert.equal(h.viewport.preparationError, undefined);
+      assert.equal(fallback.mock.callCount(), 0);
       assert.ok(kind === "terrain" ? h.viewport.terrainWait : h.viewport.preparing);
       assert.deepEqual(h.invalidations, []);
     }
+    now += deferredLimitMs;
+    t.mock.timers.tick(deferredLimitMs);
+    await flush();
+    assert.equal(fallback.mock.callCount(), 1);
+    const [target, error] = fallback.mock.calls[0].arguments;
+    assert.equal(target, view);
+    assert.match(error.message, /timed out/);
     job.resolve();
     await flush();
     await h.yieldFrame();
-    assert.deepEqual(h.invalidations, [h.owner]);
+    assert.deepEqual(h.invalidations, []);
+  });
+
+  test(kind + " falls back on a rejected compile", async t => {
+    const h = redraw(t), job = Promise.withResolvers(), view = {};
+    const fallback = t.mock.method(h.viewport, "rejectDisplay", () => h.viewport.release());
+    wait(h, job, view);
+    const error = Error("bad shader");
+    job.reject(error);
+    await flush();
+    await h.yieldFrame();
+    assert.equal(fallback.mock.callCount(), 1);
+    assert.deepEqual(fallback.mock.calls[0].arguments, [view, error]);
+    assert.deepEqual(h.invalidations, []);
   });
 }
-
-test("a rejected compile reports status and keeps the owner alive", async t => {
-  const h = redraw(t);
-  const statuses = [];
-  h.viewport.onStatus = value => statuses.push(value);
-  h.viewport.holdObjects(h.owner, "scene", { generation: 1, ready: Promise.reject(Error("bad shader")) });
-  await flush();
-  await h.yieldFrame();
-  assert.match(statuses.at(-1) ?? "", /bad shader/);
-  assert.equal(h.viewport.readback, h.owner);
-  assert.equal(h.viewport.preparationError.revision, "scene");
-});
 
 test("preview failure with no upload bypasses the first terrain fence in draw", t => {
   const h = redraw(t), v = h.viewport;
@@ -439,6 +471,7 @@ test("owner retirement cancels renewed display waits even if ready never settles
   t.mock.timers.tick(100);
   await wait;
   await flush();
-  assert.equal(h.viewport.preparationError, undefined);
+  assert.equal(h.viewport.terrainWait, undefined);
+  assert.equal(h.viewport.preparing, undefined);
   assert.deepEqual(h.invalidations, []);
 });

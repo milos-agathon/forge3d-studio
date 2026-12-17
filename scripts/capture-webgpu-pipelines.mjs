@@ -1,4 +1,4 @@
-import { refreshSources as refreshModules } from "./p02/refresh-sources.mjs";
+import { refreshSources as refreshModules, refreshTerrainResolve } from "./p02/refresh-sources.mjs";
 // Rebuilds src/viewport/webgpuPipelines.json after a forge3d-web update.
 // Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder> [--refresh-sources]
 // Use --refresh-sources when only the embedded WGSL line endings changed.
@@ -34,7 +34,8 @@ function record() {
     return copy;
   };
   for (const [name, kind] of Object.entries({ createShaderModule: "modules", createBindGroupLayout: "groups",
-    createPipelineLayout: "layouts", createRenderPipeline: "render", createComputePipeline: "compute" })) {
+    createPipelineLayout: "layouts", createRenderPipeline: "render", createRenderPipelineAsync: "render",
+    createComputePipeline: "compute" })) {
     const original = GPUDevice.prototype[name];
     GPUDevice.prototype[name] = function (descriptor) {
       const result = original.call(this, descriptor), entry = plain(descriptor);
@@ -106,7 +107,9 @@ try {
     const previous = JSON.parse(await readFile(new URL("src/viewport/webgpuPipelines.json", root), "utf8"));
     await writeFile(join(out, "captured-modules.json"), JSON.stringify(found.modules, null, 2));
     const updated = refreshModules(previous, found);
-    console.log("Refreshed shader sources", updated);
+    await writeFile(join(out, "captured-pipelines.json"), JSON.stringify(found, null, 2));
+    refreshTerrainResolve(previous, found);
+    console.log("Refreshed shader sources", updated, "and terrain resolve");
     Object.assign(fields, previous, { runtime: fields.runtime });
   }
   const lines = Object.entries(fields).map(([key, value]) => `${JSON.stringify(key)}: ${Array.isArray(value)
