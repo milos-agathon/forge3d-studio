@@ -119,6 +119,8 @@ interface SubmittedFrame {
   masks: Map<string, Promise<Uint8Array>>;
   pixelDepths?: Map<string, Promise<number>>;
   visibleIds: string[];
+  /** Objects waiting for their pipelines are left out of this frame (P01). */
+  objectsHeld?: boolean;
   projectId: string | null;
   projectGeneration: number;
   width: number;
@@ -541,7 +543,8 @@ export class ForgeTerrainViewport {
 
   fitBounds() {
     const frame = this.submitted;
-    if (!frame || !this.submissionCurrent(frame) ||
+    // A frame without its held-back objects would fit the terrain alone: wait for them.
+    if (!frame || !this.submissionCurrent(frame) || frame.objectsHeld ||
         (!frame.terrain && frame.source.objects.some(o => o.visible && o.kind.type === "terrain"))) return;
     const bounds = frame.terrain ? terrainBounds(frame.terrain) : new THREE.Box3();
     for (const [id, record] of frame.scene.records) {
@@ -1804,7 +1807,7 @@ export class ForgeTerrainViewport {
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
-        ground, terrain: presentedTerrain, grid, backdrop };
+        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld: !!objectPipelines };
       this.canvas.hidden = false;
       this.uploadsCurrent = true;
       this.incompleteSurface = false;
