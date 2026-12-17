@@ -32,8 +32,8 @@ const runtime = (descriptor = recorded.device, described = adapterInfo) => async
 const load = async () => recorded;
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 const total = recorded.render.length + recorded.compute.length;
-// The terrain waits for every pipeline except the four object pipelines and the pick and material pipelines.
-const terrainCount = total - 4 - recorded.picks.length - recorded.materials.length;
+// The terrain waits for every pipeline except the four object pipelines and the pick pipelines.
+const terrainCount = total - 4 - recorded.picks.length;
 const compiled = () => log.filter(x => x === "render" || x === "compute").length;
 
 beforeEach(async () => {
@@ -49,14 +49,14 @@ test("the record belongs to the vendored runtime", () => {
   const { dependencies } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
   const tarball = readFileSync(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
   assert.equal(recorded.runtime, createHash("sha256").update(tarball).digest("hex"));
-  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length, recorded.materials.length], [33, 13, 7, 5]);
+  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [28, 13, 7]);
 });
 
 test("a runtime receives the prepared device once", async () => {
   warm.keepDeviceReady("low-power", load);
   const first = await warm.withPreparedDevice("low-power", runtime());
   assert.equal(first.from, "warm");
-  await warm.pendingMaterialPipelines(first);
+  await warm.pendingPickPipelines(first);
   assert.equal(compiled(), total);
   assert.equal(GPUAdapter.prototype.requestDevice, native);
   assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "runtime");
@@ -168,7 +168,7 @@ test("the device is handed over before the object pipelines finish", async () =>
     assert.ok(pending instanceof Promise);
     release();
     await pending;
-    await warm.pendingMaterialPipelines(device);
+    await warm.pendingPickPipelines(device);
     assert.equal(compiled(), total);
     assert.equal(warm.pendingObjectPipelines(device), undefined);
   } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
@@ -197,7 +197,7 @@ test("a device that wasn't prepared has no pending object pipelines", async () =
 
 // One unique non-object pipeline stands in for a recorded pick pipeline.
 const pickIndex = recorded.render.findIndex(entry => entry.label === "fs_surface");
-const withPicks = async () => ({ ...recorded, picks: [`render:${pickIndex}`], materials: [] });
+const withPicks = async () => ({ ...recorded, picks: [`render:${pickIndex}`] });
 
 test("pick pipelines hold neither the device nor the objects", async () => {
   let release;
@@ -218,7 +218,6 @@ test("pick pipelines hold neither the device nor the objects", async () => {
     release();
     await picks;
     assert.equal(warm.pendingPickPipelines(device), undefined);
-    await warm.pendingMaterialPipelines(device);
     assert.equal(compiled(), total);
   } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
 });
@@ -251,34 +250,5 @@ test("a failed pick pipeline settles, and the runtime compiles it itself", async
     await warm.pendingPickPipelines(device);
     assert.equal(warm.pendingPickPipelines(device), undefined);
     assert.equal(warm.pendingObjectPipelines(device), undefined);
-  } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
-});
-
-// Two unique pipelines stand in for a pick and a material pipeline.
-const materialIndex = recorded.render.findIndex(entry => entry.label === "fs_aov");
-const withMaterials = async () => ({ ...recorded, picks: [`render:${pickIndex}`], materials: [`render:${materialIndex}`] });
-
-test("material pipelines start after the pick pipelines and hold only themselves", async () => {
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  const started = [], original = compileRender;
-  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
-    started.push(entry.label);
-    if (entry.label === "fs_aov") await held;
-    return original.call(this, entry);
-  };
-  try {
-    warm.keepDeviceReady("low-power", withMaterials);
-    const device = await warm.withPreparedDevice("low-power", runtime());
-    assert.equal(device.from, "warm");
-    await warm.pendingPickPipelines(device);
-    assert.equal(warm.pendingObjectPipelines(device), undefined);
-    const materials = warm.pendingMaterialPipelines(device);
-    assert.ok(materials instanceof Promise);
-    assert.ok(started.indexOf("fs_aov") > started.indexOf("fs_surface"));
-    release();
-    await materials;
-    assert.equal(warm.pendingMaterialPipelines(device), undefined);
-    assert.equal(compiled(), total);
   } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
 });

@@ -7,7 +7,7 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { dropPreparedDevice, pendingMaterialPipelines, pendingObjectPipelines, pendingPickPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
+import { dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
 import { buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
@@ -133,7 +133,6 @@ interface SubmittedFrame {
 const emptyTransform = { translation: [0, 0, 0] as [number, number, number], scale: 1 };
 const selectionWarningPrefix = "Selection outline unavailable · ";
 const skippedFrame = Symbol("WebGPU skipped a frame");
-const importedModel = (object: ViewportFrame["objects"][number]) => object.kind.type === "mesh" && object.kind.source.type === "gltf";
 const maxSurfaceRetries = 3;
 
 function samePlacement(transform: TerrainTransform, object: ViewportObject) {
@@ -1574,29 +1573,23 @@ export class ForgeTerrainViewport {
       // A warm-up device may still be compiling the scatter pipelines that draw
       // objects (P01). The terrain is shown without them until they finish, so
       // the runtime never compiles them on the GPU process's main thread.
-      const gpuDevice = this.canvas.getContext("webgpu")?.getConfiguration()?.device;
-      const objectPipelines = objects.length ? pendingObjectPipelines(gpuDevice) : undefined;
-      // Imported glTF materials (P02), such as alpha-blended and transmissive
-      // ones, wait the same way for their own pipelines.
-      const materialPipelines = !objectPipelines && objects.some(importedModel)
-        ? pendingMaterialPipelines(gpuDevice) : undefined;
-      const heldPipelines = objectPipelines ?? materialPipelines;
-      if (heldPipelines && this.awaitedObjectPipelines !== heldPipelines) {
-        this.awaitedObjectPipelines = heldPipelines;
-        void heldPipelines.then(async () => {
-          if (this.awaitedObjectPipelines !== heldPipelines) return;
+      const objectPipelines = objects.length
+        ? pendingObjectPipelines(this.canvas.getContext("webgpu")?.getConfiguration()?.device) : undefined;
+      if (objectPipelines && this.awaitedObjectPipelines !== objectPipelines) {
+        this.awaitedObjectPipelines = objectPipelines;
+        void objectPipelines.then(async () => {
+          if (this.awaitedObjectPipelines !== objectPipelines) return;
           // A pick may have waited for these pipelines (readObjectMask, readPixelDepth).
           // Let it resolve and commit on the displayed frame before the redraw retires it.
           for (let idle = this.readback?.idle; idle; idle = this.readback?.idle) await idle;
           await new Promise(resolve => setTimeout(resolve, 0));
-          if (this.awaitedObjectPipelines !== heldPipelines) return;
+          if (this.awaitedObjectPipelines !== objectPipelines) return;
           this.awaitedObjectPipelines = undefined;
           this.invalidate();
         });
       }
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
-        : rampRequest && !ramp ? "Preparing elevation ramp" : objectPipelines ? "Preparing objects"
-        : materialPipelines ? "Preparing materials" : undefined;
+        : rampRequest && !ramp ? "Preparing elevation ramp" : objectPipelines ? "Preparing objects" : undefined;
       const waiting = object && !terrain ? "Loading terrain"
         : skyIntensity && !ibl?.snapshot ? (hdri ? "Preparing HDRI lighting" : "Preparing studio sky") : undefined;
       const ready = terrain?.admission
@@ -1706,7 +1699,7 @@ export class ForgeTerrainViewport {
         : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
       const { ready: imports, error: importError } = this.prepareImports(view, objects);
       // Objects stay out of the batches, picking and the visible list until their pipelines are ready.
-      const displayed = objectPipelines ? [] : objects.filter(object => !importedModel(object) || (!materialPipelines && imports.has(object.id)));
+      const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       const stagedObjects = this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
       if (!presentStaged([stagedTerrain, stagedObjects],
         () => this.setSunShadows(web, frameCamera, settings, transform.scale, presentedTerrain))) return { submitted: false };
@@ -1814,7 +1807,7 @@ export class ForgeTerrainViewport {
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
-        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld: !!heldPipelines };
+        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld: !!objectPipelines };
       this.canvas.hidden = false;
       this.uploadsCurrent = true;
       this.incompleteSurface = false;

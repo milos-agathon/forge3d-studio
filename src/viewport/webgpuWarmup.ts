@@ -26,8 +26,6 @@ export interface PipelineManifest {
   compute: Recorded[];
   /** Pipelines first used by picks, such as `render:19` (P02). They compile after the object pipelines. */
   picks?: string[];
-  /** Pipelines first used by imported glTF materials (P02). They compile after the pick pipelines. */
-  materials?: string[];
 }
 
 /** One prepared device. `ready` settles to undefined when it can't be used. */
@@ -45,12 +43,10 @@ const pipelinesOf = new WeakMap<GPUDevice, unknown[]>();
 const objectCompiles = new WeakMap<GPUDevice, Promise<void>>();
 // Object and pick pipelines still compiling on a handed-over device.
 const pickCompiles = new WeakMap<GPUDevice, Promise<void>>();
-// Object, pick and material pipelines still compiling on a handed-over device.
-const materialCompiles = new WeakMap<GPUDevice, Promise<void>>();
 /** Pipelines that only scene objects use. They can finish after the terrain is shown. */
 const objectPipeline = (entry: { label?: string }) => entry.label === "scatter-pipeline";
 const compileLimitMs = 20_000;
-// Each object pipeline compiles on its own lane (P01). The pick and material pipelines follow on the same lanes.
+// Each object pipeline compiles on its own lane (P01). The pick pipelines follow on the same lanes.
 const objectLanes = 4;
 // The other 28 pipelines share four lanes.
 const terrainLanes = 4;
@@ -77,10 +73,10 @@ async function loadManifest(): Promise<PipelineManifest | undefined> {
 
 /**
  * Builds every recorded pipeline on `device`. `terrain` settles when every
- * pipeline except the object, pick and material pipelines is ready, and
- * rejects if one doesn't validate. `objects` settles once the object
- * pipelines finish or fail, `picks` once the pick pipelines also have, and
- * `materials` once every pipeline has. The runtime compiles any that failed itself.
+ * pipeline except the object and pick pipelines is ready, and rejects if one
+ * doesn't validate. `objects` settles once the object pipelines finish or
+ * fail, and `picks` once the pick pipelines also have. The runtime compiles
+ * any that failed itself.
  */
 export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) {
   const made = new Map<string, unknown>();
@@ -108,24 +104,19 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   const run = (jobs: Job[], lanes: number) => Promise.all(Array.from({ length: Math.min(lanes, jobs.length) }, async () => {
     for (let job; (job = jobs.shift());) await compile(job);
   }));
-  const picked = new Set(recorded.picks ?? []), material = new Set(recorded.materials ?? []);
+  const picked = new Set(recorded.picks ?? []);
   const render = (entry: Recorded) => () => device.createRenderPipelineAsync(live(entry) as GPURenderPipelineDescriptor);
   const computed = (entry: Recorded) => () => device.createComputePipelineAsync(live(entry) as GPUComputePipelineDescriptor);
-  // "pick" marks every pipeline that compiles after the terrain (P02); "group" orders them.
-  const group = (id: string) => picked.has(id) ? 1 : material.has(id) ? 2 : 0;
-  const renders = recorded.render.map((entry, i) => ({ entry, group: group(`render:${i}`), pick: group(`render:${i}`) > 0 }));
-  const computes = recorded.compute.map((entry, i) => ({ entry, group: group(`compute:${i}`), pick: group(`compute:${i}`) > 0 }));
+  const renders = recorded.render.map((entry, i) => ({ entry, pick: picked.has(`render:${i}`) }));
+  const computes = recorded.compute.map((entry, i) => ({ entry, pick: picked.has(`compute:${i}`) }));
   // The object pipelines start at once on lanes of their own, so at most eight
   // compiles run together. Compiling all 32 at once needed 175 MB more in the
   // GPU process; the P01 runs record the process memory of this schedule.
-  // The pick and then the material pipelines queue behind them, so they never delay the objects.
-  const later = (wanted: number) => [
-    ...renders.filter(entry => entry.group === wanted).map(({ entry }) => render(entry)),
-    ...computes.filter(entry => entry.group === wanted).map(({ entry }) => computed(entry)),
-  ];
+  // The pick pipelines queue behind them, so they never delay the objects.
   const deferred = [
     ...renders.filter(({ entry, pick }) => !pick && objectPipeline(entry)).map(({ entry }) => render(entry)),
-    ...later(1), ...later(2),
+    ...renders.filter(({ pick }) => pick).map(({ entry }) => render(entry)),
+    ...computes.filter(({ pick }) => pick).map(({ entry }) => computed(entry)),
   ].map(job => {
     let start = () => {};
     const result = new Promise<void>(go => { start = go; }).then(() => compile(job));
@@ -144,10 +135,8 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   const settle = (tasks: typeof deferred, name: string) => Promise.all(tasks.map(task => task.result)).then(() => {}, error => {
     console.info(`WebGPU ${name} pipeline warm-up incomplete`, error);
   });
-  const pickCount = objectCount + later(1).length;
   const objects = settle(deferred.slice(0, objectCount), "object");
-  const picks = settle(deferred.slice(0, pickCount), "pick");
-  const materials = settle(deferred, "material");
+  const picks = settle(deferred, "pick");
   const terrain = run([
     ...renders.filter(({ entry, pick }) => !pick && !objectPipeline(entry)).map(({ entry }) => render(entry)),
     ...computes.filter(({ pick }) => !pick).map(({ entry }) => computed(entry)),
@@ -156,7 +145,7 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     if (error) throw Error(error.message);
     return pipelines;
   });
-  return { terrain, objects, picks, materials };
+  return { terrain, objects, picks };
 }
 
 /** Object pipelines still compiling on this device, or undefined once they are done. */
@@ -167,11 +156,6 @@ export function pendingObjectPipelines(device: GPUDevice | undefined): Promise<v
 /** Object or pick pipelines still compiling on this device, or undefined once they are all done. */
 export function pendingPickPipelines(device: GPUDevice | undefined): Promise<void> | undefined {
   return device ? pickCompiles.get(device) : undefined;
-}
-
-/** Any object, pick or material pipeline still compiling on this device, or undefined once they are all done. */
-export function pendingMaterialPipelines(device: GPUDevice | undefined): Promise<void> | undefined {
-  return device ? materialCompiles.get(device) : undefined;
 }
 
 // A replaced entry point belongs to whoever replaced it, for example a fault
@@ -207,7 +191,7 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         lost = true;
         if (prepared?.discard === discard) prepared = undefined;
       });
-      const { terrain, objects, picks, materials } = compilePipelines(created, recorded);
+      const { terrain, objects, picks } = compilePipelines(created, recorded);
       const pending = objects.then(() => {
         if (objectCompiles.get(created) === pending) objectCompiles.delete(created);
         performance.mark("forge3d:warmup:objects-ready");
@@ -218,11 +202,6 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         performance.mark("forge3d:warmup:picks-ready");
       });
       pickCompiles.set(created, picking);
-      const shading = materials.then(() => {
-        if (materialCompiles.get(created) === shading) materialCompiles.delete(created);
-        performance.mark("forge3d:warmup:materials-ready");
-      });
-      materialCompiles.set(created, shading);
       pipelinesOf.set(created, await terrain);
       performance.mark("forge3d:warmup:ready");
       if (!lost && !abandoned) return created;
