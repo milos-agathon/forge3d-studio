@@ -1,4 +1,5 @@
 import { resolveBudget, type Budget } from "../state/performanceProfile";
+import type { CameraMove } from "../state/agentCommands";
 import { ReplacedTextures } from "./deviceCalls";
 import { AllocationRecovery, allocationFailure, checkDrapeHeader, drapeMemory, FrameAllocationError, measuredFramePeak, resizeFrame, runtimeFootprint, startRuntime, uploadFrameVectors, traceAllocation, type FrameConstraints } from "./frameMemory";
 import { disposeViewportResources } from "./presentation";
@@ -181,7 +182,7 @@ export { queryTerrainDataset };
 
 // Display mutations on the pinned facade are synchronous only outside a capture.
 // All Studio GPU reads go through this handle, including development diagnostics.
-class ViewportReadback {
+export class ViewportReadback {
   #web: Forge3DRuntime;
   #idle?: Promise<void>;
   deviceLost = false;
@@ -551,6 +552,10 @@ export class ForgeTerrainViewport {
     this.release();
     this.budget = next;
     this.retryWebGpu();
+  }
+
+  cameraBounds(presentation: TerrainPresentation | undefined, action: CameraMove["kind"] | "capture") {
+    if (presentation?.submitted && this.owns(presentation.owner)) return this.fitBounds(action === "fit");
   }
 
   /** Bounds of the submitted scene. `complete` (Fit) also waits for held-back objects. */
@@ -1213,7 +1218,13 @@ export class ForgeTerrainViewport {
       if (cached.draws) ready.set(id, cached.draws);
       error ??= cached.error;
     }
-    return { ready, error };
+    // Fit stops waiting for an import that hasn't settled after importWaitMs.
+    const importsPending = objects.some(object => {
+      const entry = object.kind.type === "mesh" && object.kind.source.type === "gltf" && !ready.has(object.id)
+        ? this.imports.get(object.id) : undefined;
+      return !!entry && !entry.error && performance.now() - entry.started < importWaitMs;
+    });
+    return { ready, error, importsPending };
   }
 
   /** Stage the object batches for this frame. The caller commits them once
@@ -1474,6 +1485,32 @@ export class ForgeTerrainViewport {
     return true;
   }
 
+  private redrawWhenObjectsReady(owner: ViewportReadback, objectPipelines: Promise<void>) {
+    if (this.awaitedObjectPipelines === objectPipelines) return;
+    this.awaitedObjectPipelines = objectPipelines;
+    void objectPipelines.then(async () => {
+      if (this.awaitedObjectPipelines !== objectPipelines) return;
+      // Let a pick commit on the displayed frame before the redraw retires it.
+      // A read may start while yielding: wait again until none is running.
+      do {
+        for (let idle = this.readback?.idle; idle; idle = this.readback?.idle) await idle;
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (this.awaitedObjectPipelines !== objectPipelines || !this.owns(owner)) return;
+      } while (this.readback?.idle);
+      this.awaitedObjectPipelines = undefined;
+      this.invalidate();
+    });
+  }
+
+  private needsMemoryCheck(frame: ViewportFrame, objectsHeld: boolean, importsInstalled: number) {
+    return this.submitted?.source.settings !== frame.settings || this.submitted?.source.objects !== frame.objects ||
+      this.submitted?.source.terrains !== frame.terrains || this.submitted?.source.dimensions !== frame.dimensions ||
+      this.verifyUpload || this.submitted?.mapRevision !== this.mapRevision ||
+      // Installing held-back objects allocates their batches and materials (P01).
+      // Each glTF import that installs allocates too, including while others still load.
+      !!this.submitted?.objectsHeld !== objectsHeld || this.submitted?.importsInstalled !== importsInstalled;
+  }
+
   draw(view: View, previewError?: string): TerrainPresentation | undefined {
     const { frame } = view;
     this.sync(view);
@@ -1593,22 +1630,7 @@ export class ForgeTerrainViewport {
       // the runtime never compiles them on the GPU process's main thread.
       const objectPipelines = objects.length
         ? pendingObjectPipelines(this.canvas.getContext("webgpu")?.getConfiguration()?.device) : undefined;
-      if (objectPipelines && this.awaitedObjectPipelines !== objectPipelines) {
-        this.awaitedObjectPipelines = objectPipelines;
-        void objectPipelines.then(async () => {
-          if (this.awaitedObjectPipelines !== objectPipelines) return;
-          // A pick may have waited for these pipelines (readObjectMask, readPixelDepth).
-          // Let it resolve and commit on the displayed frame before the redraw retires it.
-          // A read may start while yielding: wait again until none is running.
-          do {
-            for (let idle = this.readback?.idle; idle; idle = this.readback?.idle) await idle;
-            await new Promise(resolve => setTimeout(resolve, 0));
-            if (this.awaitedObjectPipelines !== objectPipelines || !this.owns(owner)) return;
-          } while (this.readback?.idle);
-          this.awaitedObjectPipelines = undefined;
-          this.invalidate();
-        });
-      }
+      if (objectPipelines) this.redrawWhenObjectsReady(owner, objectPipelines);
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
         : rampRequest && !ramp ? "Preparing elevation ramp" : objectPipelines ? "Preparing objects" : undefined;
       const waiting = object && !terrain ? "Loading terrain"
@@ -1718,12 +1740,7 @@ export class ForgeTerrainViewport {
       const grid: GridDraw | undefined = view.mapGridOn && mapGrid
         ? { kind: "map", grid: mapGrid, edges: nearMapEdges(frameCamera.position[0], frameCamera.position[2]) }
         : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
-      const { ready: imports, error: importError } = this.prepareImports(view, objects);
-      const importsPending = objects.some(object => {
-        const entry = object.kind.type === "mesh" && object.kind.source.type === "gltf" && !imports.has(object.id)
-          ? this.imports.get(object.id) : undefined;
-        return !!entry && !entry.error && performance.now() - entry.started < importWaitMs;
-      });
+      const { ready: imports, error: importError, importsPending } = this.prepareImports(view, objects);
       // Objects stay out of the batches, picking and the visible list until their pipelines are ready.
       const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       const stagedObjects = this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
@@ -1784,11 +1801,7 @@ export class ForgeTerrainViewport {
         this.invalidate();
         return { submitted: false };
       }
-      if (this.submitted?.source.settings !== frame.settings || this.submitted?.source.objects !== frame.objects ||
-          this.submitted?.source.terrains !== frame.terrains || this.submitted?.source.dimensions !== dimensions ||
-          this.verifyUpload || this.submitted?.mapRevision !== this.mapRevision ||
-          // Installing held-back objects allocates their batches and materials (P01).
-          !!this.submitted?.objectsHeld !== !!objectPipelines || this.submitted?.importsInstalled !== imports.size) {
+      if (this.needsMemoryCheck(frame, !!objectPipelines, imports.size)) {
         const report = web.getMemoryReport();
         const actual = this.memoryInUse(web, report);
         const {ledger} = this.admitted.target;

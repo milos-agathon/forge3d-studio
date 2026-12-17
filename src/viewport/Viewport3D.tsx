@@ -13,7 +13,7 @@ import { compatibilityPrimitive, readCompatibilityImage, readCompatibilityModel 
 import type { CompatibilityEditor } from "./compatibilityEditor";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation, type ViewportEnvironment } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, terrainGroundSpan, type RendererPreference } from "./forge3dWebMapping";
-import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, neighbourTerrainGrids, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
+import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
 import { assetKey, assetRevision, assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { canvasPixel, type StudioHit } from "./viewportPicking";
@@ -29,6 +29,7 @@ import type {
 import { ViewportToolbar } from "../components/ViewportToolbar";
 import { useSession } from "../state/session-context";
 import { AxisGizmo } from "./AxisGizmo";
+import { createTerrainPrefetch, terrainSampleKey } from "./terrainPrefetch";
 import { cameraOffset } from "./cameraNavigation";
 import { displayMapping, displayTrace, mappingCurrent, motionQuality, presentedPick, sameHoverProjection, wheelHoverPosition } from "./presentation";
 import { ViewportTransform } from "./viewportTransform";
@@ -200,13 +201,6 @@ function cameraTransform(camera: THREE.PerspectiveCamera): Transform {
     rotationDeg: { x: euler.x / DEG, y: euler.y / DEG, z: euler.z / DEG },
     scale: { x: 1, y: 1, z: 1 },
   };
-}
-
-/** Neighbouring grids are sampled after the first interactions settle. */
-const TERRAIN_PREFETCH_DELAY_MS = 2500;
-
-function terrainSampleKey(frame: ProjectScope, objectId: string, revision: string) {
-  return JSON.stringify([frame.projectId, frame.projectGeneration, objectId, revision]);
 }
 
 interface TerrainSample {
@@ -703,46 +697,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       compatibilityLoad = request;
     };
 
-    // A local DEM is sampled by a Python run on each new grid: 0.6 s for Bryce and 2.4 s for
-    // Swiss on the reference host. Once a grid is shown, sample the slider's neighbouring steps
-    // while the app is idle, one at a time, so the next resolution edit reuses a held sample.
-    const reducedTerrain = (id: string) => {
-      const shown = viewport.current.terrains.get(id);
-      return !!shown?.admission && shown.preview.resolution < shown.admission.requestedResolution;
-    };
-    // One schedule per terrain. A new start for that terrain replaces its old one.
-    const prefetching = new Map<string, number>();
-    let prefetchTickets = 0;
-    const prefetchNeighbours = (request: { objectId: string; terrainRevision: string } & ProjectScope, asset: Asset,
-      source: { worldSpanXz: [number, number] | null; worldOriginXz: [number, number] | null }, resolution: number,
-      limit = 256, desired: () => number | undefined = () => resolution) => {
-      const ticket = ++prefetchTickets;
-      prefetching.set(request.objectId, ticket);
-      const eco = budgetRef.current.eco;
-      const grids = isRemoteDemPath(asset.path) ? [] : neighbourTerrainGrids(resolution, limit, eco);
-      if (!grids.length) return;
-      const key = terrainSampleKey(request, request.objectId, request.terrainRevision);
-      // A held sample stays valid while the terrain is unchanged: an edit may already be waiting on it.
-      const same = () => mounted && sameProject(viewport.current, request) &&
-        viewport.current.objects.some(object => object.id === request.objectId && object.terrainRevision === request.terrainRevision);
-      // Start the next grid only while the terrain is shown at the same resolution and
-      // tier, and no foreground request for it runs: speculation never competes with it.
-      const wanted = () => prefetching.get(request.objectId) === ticket && same() &&
-        viewport.current.objects.some(object => object.id === request.objectId && object.visible) &&
-        budgetRef.current.eco === eco && desired() === resolution && !previews.has(request.objectId) &&
-        // No speculation above a grid the GPU had to reduce under memory pressure.
-        !reducedTerrain(request.objectId);
-      const next = () => {
-        const grid = grids.shift();
-        if (grid === undefined || !wanted()) return;
-        const idle = window.requestIdleCallback ?? ((run: () => void) => window.setTimeout(run, 0));
-        idle(() => {
-          if (!wanted()) return;
-          readTerrain(key, asset, source, grid, same, limit).then(next, () => undefined);
-        }, { timeout: 4000 });
-      };
-      window.setTimeout(next, TERRAIN_PREFETCH_DELAY_MS);
-    };
+    const prefetchNeighbours = createTerrainPrefetch(() => mounted ? viewport.current : undefined,
+      () => budgetRef.current.eco, previews, readTerrain);
 
     const preparePreviews = (choice: TerrainBackend) => {
       const { runtime: owner } = choice;
@@ -799,7 +755,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           validateTerrainPreview(preview, limit, request.resolution);
           if (!viewport.acceptTerrain(request, preview)) return;
           previews.delete(object.id);
-          prefetchNeighbours(request, asset, source, request.resolution, limit, desiredResolution);
+          prefetchNeighbours(request, asset, source, limit, desiredResolution);
           publishGroundScale({ path: asset.path, metresPerUnit: preview.spanMetresPerUnit ?? null });
           previewsChanged(version => version + 1);
           invalidate();
@@ -1511,8 +1467,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       const terrain = firstVisibleTerrain(viewport.current);
       if (terrain && !viewport.current.terrains.has(terrain.id)) return navigationPending("terrain");
       const gpu = displayed.surface === terrainCanvas;
-      const box = gpu && lastTerrain?.submitted && terrainViewport.owns(lastTerrain.owner)
-        ? terrainViewport.fitBounds(move.kind === "fit") : undefined;
+      const box = gpu ? terrainViewport.cameraBounds(lastTerrain, move.kind) : undefined;
       const editor = compatibilityRef.current;
       if (gpu ? !box : !editor || editor.canvas !== displayed.surface || !editor.fit())
         return navigationPending(gpu ? "webgpu-bounds" : "compatibility-bounds");
@@ -1565,7 +1520,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       if (terrain && !frame.terrains.has(terrain.id)) return null;
       const compatibility = compatibilityRef.current;
       const hasBounds = visible.surface === terrainCanvas
-        ? lastTerrain?.submitted && terrainViewport.owns(lastTerrain.owner) && terrainViewport.fitBounds(false)
+        ? terrainViewport.cameraBounds(lastTerrain, "capture")
         : compatibility && visible.surface === compatibility.canvas && compatibility.fit();
       if (!hasBounds) return null;
 
