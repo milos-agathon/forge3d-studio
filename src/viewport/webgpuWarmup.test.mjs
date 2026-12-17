@@ -364,3 +364,16 @@ test("postfx and expensive terrain variants lead the four terrain lanes", async 
   assert.equal(order[4], "forge3d-web-terrain-pipeline");
   assert.equal(order.length, terrainCount);
 });
+
+test("an early runtime request cannot intercept the warm-up's own device request", async () => {
+  const wait = Promise.withResolvers();
+  navigator.gpu.requestAdapter = new Proxy(() => wait.promise, {});
+  warm.keepDeviceReady("low-power", load);
+  const opening = warm.withPreparedDevice("low-power", async () => {
+    wait.resolve(new GPUAdapter("warm", info));
+    await settle();
+    return runtime()();
+  }, 100);
+  assert.equal((await opening).from, "warm");
+  assert.deepEqual(log.filter(x => x.startsWith("device:")), ["device:warm"]);
+});

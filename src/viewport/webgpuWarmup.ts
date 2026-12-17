@@ -187,6 +187,9 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
   if (unavailable || prepared?.power === power || typeof navigator === "undefined" || !navigator.gpu) return;
   if (!isNative(navigator.gpu.requestAdapter) || !isNative(GPUAdapter.prototype.requestDevice)) return;
   prepared?.discard();
+  // Handover can install its interceptor while requestAdapter is in flight.
+  // Never send the spare's own request through that interceptor.
+  const request = GPUAdapter.prototype.requestDevice;
   let device: GPUDevice | undefined, abandoned = false;
   let named: (value: string | undefined) => void = () => {};
   const adapter = new Promise<string | undefined>(resolve => { named = resolve; });
@@ -210,7 +213,7 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
       if (abandoned) return undefined;
       if (!recorded || !found) throw Error("No pipeline record or adapter");
       named(adapterKey(found));
-      const created = device = await found.requestDevice(recorded.device);
+      const created = device = await request.call(found, recorded.device);
       if (abandoned) { created.destroy(); return undefined; }
       performance.mark("forge3d:warmup:device");
       let lost = false;
@@ -243,7 +246,7 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
     discard();
     return undefined;
   };
-  prepared = { power, request: GPUAdapter.prototype.requestDevice, adapter, discard, ready: prepare() };
+  prepared = { power, request, adapter, discard, ready: prepare() };
 }
 
 let wanted: GPUPowerPreference | undefined;

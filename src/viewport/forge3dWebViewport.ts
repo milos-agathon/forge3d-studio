@@ -519,6 +519,8 @@ function drawInputs({ frame, sampling, mapGridOn }: View) {
 // A new canvas can mount while the previous runtime is still retiring.
 const waitingHosts = new WeakMap<Document, Set<() => void>>();
 
+type TerrainFence = { start?: () => void; pending?: Promise<void>; error?: Error };
+
 export class ForgeTerrainViewport {
   #web?: Forge3DRuntime;
   private readback?: ViewportReadback;
@@ -543,6 +545,7 @@ export class ForgeTerrainViewport {
   private awaitedObjectPipelines?: Promise<void>;
   private objectsInstalled?: Forge3DRuntime;
   private preparing?: { owner: ViewportReadback; revision: string; generation: number; ready: Promise<void> };
+  private firstTerrain?: TerrainFence;
   private terrainWait?: { owner: ViewportReadback; revision: string; generation: number };
   private warmedMarkers?: string;
   private preparationError?: { revision: string; error: unknown };
@@ -695,6 +698,7 @@ export class ForgeTerrainViewport {
     this.readback = undefined;
     this.waitingForReads = undefined;
     // An outgoing runtime's objects-ready callback must not redraw its replacement.
+    this.firstTerrain = undefined;
     this.awaitedObjectPipelines = this.objectsInstalled = undefined;
     this.preparing = this.terrainWait = this.warmedMarkers = this.preparationError = undefined;
     this.surfaceRetries = 0;
@@ -1545,6 +1549,30 @@ export class ForgeTerrainViewport {
     return true;
   }
 
+  // Keep the first terrain submission free of scene-specific pipeline work.
+  // A declined draw can retry without signalling the gate. The fence does not
+  // block camera updates or terrain-only resolve preparation.
+  private beforeObjects(owner: ViewportReadback, device: GPUDevice | undefined, terrain: boolean) {
+    if (!device) return;
+    if (terrain && !this.firstTerrain) {
+      const gate: TerrainFence = {};
+      this.firstTerrain = gate;
+      gate.pending = new Promise<void>(resolve => {
+        gate.start = () => {
+          gate.start = undefined;
+          const current = () => this.firstTerrain === gate && this.owns(owner);
+          void waitForPreparation(device.queue.onSubmittedWorkDone(), current, performance.now() + deferredLimitMs)
+            .catch(error => { if (current()) gate.error = new Error("First terrain frame failed", { cause: error }); })
+            .then(() => { gate.pending = undefined; resolve(); });
+        };
+      });
+    }
+    if (this.firstTerrain?.error) throw this.firstTerrain.error;
+    return pendingObjectPipelines(device) ?? (terrain ? this.firstTerrain?.pending : undefined);
+  }
+
+  private terrainSubmitted() { this.firstTerrain?.start?.(); }
+
   // The terrain-only MSAA resolve uses a cached blitter too. Its completion
   // must wake the viewport independently of the much slower object shaders.
   private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime) {
@@ -1727,7 +1755,7 @@ export class ForgeTerrainViewport {
       // objects (P01). The terrain is shown without them until they finish, so
       // the runtime never compiles them on the GPU process's main thread.
       let objectPipelines = objects.length
-        ? pendingObjectPipelines(this.canvas.getContext("webgpu")?.getConfiguration()?.device) : undefined;
+        ? this.beforeObjects(owner, this.canvas.getContext("webgpu")?.getConfiguration()?.device, !!terrain) : undefined;
       if (objectPipelines) this.redrawWhenObjectsReady(owner, objectPipelines);
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
         : rampRequest && !ramp ? "Preparing elevation ramp" : objectPipelines ? "Preparing objects" : undefined;
@@ -1970,6 +1998,7 @@ export class ForgeTerrainViewport {
         this.clipToCamera.copy(lens.projectionMatrixInverse);
       }
       this.acceptSelection(selection, selectionFrame);
+      if (presentedTerrain) this.terrainSubmitted();
       if (!this.runtimePresented) performance.mark("forge3d:load:first-present", { detail: !!presentedTerrain });
       this.runtimePresented = true;
       this.submitted = { owner, mapRevision: this.mapRevision, sequence: ++this.submissions, projectId: frame.projectId,

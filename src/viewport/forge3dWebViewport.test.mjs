@@ -308,3 +308,27 @@ test("terrain resolve wakes a held viewport once before object warm-up finishes"
   await h.yieldFrame();
   assert.deepEqual(h.invalidations, [h.owner, h.owner]);
 });
+
+test("objects wait for the first successful terrain submission and its GPU fence", async t => {
+  const h = redraw(t);
+  const fence = Promise.withResolvers();
+  let requests = 0;
+  const device = { queue: { onSubmittedWorkDone() { requests++; return fence.promise; } } };
+  const hold = terrain => h.viewport.beforeObjects(h.owner, device, terrain);
+  assert.equal(hold(false), undefined, "object-only scenes have no terrain to wait for");
+  const pending = hold(true);
+  assert.ok(pending instanceof Promise);
+  h.viewport.redrawWhenObjectsReady(h.owner, pending);
+  assert.equal(requests, 0, "a declined draw cannot arm a fence");
+  h.viewport.terrainSubmitted();
+  h.viewport.terrainSubmitted();
+  assert.equal(requests, 1);
+  assert.equal(hold(true), pending, "navigation during the first frame keeps objects held");
+  await h.yieldFrame();
+  assert.deepEqual(h.invalidations, []);
+  fence.resolve();
+  await pending;
+  await h.yieldFrame();
+  assert.equal(hold(true), undefined);
+  assert.deepEqual(h.invalidations, [h.owner]);
+});
