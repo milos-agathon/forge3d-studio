@@ -19,6 +19,7 @@ class FakeDevice {
   async createRenderPipelineAsync(entry) { assert.ok(entry.vertex.module.module && entry.layout.layout); log.push("render"); return entry; }
   async createComputePipelineAsync(entry) { assert.ok(entry.compute.module.module); log.push("compute"); return entry; }
 }
+const compileRender = FakeDevice.prototype.createRenderPipelineAsync;
 globalThis.GPUAdapter = class {
   constructor(name, info) { Object.assign(this, { name, info }); }
   async requestDevice() { log.push(`device:${this.name}`); if (fail === "device") throw Error("refused"); return new FakeDevice(this); }
@@ -33,6 +34,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 
 beforeEach(async () => {
   log = []; live = new Set(); fail = undefined; adapterInfo = info;
+  FakeDevice.prototype.createRenderPipelineAsync = compileRender;
   GPUAdapter.prototype.requestDevice = native;
   Object.defineProperty(globalThis, "navigator", { configurable: true,
     value: { gpu: { requestAdapter: new Proxy(async () => fail === "adapter" ? null : new GPUAdapter("warm", info), {}) } } });
@@ -141,4 +143,48 @@ test("replaced WebGPU entry points see no warm-up", async () => {
   warm.keepDeviceReady("low-power", load);
   await settle();
   assert.deepEqual(log, ["replaced"]);
+});
+
+test("the device is handed over before the object pipelines finish", async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const original = compileRender;
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    if (entry.label === "scatter-pipeline") await held;
+    return original.call(this, entry);
+  };
+  try {
+    warm.keepDeviceReady("low-power", load);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    assert.equal(device.from, "warm");
+    // Every pipeline the terrain needs is compiled. The four object pipelines are still compiling.
+    assert.equal(log.filter(x => x === "render" || x === "compute").length, 28);
+    const pending = warm.pendingObjectPipelines(device);
+    assert.ok(pending instanceof Promise);
+    release();
+    await pending;
+    assert.equal(log.filter(x => x === "render" || x === "compute").length, 32);
+    assert.equal(warm.pendingObjectPipelines(device), undefined);
+  } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
+});
+
+test("a failed object pipeline settles, and the runtime compiles it itself", async () => {
+  const original = compileRender;
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    if (entry.label === "scatter-pipeline") throw Error("compile failed");
+    return original.call(this, entry);
+  };
+  try {
+    warm.keepDeviceReady("low-power", load);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    assert.equal(device.from, "warm");
+    await warm.pendingObjectPipelines(device);
+    assert.equal(warm.pendingObjectPipelines(device), undefined);
+  } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
+});
+
+test("a device that wasn't prepared has no pending object pipelines", async () => {
+  const device = await runtime()();
+  assert.equal(warm.pendingObjectPipelines(device), undefined);
+  assert.equal(warm.pendingObjectPipelines(undefined), undefined);
 });

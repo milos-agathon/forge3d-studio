@@ -7,7 +7,8 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { dropPreparedDevice, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
+import { dropPreparedDevice, pendingObjectPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
+import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
 import { buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
 import { base64ToArrayBuffer, loadAssetScene, type ReadMesh } from "./assets";
@@ -446,6 +447,11 @@ export class ForgeTerrainViewport {
   private imports = new Map<string, ImportedDraws>();
   private objects?: ReturnType<typeof buildObjects>;
   private objectsKey?: string;
+  // Object pipelines this viewport waits for before installing objects (P01).
+  private awaitedObjectPipelines?: Promise<void>;
+  private objectsInstalled?: Forge3DRuntime;
+  // Objects inside the view frustum on the last traced frame (P02 rebuild census).
+  private inFrustum?: Set<string>;
   private lastEye?: THREE.Vector3Tuple;
   private paletteSun?: string;
   private batchProjection?: string;
@@ -674,6 +680,7 @@ export class ForgeTerrainViewport {
     waitingHosts.set(doc, waiters);
     this.holdsRuntimeSlot = true;
     const run = async () => {
+      performance.mark("forge3d:load:runtime-start");
       const url = new URL("forge3d-web/index.js", doc.baseURI).href;
       const module: WebModule = await import(/* @vite-ignore */ url);
       if (!current()) return;
@@ -682,6 +689,7 @@ export class ForgeTerrainViewport {
         reserved: target.ledger.total, limit: this.budget.runtimeBytes, ledger: target.ledger, limits });
       // After a device loss or a refused allocation, ask the adapter again.
       if (this.recovery || this.allocation.attempt) dropPreparedDevice();
+      performance.mark("forge3d:load:runtime-request");
       const web = await withPreparedDevice(this.budget.power, () => startRuntime(() => module.Forge3DRuntime.create(this.canvas, {
         width, height, devicePixelRatio: 1, powerPreference: this.budget.power,
         // W12 allocates full-size vector depth, colour and pick attachments.
@@ -689,6 +697,7 @@ export class ForgeTerrainViewport {
         memoryBudgetBytes: this.budget.runtimeBytes, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
         transmissionPreview: { backgroundColor: [r, g, b], exposureScale: 2 ** .75 },
       })));
+      performance.mark("forge3d:load:runtime-created");
       const context = this.canvas.getContext("webgpu");
       const device = context?.getConfiguration()?.device;
       try {
@@ -1200,12 +1209,26 @@ export class ForgeTerrainViewport {
     const projectionChanged = this.batchProjection !== projectionKey;
     const eyeChanged = changed || moved;
     const facesChanged = (eyeChanged || projectionChanged) && updateFaces(scene, eye, camera, eyeChanged);
+    // Frame tracing counts frustum crossings and classifies each batch rebuild (P02).
+    const traced = (globalThis as { forge3dTraceViewportFrames?: boolean }).forge3dTraceViewportFrames === true;
+    let crossed = 0;
+    if (traced && (changed || projectionChanged)) {
+      const inside = frustumMembers([...scene.records].map(([id, record]) => [id, record.bounds] as const), projection);
+      crossed = changed ? 0 : frustumCrossings(this.inFrustum, inside);
+      this.inFrustum = inside;
+      if (crossed) performance.mark("forge3d:viewport:frustum-crossing", { detail: crossed });
+    }
     if (changed || facesChanged || projectionChanged) {
       const rasterChanged = (changed || projectionChanged) && updateRasterPrimitives(scene, camera, web);
       const records = orderedObjectDraws(scene, camera.forward);
       this.batchProjection = projectionKey;
-      if (changed || facesChanged || rasterChanged || records.length !== scene.drawn.length || records.some((r,i) => r !== scene.drawn[i])
-          || this.paletteSun !== sun.join(",")) {
+      const orderChanged = records.length !== scene.drawn.length || records.some((r,i) => r !== scene.drawn[i]);
+      const sunChanged = this.paletteSun !== sun.join(",");
+      if (changed || facesChanged || rasterChanged || orderChanged || sunChanged) {
+        if (traced) {
+          const causes = { content: changed, faces: facesChanged, raster: rasterChanged, order: orderChanged, sun: sunChanged };
+          performance.mark("forge3d:viewport:batch-rebuild", { detail: { ...causes, crossed, frustumOnly: frustumOnlyRebuild(causes, crossed) } });
+        }
         submitObjectBatches(this.module!, scene, records, sun);
         this.paletteSun = sun.join(",");
         return {
@@ -1217,8 +1240,14 @@ export class ForgeTerrainViewport {
               this.setVectors(web,null);
               this.boxKey = undefined;
             }
+            const start = performance.now();
             web.setMaterials(scene.materials);
             web.setScatterBatches(scene.batches);
+            // Once per runtime: when the first objects reach the screen (P01).
+            if (scene.records.size && this.objectsInstalled !== web) {
+              this.objectsInstalled = web;
+              performance.measure("forge3d:load:objects-installed", { start, end: performance.now(), detail: scene.records.size });
+            }
             // W11 sizes its actual HDR capture on the first draw with the new
             // batches. Resolve its temporary reservation before readmitting W12.
             if (compactMap && !scene.solid) this.settleMaterialCapture(web);
@@ -1525,8 +1554,21 @@ export class ForgeTerrainViewport {
         ? { stops: rampRequest.stops, strength: rampSettings.strength } : undefined;
       const shade = settings.hillshade && !image;
       const appearanceError = decoded?.error ?? rampRequest?.error;
+      // A warm-up device may still be compiling the scatter pipelines that draw
+      // objects (P01). The terrain is shown without them until they finish, so
+      // the runtime never compiles them on the GPU process's main thread.
+      const objectPipelines = objects.length
+        ? pendingObjectPipelines(this.canvas.getContext("webgpu")?.getConfiguration()?.device) : undefined;
+      if (objectPipelines && this.awaitedObjectPipelines !== objectPipelines) {
+        this.awaitedObjectPipelines = objectPipelines;
+        void objectPipelines.then(() => {
+          if (this.awaitedObjectPipelines !== objectPipelines) return;
+          this.awaitedObjectPipelines = undefined;
+          this.invalidate();
+        });
+      }
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
-        : rampRequest && !ramp ? "Preparing elevation ramp" : undefined;
+        : rampRequest && !ramp ? "Preparing elevation ramp" : objectPipelines ? "Preparing objects" : undefined;
       const waiting = object && !terrain ? "Loading terrain"
         : skyIntensity && !ibl?.snapshot ? (hdri ? "Preparing HDRI lighting" : "Preparing studio sky") : undefined;
       const ready = terrain?.admission
@@ -1590,7 +1632,9 @@ export class ForgeTerrainViewport {
           const next: UploadedTerrain = upload = { terrain, image, ramp, hillshade, sunVisibilityKey, dataset, heightRange,
             mapGrid: mapFrame && terrainGridArtwork(mapFrame, dataset, heightRange, terrain.preview.spanMetresPerUnit ?? 1) };
           commitUpload = () => {
+            const start = performance.now();
             web.setTerrain({ ...input, sunVisibility });
+            performance.measure("forge3d:load:set-terrain", { start, end: performance.now() });
             this.admittedRead = undefined;
             this.uploaded = next;
             this.verifyUpload = true;
@@ -1633,7 +1677,8 @@ export class ForgeTerrainViewport {
         ? { kind: "map", grid: mapGrid, edges: nearMapEdges(frameCamera.position[0], frameCamera.position[2]) }
         : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
       const { ready: imports, error: importError } = this.prepareImports(view, objects);
-      const displayed = objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
+      // Objects stay out of the batches, picking and the visible list until their pipelines are ready.
+      const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       const stagedObjects = this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
       if (!presentStaged([stagedTerrain, stagedObjects],
         () => this.setSunShadows(web, frameCamera, settings, transform.scale, presentedTerrain))) return { submitted: false };
@@ -1735,6 +1780,7 @@ export class ForgeTerrainViewport {
         this.clipToCamera.copy(lens.projectionMatrixInverse);
       }
       this.acceptSelection(selection, selectionFrame);
+      if (!this.runtimePresented) performance.mark("forge3d:load:first-present", { detail: !!presentedTerrain });
       this.runtimePresented = true;
       this.submitted = { owner, mapRevision: this.mapRevision, sequence: ++this.submissions, projectId: frame.projectId,
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,

@@ -3,6 +3,12 @@
 // about 8 s. This compiles the same pipelines in parallel on a device prepared
 // in advance, and the runtime then receives that device.
 //
+// The four scatter pipelines draw scene objects, such as the sun's gizmo, and
+// take about 3.7 s each on a cold cache (P01). The device is handed over once
+// the other 28 are ready; the viewport installs objects when the scatter
+// pipelines finish (pendingObjectPipelines), so the runtime never compiles
+// them itself on the GPU process's main thread.
+//
 // `webgpuPipelines.json` records what the vendored runtime asks for. It never
 // changes what is drawn: the runtime still makes its own requests. An
 // unexpected request, an unsupported device or any failure uses the normal path.
@@ -30,8 +36,16 @@ interface Prepared {
 }
 
 // The compiled pipelines only need to outlive the runtime's own requests.
-const pipelinesOf = new WeakMap<GPUDevice, unknown>();
+const pipelinesOf = new WeakMap<GPUDevice, unknown[]>();
+// Object pipelines still compiling on a handed-over device.
+const objectCompiles = new WeakMap<GPUDevice, Promise<void>>();
+/** Pipelines that only scene objects use. They can finish after the terrain is shown. */
+const objectPipeline = (entry: { label?: string }) => entry.label === "scatter-pipeline";
 const compileLimitMs = 20_000;
+// Each object pipeline compiles on its own lane (P01).
+const objectLanes = 4;
+// The other 28 pipelines share four lanes.
+const terrainLanes = 4;
 let manifest: Promise<PipelineManifest | undefined> | undefined;
 let prepared: Prepared | undefined;
 // One failure ends warm-ups for this session. The viewport reports real faults.
@@ -53,8 +67,13 @@ async function loadManifest(): Promise<PipelineManifest | undefined> {
   return reply.ok ? await reply.json() as PipelineManifest : undefined;
 }
 
-/** Builds every recorded pipeline on `device`. Rejects if one doesn't validate. */
-export async function compilePipelines(device: GPUDevice, recorded: PipelineManifest): Promise<unknown[]> {
+/**
+ * Builds every recorded pipeline on `device`. `terrain` settles when every
+ * pipeline except the object pipelines is ready, and rejects if one doesn't
+ * validate. `objects` settles once the object pipelines finish or fail; the
+ * runtime then compiles any that failed itself.
+ */
+export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) {
   const made = new Map<string, unknown>();
   const live = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
@@ -68,21 +87,38 @@ export async function compilePipelines(device: GPUDevice, recorded: PipelineMani
   recorded.layouts.forEach((entry, i) => made.set(`layouts:${i}`,
     device.createPipelineLayout(live(entry) as GPUPipelineLayoutDescriptor)));
   const invalid = device.popErrorScope();
-  // All at once would need 175 MB more in the GPU process. The scatter shaders
-  // take about 3 s each and everything else under 1 s, so they go first.
-  const slow = (entry: { label?: string }) => entry.label === "scatter-pipeline" ? 0 : 1;
-  const jobs = [
-    ...[...recorded.render].sort((a, b) => slow(a) - slow(b))
-      .map(entry => () => device.createRenderPipelineAsync(live(entry) as GPURenderPipelineDescriptor)),
-    ...recorded.compute.map(entry => () => device.createComputePipelineAsync(live(entry) as GPUComputePipelineDescriptor)),
-  ];
   const pipelines: (GPURenderPipeline | GPUComputePipeline)[] = [];
-  await Promise.all(Array.from({ length: 4 }, async () => {
-    for (let job; (job = jobs.shift());) pipelines.push(await job());
+  type Job = () => Promise<GPURenderPipeline | GPUComputePipeline>;
+  const run = (jobs: Job[], lanes: number) => Promise.all(Array.from({ length: Math.min(lanes, jobs.length) }, async () => {
+    for (let job; (job = jobs.shift());) {
+      const start = performance.now();
+      const pipeline = await job();
+      pipelines.push(pipeline);
+      // Per-pipeline compile times separate GPU compilation from the rest of scene opening (P01).
+      performance.measure("forge3d:warmup:pipeline", { start, end: performance.now(), detail: pipeline.label });
+    }
   }));
-  const error = await invalid;
-  if (error) throw Error(error.message);
-  return pipelines;
+  const render = (entry: Recorded) => () => device.createRenderPipelineAsync(live(entry) as GPURenderPipelineDescriptor);
+  // The object pipelines start at once on lanes of their own, so at most eight
+  // compiles run together. Compiling all 32 at once needed 175 MB more in the
+  // GPU process; the P01 runs record the process memory of this schedule.
+  const objects = run(recorded.render.filter(objectPipeline).map(render), objectLanes).then(() => {}, error => {
+    console.info("WebGPU object pipeline warm-up incomplete", error);
+  });
+  const terrain = run([
+    ...recorded.render.filter(entry => !objectPipeline(entry)).map(render),
+    ...recorded.compute.map(entry => () => device.createComputePipelineAsync(live(entry) as GPUComputePipelineDescriptor)),
+  ], terrainLanes).then(async () => {
+    const error = await invalid;
+    if (error) throw Error(error.message);
+    return pipelines;
+  });
+  return { terrain, objects };
+}
+
+/** Object pipelines still compiling on this device, or undefined once they are done. */
+export function pendingObjectPipelines(device: GPUDevice | undefined): Promise<void> | undefined {
+  return device ? objectCompiles.get(device) : undefined;
 }
 
 // A replaced entry point belongs to whoever replaced it, for example a fault
@@ -118,7 +154,13 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         lost = true;
         if (prepared?.discard === discard) prepared = undefined;
       });
-      pipelinesOf.set(created, await compilePipelines(created, recorded));
+      const { terrain, objects } = compilePipelines(created, recorded);
+      const pending = objects.then(() => {
+        if (objectCompiles.get(created) === pending) objectCompiles.delete(created);
+        performance.mark("forge3d:warmup:objects-ready");
+      });
+      objectCompiles.set(created, pending);
+      pipelinesOf.set(created, await terrain);
       performance.mark("forge3d:warmup:ready");
       if (!lost && !abandoned) return created;
     } catch (error) {

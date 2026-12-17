@@ -21,7 +21,9 @@ import { launchStudio } from "../vp03/desktop.mjs";
 
 const { values } = parseArgs({ options: { exe: { type: "string" }, out: { type: "string" }, scene: { type: "string" },
   tier: { type: "string" }, renderer: { type: "string", default: "forge3d-web" }, runs: { type: "string", default: "10" },
-  presses: { type: "string", default: "" } } });
+  presses: { type: "string", default: "" }, "cold-only": { type: "boolean", default: false },
+  // Diagnostic settings copied into every profile, as key=value pairs separated by commas.
+  storage: { type: "string", default: "" } } });
 assert.ok(values.exe && values.out && ["swiss", "bryce"].includes(values.scene) && ["eco", "high"].includes(values.tier) &&
   ["forge3d-web", "compatibility"].includes(values.renderer), "Usage: see the header");
 const exe = resolve(values.exe), out = resolve(values.out), runs = Number(values.runs);
@@ -134,6 +136,11 @@ async function measure(cdp, spawned, dir, pressAfter) {
   }
   row.readyMs = await until("window.__ready", 90_000) - selected;
   row.warmup = await cdp.evaluate(`performance.getEntriesByType("mark").filter(e => e.name.startsWith("forge3d:warmup:")).slice(0, 2).map(e => [e.name.slice(15), Math.round(performance.timeOrigin + e.startTime - ${selected})])`);
+  // Stage marks and per-pipeline compile times, in ms since the starter was chosen (P01 breakdown).
+  row.stages = await cdp.evaluate(`performance.getEntries().filter(e => /^forge3d:(warmup|load):/.test(e.name)).map(e => [e.name.slice(8),
+    Math.round(performance.timeOrigin + e.startTime - ${selected}), Math.round(e.duration), e.detail ?? null])`);
+  row.ipc = await cdp.evaluate(`performance.getEntriesByType("resource").filter(e => performance.timeOrigin + e.startTime >= ${selected})
+    .map(e => [e.name.split("/").pop().slice(0, 40), Math.round(performance.timeOrigin + e.startTime - ${selected}), Math.round(e.duration)])`);
   // A capture that began after the ready state and shows no terrain is an early
   // ready indication. One that began before it proves nothing.
   row.earlyReadyMs = Math.max(0, lastBlank - selected - row.readyMs);
@@ -167,6 +174,10 @@ const seed = join(out, "seed");
 await launch(seed, join(seed, "webview"), join(seed, "profile"), async cdp => {
   for (const end = now() + 60_000; !await cdp.evaluate(`!!${agent("menu.file")}`); await delay(50)) assert.ok(now() < end, "The seed launch failed");
   await cdp.evaluate(`localStorage.setItem("studio.performance.tier", "${values.tier}"); localStorage.setItem("studio.viewport.renderer", "${values.renderer}")`);
+  for (const pair of values.storage ? values.storage.split(",") : []) {
+    const [key, value] = pair.split("=");
+    await cdp.evaluate(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(value)})`);
+  }
   await delay(3000);
 });
 await delay(3000); // The WebView writes its last files after the window has closed.
@@ -175,24 +186,28 @@ const copy = async name => {
   await cp(join(seed, settings), join(to, settings), { recursive: true });
   return to;
 };
+const rank = (rows, field, p) => { const sorted = rows.map(row => row[field]).sort((a, b) => a - b); return sorted[Math.ceil(sorted.length * p) - 1]; };
+function summarize(kinds) {
+  return Object.fromEntries(kinds.map(kind => {
+    const rows = result[kind].filter(row => !row.failed);
+    const stats = Object.fromEntries(["pageMs", "controlsMs", "visibleMs", "interactiveMs", "responseMs", "earlyReadyMs"].map(field =>
+      [field, rows.length ? { p50: rank(rows, field, .5), p95: rank(rows, field, .95), worst: rank(rows, field, 1) } : null]));
+    return [kind, { attempted: result[kind].length, measured: rows.length, ...stats,
+      passed: rows.length === runs && stats.controlsMs.p95 <= limits[kind].controlsMs && stats.interactiveMs.p95 <= limits[kind].sceneMs && stats.earlyReadyMs.worst === 0 }];
+  }));
+}
 for (let i = 0; i < runs; i++) {
   const to = await copy(`cold-${i}`);
   await attempt(result.cold, `cold-${i}`, join(to, "webview"), join(to, "profile"));
   await rm(join(to, "webview"), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {});
 }
+if (values["cold-only"]) { result.summary = summarize(["cold"]); await save(); process.exit(0); }
 const warm = await copy("warm-prime");
 await attempt(result.primed = [], "warm-prime", join(warm, "webview"), join(warm, "profile"));
 for (let i = 0; i < runs; i++) await attempt(result.warm, `warm-${i}`, join(warm, "webview"), join(warm, "profile"));
 for (const seconds of presses) await attempt(result.presses, `press-${seconds}s`, join(warm, "webview"), join(warm, "profile"), seconds);
 
-const rank = (rows, field, p) => { const sorted = rows.map(row => row[field]).sort((a, b) => a - b); return sorted[Math.ceil(sorted.length * p) - 1]; };
-result.summary = Object.fromEntries(["cold", "warm"].map(kind => {
-  const rows = result[kind].filter(row => !row.failed);
-  const stats = Object.fromEntries(["pageMs", "controlsMs", "visibleMs", "interactiveMs", "responseMs", "earlyReadyMs"].map(field =>
-    [field, rows.length ? { p50: rank(rows, field, .5), p95: rank(rows, field, .95), worst: rank(rows, field, 1) } : null]));
-  return [kind, { attempted: result[kind].length, measured: rows.length, ...stats,
-    passed: rows.length === runs && stats.controlsMs.p95 <= limits[kind].controlsMs && stats.interactiveMs.p95 <= limits[kind].sceneMs && stats.earlyReadyMs.worst === 0 }];
-}));
+result.summary = summarize(["cold", "warm"]);
 result.finishedUtc = new Date().toISOString();
 await save();
 console.log(JSON.stringify(result.summary));
