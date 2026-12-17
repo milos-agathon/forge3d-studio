@@ -89,7 +89,7 @@ lock["packages"][""]["dependencies"]["@forge3d/web"] = specifier
 lock["packages"]["node_modules/@forge3d/web"].update(resolved=specifier, integrity=integrity)
 save(STUDIO / "package-lock.json", lock)
 
-# The shaders are unchanged, so the recorded pipelines stay valid.
+# Stamp the archive identity. Refresh changed WGSL with capture-webgpu-pipelines.mjs.
 record = STUDIO / "src/viewport/webgpuPipelines.json"
 text = record.read_text(encoding="utf-8")
 runtime = json.loads(text)["runtime"]

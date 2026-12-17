@@ -1,11 +1,14 @@
 // Rebuilds src/viewport/webgpuPipelines.json after a forge3d-web update.
-// Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder>
+// Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder> [--refresh-sources]
+// Use --refresh-sources when only the embedded WGSL line endings changed.
+// Keep the existing lane assignments, including deferred scatter and pick jobs.
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { launchStudio } from "./vp03/desktop.mjs";
 
-const [shellArg, outArg] = process.argv.slice(2);
+const [shellArg, outArg, mode] = process.argv.slice(2);
+const refreshSources = mode === "--refresh-sources";
 if (!shellArg || !outArg) throw Error("Usage: capture-webgpu-pipelines.mjs <shell.exe> <output folder>");
 const shell = resolve(shellArg), out = resolve(outArg), root = new URL("../", import.meta.url);
 await mkdir(join(out, "studio-profile"), { recursive: true });
@@ -93,13 +96,27 @@ try {
   }
   await new Promise(done => setTimeout(done, 10_000));
   const { devices, phase, ...found } = await cdp.evaluate("window.__pipelines");
-  if (!found.picks.length) throw Error("No pick pipelines were recorded");
+  if (!refreshSources && !found.picks.length) throw Error("No pick pipelines were recorded");
   if (devices.length !== 1) throw Error(`Expected one device request, found ${devices.length}`);
   const { dependencies } = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
   const tarball = await readFile(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
   const fields = { runtime: createHash("sha256").update(tarball).digest("hex"), device: devices[0], ...found };
+  if (refreshSources) {
+    const previous = JSON.parse(await readFile(new URL("src/viewport/webgpuPipelines.json", root), "utf8"));
+    const normalize = code => code.replace(/\r\n/g, "\n");
+    const updated = [];
+    for (const [index, module] of previous.modules.entries()) {
+      const match = found.modules.find(entry => normalize(entry.code) === normalize(module.code));
+      if (match && match.code !== module.code) {
+        module.code = match.code;
+        updated.push([index, module.label]);
+      }
+    }
+    console.log("Refreshed shader sources", updated);
+    Object.assign(fields, previous, { runtime: fields.runtime });
+  }
   const lines = Object.entries(fields).map(([key, value]) => `${JSON.stringify(key)}: ${Array.isArray(value)
     ? `[\n${value.map(entry => JSON.stringify(entry)).join(",\n")}\n]` : JSON.stringify(value)}`);
   await writeFile(new URL("src/viewport/webgpuPipelines.json", root), `{\n${lines.join(",\n")}\n}\n`);
-  console.log(`${found.render.length} render and ${found.compute.length} compute pipelines, ${found.picks.length} for picks`);
+  if (!refreshSources) console.log(`${found.render.length} render and ${found.compute.length} compute pipelines, ${found.picks.length} for picks`);
 } finally { await app.close(); }
