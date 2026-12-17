@@ -15,7 +15,7 @@ import {
   cameraInput, runtimeToStudio, studioToRuntime, terrainInput, terrainSamplePoint, terrainTransform,
 } from "./forge3dWebMapping.ts";
 import {
-  assetRevision, boundedTerrainResolution, cameraTarget, modellingGridVisible, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
+  assetRevision, boundedTerrainResolution, neighbourTerrainGrids, cameraTarget, modellingGridVisible, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
   viewportDimensions, ViewportModel, viewportTerrainBackend,
 } from "./viewportState.ts";
 
@@ -933,4 +933,18 @@ test("the emitted fill preserves Field holes, saddle diagonal, shading and Float
   assert.deepEqual(ties.map(f=>f.center),[[0,0,0],[0,0,0]]);
   assert.deepEqual(orderFills(ties,camera),ties);
   assert.deepEqual(orderFills(ties.toReversed(),camera),ties.toReversed());
+});
+
+test("the viewport samples the slider's neighbouring terrain grids within each tier's range", () => {
+  assert.deepEqual(neighbourTerrainGrids(96, 8192, false), [128, 64]);
+  assert.deepEqual(neighbourTerrainGrids(256, 8192, false), [224]);
+  assert.deepEqual(neighbourTerrainGrids(32, 8192, false), [64]);
+  // Eco's slider stops at 64.
+  assert.deepEqual(neighbourTerrainGrids(64, 8192, true), [32]);
+  assert.deepEqual(neighbourTerrainGrids(32, 8192, true), [64]);
+  // A small GPU texture limit caps the finer grid.
+  assert.deepEqual(neighbourTerrainGrids(96, 100, false), [64]);
+  // Grids off the slider's steps (the 48 metadata grid, remote rungs) have no neighbours to guess.
+  assert.deepEqual(neighbourTerrainGrids(48, 8192, false), []);
+  assert.deepEqual(neighbourTerrainGrids(Number.NaN, 8192, false), []);
 });

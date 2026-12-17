@@ -157,6 +157,17 @@ export function boundedTerrainResolution(requested: number, limit = 256): number
   return Number.isFinite(resolution) && resolution >= 8 ? resolution : undefined;
 }
 
+/** The Inspector's terrain-resolution slider moves in steps of this many samples. */
+export const TERRAIN_GRID_STEP = 32;
+
+/** The slider steps next to `resolution` that the viewport may sample ahead, the finer one first.
+ * Eco caps the slider at 64; the GPU texture limit caps both tiers. */
+export function neighbourTerrainGrids(resolution: number, limit: number, eco: boolean): number[] {
+  if (!Number.isInteger(resolution) || resolution % TERRAIN_GRID_STEP) return [];
+  const top = Math.min(Math.floor(limit), eco ? 64 : 256);
+  return [resolution + TERRAIN_GRID_STEP, resolution - TERRAIN_GRID_STEP].filter(grid => grid >= TERRAIN_GRID_STEP && grid <= top);
+}
+
 export function validateTerrainPreview(preview: TerrainPreview, limit = 256, expectedResolution?: number) {
   const { resolution, heights, spanXz, spanMetresPerUnit, minElevation, maxElevation } = preview;
   if (resolution > limit) throw new Error(`Terrain preview ${resolution} × ${resolution} exceeds the GPU texture limit of ${limit}`);

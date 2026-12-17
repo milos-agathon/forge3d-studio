@@ -13,7 +13,7 @@ import { compatibilityPrimitive, readCompatibilityImage, readCompatibilityModel 
 import type { CompatibilityEditor } from "./compatibilityEditor";
 import { ForgeTerrainViewport, viewportErrorReason, type TerrainPresentation, type ViewportEnvironment } from "./forge3dWebViewport";
 import { worldXAxis, localMatrix, objectParentWorld, terrainGroundSpan, type RendererPreference } from "./forge3dWebMapping";
-import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
+import { viewportCameraObject, boundedTerrainResolution, firstVisibleTerrain, neighbourTerrainGrids, nativeRenderView, sameCursorTerrain, sceneObjectVisibility, validateTerrainPreview, viewportDimensions, ViewportModel,
   type TerrainPreviewRequest, type ViewportDimensions, type ViewportFrame, type ViewportTerrain } from "./viewportState";
 import { assetKey, assetRevision, assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { canvasPixel, type StudioHit } from "./viewportPicking";
@@ -201,6 +201,9 @@ function cameraTransform(camera: THREE.PerspectiveCamera): Transform {
     scale: { x: 1, y: 1, z: 1 },
   };
 }
+
+/** Neighbouring grids are sampled after the first interactions settle. */
+const TERRAIN_PREFETCH_DELAY_MS = 2500;
 
 function terrainSampleKey(frame: ProjectScope, objectId: string, revision: string) {
   return JSON.stringify([frame.projectId, frame.projectGeneration, objectId, revision]);
@@ -700,6 +703,32 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       compatibilityLoad = request;
     };
 
+    // A local DEM is sampled by a Python run on each new grid: 0.6 s for Bryce and 2.4 s for
+    // Swiss on the reference host. Once a grid is shown, sample the slider's neighbouring steps
+    // while the app is idle, one at a time, so the next resolution edit reuses a held sample.
+    let prefetching = 0;
+    const prefetchNeighbours = (request: { objectId: string; terrainRevision: string } & ProjectScope, asset: Asset,
+      source: { worldSpanXz: [number, number] | null; worldOriginXz: [number, number] | null }, resolution: number, limit = 256) => {
+      const ticket = ++prefetching;
+      const grids = isRemoteDemPath(asset.path) ? [] : neighbourTerrainGrids(resolution, limit, budgetRef.current.eco);
+      if (!grids.length) return;
+      const key = terrainSampleKey(request, request.objectId, request.terrainRevision);
+      // A held sample stays valid while the terrain is unchanged: an edit may already be waiting on it.
+      const same = () => mounted && sameProject(viewport.current, request) &&
+        viewport.current.objects.some(object => object.id === request.objectId && object.terrainRevision === request.terrainRevision);
+      const wanted = () => ticket === prefetching && same();
+      const next = () => {
+        const grid = grids.shift();
+        if (grid === undefined || !wanted()) return;
+        const idle = window.requestIdleCallback ?? ((run: () => void) => window.setTimeout(run, 0));
+        idle(() => {
+          if (!wanted()) return;
+          readTerrain(key, asset, source, grid, same, limit).then(next, () => undefined);
+        }, { timeout: 4000 });
+      };
+      window.setTimeout(next, TERRAIN_PREFETCH_DELAY_MS);
+    };
+
     const preparePreviews = (choice: TerrainBackend) => {
       const { runtime: owner } = choice;
       const limit = choice.backend === "compatibility" ? 256 : choice.maxTextureDimension2D;
@@ -755,6 +784,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           validateTerrainPreview(preview, limit, request.resolution);
           if (!viewport.acceptTerrain(request, preview)) return;
           previews.delete(object.id);
+          prefetchNeighbours(request, asset, source, request.resolution, limit);
           publishGroundScale({ path: asset.path, metresPerUnit: preview.spanMetresPerUnit ?? null });
           previewsChanged(version => version + 1);
           invalidate();
