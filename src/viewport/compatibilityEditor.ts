@@ -547,8 +547,11 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         const next = spare ?? rasterPlanes(context!, width, height, sharing ? sharedColour(width * height) : undefined);
         spare = undefined;
         scratch.prepare(storage.opaque);
+        // The lanes' shared colour buffers live outside the planes. A resize holds the old and the new one.
+        const colours = new Set([next.shared?.colour, previous?.planes.shared?.colour]);
+        const colourBytes = [...colours].reduce((sum, buffer) => sum + (buffer?.byteLength ?? 0), 0);
         const live = activeBytes + next.bytes + sceneBytes + previousScene + storage.transient +
-          scratch.bytes + retained.attachments + width * height * 4;
+          scratch.bytes + retained.attachments + width * height * 4 + colourBytes;
         peak = Math.max(peak, live);
         const drawStart = costs ? performance.now() : 0;
         const threaded = !!pool?.usable && !!scene.lanes && !!next.shared && width * height >= laneMinPixels;

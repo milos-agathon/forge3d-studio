@@ -176,3 +176,13 @@ test("exhausted raster admission survives unrelated paints and explicit retry re
   assert.deepEqual(h.show(f).size, { width: 120, height: 100 });
   h.editor.dispose();
 });
+
+test("the peak includes the lanes' shared colour buffer, so it never reads below the retained bytes", () => {
+  const h = host({ lanes: 2 });
+  for (const [width, height] of [[120, 100], [160, 120]]) {
+    assert.ok(h.show(frame("A", width, height)));
+    const { retained, peak } = h.editor.memory();
+    assert.ok(retained > 0 && peak >= retained, JSON.stringify({ width, height, retained, peak }));
+  }
+  h.editor.dispose?.();
+});
