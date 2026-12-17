@@ -489,8 +489,11 @@ for (const kind of ["objects", "terrain", "fence", "draw"]) {
       t.after(() => gpu ? Object.defineProperty(navigator, "gpu", gpu) : delete navigator.gpu);
       v.onStatus = v.onPresentationInterrupted = () => {};
       const start = t.mock.method(v, "start", () => { v.holdsRuntimeSlot = true; });
-      const frame = { projectId: "p", projectGeneration: 1, settings: { mode: "solid" }, objects: [],
-        assetRevisions: new Map(), terrains: new Map(), dimensions: { width: 10, height: 10 }, camera: { x: 0 } };
+      const mesh = { id: "mesh", visible: true, meshRevision: "v1",
+        kind: { type: "mesh", source: { type: "gltf", asset: "file" }, material: { roughness: 0.3 } },
+        translation: [0, 0, 0], rotationDeg: [0, 0, 0], scale: [1, 1, 1] };
+      const frame = { projectId: "p", projectGeneration: 1, settings: { mode: "solid" }, objects: [mesh],
+        assetRevisions: new Map([["file", "v1"]]), terrains: new Map(), dimensions: { width: 10, height: 10 }, camera: { x: 0 } };
       const view = { frame, preference: "forge3d-web", compatibilityReady: true };
       v.sync(view);
       v.readback = owner;
@@ -514,14 +517,20 @@ for (const kind of ["objects", "terrain", "fence", "draw"]) {
       if (kind === "draw") {
         assert.equal(v.prepare(latest).backend, "unavailable");
       } else {
+        const preview = { id: mesh.id, translation: [1, 2, 3], rotationDeg: [0, 45, 0], scale: [2, 2, 2] };
+        const committed = { ...mesh, ...preview };
+        const placed = { ...moved.frame, objects: [committed] };
         for (const pose of [latest, moved, { ...moved, sampling: { terrainResolution: 64 },
-          frame: { ...moved.frame, dimensions: { width: 20, height: 20 } } }]) {
+          frame: { ...moved.frame, dimensions: { width: 20, height: 20 } } },
+          { ...moved, objectPreview: preview }, { ...moved, frame: placed }]) {
           assert.equal(v.prepare(pose).backend, "compatibility");
           assert.equal(start.mock.callCount(), 0);
         }
-        if (kind === "terrain") moved.frame = { ...moved.frame, assetRevisions: new Map([["mesh", "new"]]) };
-        else if (kind === "objects") moved.frame = { ...moved.frame, objects: [{ id: "mesh", kind: { type: "mesh" } }] };
-        else moved.frame = { ...moved.frame, settings: { ...moved.frame.settings, exposure: 3 } };
+        if (kind === "terrain") moved.frame = { ...placed, assetRevisions: new Map([["file", "v2"]]),
+          objects: [{ ...committed, meshRevision: "v2" }] };
+        else if (kind === "objects") moved.frame = { ...placed, objects: [{ ...committed,
+          kind: { ...mesh.kind, material: { roughness: 0.8 } } }] };
+        else moved.frame = { ...placed, settings: { ...placed.settings, exposure: 3 } };
       }
       assert.equal(v.prepare(moved).backend, "forge3d-web");
       assert.equal(v.prepare(moved).backend, "forge3d-web");

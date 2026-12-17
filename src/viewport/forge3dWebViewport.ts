@@ -519,11 +519,12 @@ export class ViewportReadback {
     ? this.pixels().then(pixels => this.encodePng(this.width, this.height, pixels)) : this.#web.screenshot()); }
 }
 
-// Object kinds include materials. Use the import revisions on the frame, since
-// releasing a failed runtime discards its decoded imports.
-function preparationInputs({ frame, objectPreview, mapGridOn, clay }: View) {
-  return JSON.stringify([frame.projectId, frame.projectGeneration, frame.objects, objectPreview,
-    frame.settings, clay, mapGridOn, [...frame.assetRevisions]]);
+// Kinds include materials and sources. Keep their frame revisions across runtime
+// release, but ignore both live and committed poses during Compatibility edits.
+function preparationInputs({ frame, mapGridOn, clay }: View) {
+  const objects = frame.objects.map(({ id, kind, visible, meshRevision, textureRevision, terrainAssetRevision }) =>
+    [id, kind, visible, meshRevision, textureRevision, terrainAssetRevision]);
+  return JSON.stringify([frame.projectId, frame.projectGeneration, objects, frame.settings, clay, mapGridOn]);
 }
 
 function drawInputs({ frame, sampling, mapGridOn }: View) {

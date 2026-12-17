@@ -1,4 +1,44 @@
 import { isDeepStrictEqual } from "node:util";
+import { checkFullCapture } from "./pipeline-recording.mjs";
+
+export function refreshCapture(previous, found) {
+  checkFullCapture(found);
+  const updated = refreshSources(previous, found);
+  refreshTerrainResolve(previous, found);
+  checkDescriptors(previous, found);
+  return updated;
+}
+
+// Each run numbers resources in creation order. Expand references within its
+// own record, including the bind groups nested in a pipeline layout.
+function resolveDescriptor(record, value) {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(item => resolveDescriptor(record, item));
+  if ("$ref" in value) {
+    const [, kind, index] = /^(modules|layouts|groups):(\d+)$/.exec(value.$ref) ?? [];
+    const entry = record[kind]?.[index];
+    if (!entry) throw Error(`Invalid descriptor reference ${value.$ref}`);
+    return resolveDescriptor(record, entry);
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveDescriptor(record, item)]));
+}
+
+export function checkDescriptors(previous, found) {
+  const differences = [];
+  for (const kind of ["render", "compute"]) {
+    const remaining = found[kind].map((entry, index) => ({ index, descriptor: resolveDescriptor(found, entry) }));
+    for (const [index, entry] of previous[kind].entries()) {
+      const descriptor = resolveDescriptor(previous, entry);
+      const slot = remaining.findIndex(item => isDeepStrictEqual(item.descriptor, descriptor));
+      if (slot < 0) differences.push(`Missing ${kind}:${index} (${entry.label})`);
+      else remaining.splice(slot, 1);
+    }
+    for (const { index, descriptor } of remaining) {
+      differences.push(`Unexpected ${kind}:${index} (${descriptor.label})`);
+    }
+  }
+  if (differences.length) throw Error(differences.join("\n"));
+}
 
 // Match the whole multiset before changing any recorded source or digest.
 export function refreshSources(previous, found) {

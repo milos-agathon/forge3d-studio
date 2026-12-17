@@ -1,7 +1,8 @@
 import { record, checkFullCapture } from "./p02/pipeline-recording.mjs";
-import { refreshSources as refreshModules, refreshTerrainResolve } from "./p02/refresh-sources.mjs";
+import { refreshCapture } from "./p02/refresh-sources.mjs";
 // Rebuilds src/viewport/webgpuPipelines.json after a forge3d-web update.
-// Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder> [--refresh-sources]
+// Usage: node scripts/capture-webgpu-pipelines.mjs <studio shell.exe> <empty output folder> [--refresh-sources|--scratch]
+// --scratch writes a full capture only to the output folder.
 // Use --refresh-sources when only the embedded WGSL line endings changed.
 // Keep the existing lane assignments, including deferred scatter and pick jobs.
 import { createHash } from "node:crypto";
@@ -11,7 +12,9 @@ import { launchStudio } from "./vp03/desktop.mjs";
 
 const [shellArg, outArg, mode] = process.argv.slice(2);
 const refreshSources = mode === "--refresh-sources";
-if (!shellArg || !outArg) throw Error("Usage: capture-webgpu-pipelines.mjs <shell.exe> <output folder>");
+if (!shellArg || !outArg || (mode && !refreshSources && mode !== "--scratch")) {
+  throw Error("Usage: capture-webgpu-pipelines.mjs <shell.exe> <output folder> [--refresh-sources|--scratch]");
+}
 const shell = resolve(shellArg), out = resolve(outArg), root = new URL("../", import.meta.url);
 await mkdir(join(out, "studio-profile"), { recursive: true });
 
@@ -65,15 +68,15 @@ try {
   if (refreshSources) {
     const previous = JSON.parse(await readFile(new URL("src/viewport/webgpuPipelines.json", root), "utf8"));
     await writeFile(join(out, "captured-modules.json"), JSON.stringify(found.modules, null, 2));
-    const updated = refreshModules(previous, found);
     await writeFile(join(out, "captured-pipelines.json"), JSON.stringify(found, null, 2));
-    refreshTerrainResolve(previous, found);
+    const updated = refreshCapture(previous, found);
     console.log("Refreshed shader sources", updated, "and terrain resolve");
     delete fields.asyncRender; // Capture metadata uses live indices, unlike the reviewed record.
     Object.assign(fields, previous, { runtime: fields.runtime });
   }
   const lines = Object.entries(fields).map(([key, value]) => `${JSON.stringify(key)}: ${Array.isArray(value)
     ? `[\n${value.map(entry => JSON.stringify(entry)).join(",\n")}\n]` : JSON.stringify(value)}`);
-  await writeFile(new URL("src/viewport/webgpuPipelines.json", root), `{\n${lines.join(",\n")}\n}\n`);
+  const destination = mode === "--scratch" ? join(out, "captured-pipelines.json") : new URL("src/viewport/webgpuPipelines.json", root);
+  await writeFile(destination, `{\n${lines.join(",\n")}\n}\n`);
   if (!refreshSources) console.log(`${found.render.length} render and ${found.compute.length} compute pipelines, ${found.picks.length} for picks`);
 } finally { await app.close(); }

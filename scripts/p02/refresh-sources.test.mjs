@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { refreshSources, refreshTerrainResolve } from "./refresh-sources.mjs";
+import { readFileSync } from "node:fs";
+import { refreshCapture, refreshSources, refreshTerrainResolve } from "./refresh-sources.mjs";
 
 const record = (...codes) => ({ modules: codes.map((code, index) => ({ code, label: String(index) })) });
 for (const codes of [["a", "b", "c"], ["a"], ["a", "c"], ["a", "a"]]) {
@@ -42,3 +43,40 @@ test("preview resolve requires a captured, non-pick pipeline and remaps its depe
   assert.equal(record.layouts[1].bindGroupLayouts[0].$ref, "groups:1");
   assert.deepEqual(record.picks, []);
 });
+
+const reviewed = JSON.parse(readFileSync(new URL("../../src/viewport/webgpuPipelines.json", import.meta.url)));
+const capture = () => structuredClone({ ...reviewed, asyncRender: [] });
+
+test("refresh accepts reordered descriptors and remapped dependencies, retaining the reviewed slots", () => {
+  const previous = structuredClone(reviewed);
+  const found = capture();
+  for (const kind of ["modules", "groups", "layouts", "compute", "render"]) found[kind].reverse();
+  const remap = id => {
+    const [kind, index] = id.split(":");
+    return kind + ":" + (found[kind].length - 1 - index);
+  };
+  found.picks = found.picks.map(remap);
+  const reordered = JSON.parse(JSON.stringify(found, (key, value) => key === "$ref" ? remap(value) : value));
+  assert.deepEqual(refreshCapture(previous, reordered), []);
+  assert.deepEqual(previous, reviewed);
+});
+
+for (const [name, change, reason] of [
+  ["missing picks", f => { f.picks = []; }, /pick/i],
+  ["unassigned async work", f => f.asyncRender.push("render:0"), /Async pipeline/],
+  ["changed render state", f => { f.render[0].multisample.count = 8; }, /render/],
+  ["changed compute entry", f => { f.compute[0].compute.entryPoint = "changed"; }, /compute/],
+  ["different vertex module", f => { f.render[0].vertex.module.$ref = "modules:1"; }, /render/],
+  ["different compute layout", f => { f.compute[0].layout.$ref = "layouts:0"; }, /compute/],
+  ["changed bind group", f => { f.groups[0].entries = []; }, /render/],
+  ["missing descriptor", f => f.compute.pop(), /compute/],
+  ["additional descriptor", f => f.render.push(f.render[0]), /render/],
+  ["duplicated descriptor", f => { f.compute[1] = f.compute[0]; }, /compute/],
+  ["broken reference", f => { f.compute[0].layout.$ref = "layouts:999"; }, /reference/],
+]) {
+  test("refresh rejects " + name, () => {
+    const found = capture();
+    change(found);
+    assert.throws(() => refreshCapture(structuredClone(reviewed), found), reason);
+  });
+}
