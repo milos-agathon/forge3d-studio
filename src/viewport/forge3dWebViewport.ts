@@ -543,6 +543,7 @@ export class ForgeTerrainViewport {
   private awaitedObjectPipelines?: Promise<void>;
   private objectsInstalled?: Forge3DRuntime;
   private preparing?: { owner: ViewportReadback; revision: string; generation: number; ready: Promise<void> };
+  private terrainWait?: { owner: ViewportReadback; revision: string; generation: number };
   private warmedMarkers?: string;
   private preparationError?: { revision: string; error: unknown };
   // Objects inside the view frustum on the last traced frame (P02 rebuild census).
@@ -695,7 +696,7 @@ export class ForgeTerrainViewport {
     this.waitingForReads = undefined;
     // An outgoing runtime's objects-ready callback must not redraw its replacement.
     this.awaitedObjectPipelines = this.objectsInstalled = undefined;
-    this.preparing = this.warmedMarkers = this.preparationError = undefined;
+    this.preparing = this.terrainWait = this.warmedMarkers = this.preparationError = undefined;
     this.surfaceRetries = 0;
     if (readback) readback.overlay = readback.map = readback.grid = undefined;
     // A thrown JS GPU call can leave a borrowed WASM object that rejects
@@ -1544,6 +1545,31 @@ export class ForgeTerrainViewport {
     return true;
   }
 
+  // The terrain-only MSAA resolve uses a cached blitter too. Its completion
+  // must wake the viewport independently of the much slower object shaders.
+  private terrainReady(owner: ViewportReadback, revision: string, web: Forge3DRuntime) {
+    const { pending, failed, ready, generation } = web.prepareObjectPipelines();
+    if (!pending && !failed) {
+      this.terrainWait = undefined;
+      return true;
+    }
+    const last = this.terrainWait;
+    if (last?.owner === owner && last.revision === revision && last.generation === generation) {
+      void ready.catch(() => {});
+      return false;
+    }
+    const request = this.terrainWait = { owner, revision, generation };
+    const current = () => this.terrainWait === request && this.owns(owner);
+    void waitForPreparation(ready, current, performance.now() + deferredLimitMs)
+      .catch(error => { if (current()) this.preparationError = { revision, error }; })
+      .then(() => {
+        if (!current()) return;
+        this.terrainWait = undefined;
+        this.invalidate();
+      });
+    return false;
+  }
+
   private holdObjects(owner: ViewportReadback, revision: string, preparation: ReturnType<Forge3DRuntime["prepareObjectPipelines"]>) {
     const { generation, ready } = preparation;
     const request = { owner, revision, generation, ready };
@@ -1838,6 +1864,11 @@ export class ForgeTerrainViewport {
         }
       }
       if (objectPipelines) status = "Viewport forge3d-web · Preparing objects" + adjustment;
+      if (this.objects!.batches.length) this.terrainWait = undefined;
+      else if (!this.terrainReady(owner, revision, web)) {
+        if (!this.submitted && !this.recovery) this.report(objectPipelines ? status : "Viewport forge3d-web · Preparing terrain");
+        return { submitted: false };
+      }
       if (compactMap && stagedObjects && !this.objects!.solid) this.settleMaterialCapture(web);
       if (!objectPipelines && this.objects!.records.size && this.objectsInstalled !== web) {
         this.objectsInstalled = web;

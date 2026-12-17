@@ -291,3 +291,20 @@ test("held generations invalidate exactly once for the current scene", async t =
   assert.equal(h.viewport.preparing, undefined);
   assert.deepEqual(h.invalidations, [h.owner]);
 });
+
+test("terrain resolve wakes a held viewport once before object warm-up finishes", async t => {
+  const h = redraw(t);
+  const resolve = Promise.withResolvers();
+  let pending = 1;
+  const web = { prepareObjectPipelines: () => ({ generation: 1, pending, ready: resolve.promise }) };
+  assert.equal(h.viewport.terrainReady(h.owner, "scene", web), false);
+  assert.equal(h.viewport.terrainReady(h.owner, "scene", web), false);
+  pending = 0;
+  resolve.resolve();
+  await flush();
+  assert.deepEqual(h.invalidations, [h.owner]);
+  assert.equal(h.viewport.terrainReady(h.owner, "scene", web), true);
+  await h.ready();
+  await h.yieldFrame();
+  assert.deepEqual(h.invalidations, [h.owner, h.owner]);
+});
