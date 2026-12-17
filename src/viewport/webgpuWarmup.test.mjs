@@ -188,3 +188,61 @@ test("a device that wasn't prepared has no pending object pipelines", async () =
   assert.equal(warm.pendingObjectPipelines(device), undefined);
   assert.equal(warm.pendingObjectPipelines(undefined), undefined);
 });
+
+// One unique non-object pipeline stands in for a recorded pick pipeline.
+const pickIndex = recorded.render.findIndex(entry => entry.label === "fs_surface");
+const withPicks = async () => ({ ...recorded, picks: [...recorded.picks ?? [], `render:${pickIndex}`] });
+
+test("pick pipelines hold neither the device nor the objects", async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const original = compileRender;
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    if (entry.label === "fs_surface") await held;
+    return original.call(this, entry);
+  };
+  try {
+    warm.keepDeviceReady("low-power", withPicks);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    assert.equal(device.from, "warm");
+    await warm.pendingObjectPipelines(device);
+    assert.equal(warm.pendingObjectPipelines(device), undefined);
+    const picks = warm.pendingPickPipelines(device);
+    assert.ok(picks instanceof Promise);
+    release();
+    await picks;
+    assert.equal(warm.pendingPickPipelines(device), undefined);
+    assert.equal(log.filter(x => x === "render" || x === "compute").length, recorded.render.length + recorded.compute.length);
+  } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
+});
+
+test("pick pipelines start after every object pipeline has started", async () => {
+  const started = [], original = compileRender;
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    started.push(entry.label);
+    await settle();
+    return original.call(this, entry);
+  };
+  try {
+    warm.keepDeviceReady("low-power", withPicks);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    await warm.pendingPickPipelines(device);
+    const lastObject = started.lastIndexOf("scatter-pipeline");
+    assert.ok(lastObject >= 0 && started.indexOf("fs_surface") > lastObject);
+  } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
+});
+
+test("a failed pick pipeline settles, and the runtime compiles it itself", async () => {
+  const original = compileRender;
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    if (entry.label === "fs_surface") throw Error("compile failed");
+    return original.call(this, entry);
+  };
+  try {
+    warm.keepDeviceReady("low-power", withPicks);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    await warm.pendingPickPipelines(device);
+    assert.equal(warm.pendingPickPipelines(device), undefined);
+    assert.equal(warm.pendingObjectPipelines(device), undefined);
+  } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
+});

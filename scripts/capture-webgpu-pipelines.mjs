@@ -17,7 +17,9 @@ function record() {
     return /webgpuPipelines/.test(String(resource?.url ?? resource))
       ? Promise.resolve(new Response("", { status: 404 })) : fetch.call(this, resource, init);
   };
-  const found = window.__pipelines = { devices: [], modules: [], groups: [], layouts: [], render: [], compute: [] };
+  // Pipelines first seen after the scene has settled belong to picking. They
+  // are listed under "picks" and compile after the terrain is shown (P02).
+  const found = window.__pipelines = { devices: [], modules: [], groups: [], layouts: [], render: [], compute: [], picks: [], phase: "open" };
   const ids = new WeakMap(), seen = new Map();
   const plain = value => {
     if (value === null || typeof value !== "object") return value;
@@ -33,7 +35,11 @@ function record() {
     GPUDevice.prototype[name] = function (descriptor) {
       const result = original.call(this, descriptor), entry = plain(descriptor);
       const key = kind + JSON.stringify({ ...entry, label: undefined });
-      if (!seen.has(key)) seen.set(key, `${kind}:${found[kind].push(entry) - 1}`);
+      if (!seen.has(key)) {
+        const id = `${kind}:${found[kind].push(entry) - 1}`;
+        seen.set(key, id);
+        if (found.phase === "pick" && (kind === "render" || kind === "compute")) found.picks.push(id);
+      }
       ids.set(result, seen.get(key));
       return result;
     };
@@ -68,7 +74,22 @@ try {
   await until(`!!document.querySelector('.viewport[data-terrain-ready="true"]')`);
   // Capture and highlight pipelines follow the first frame.
   await new Promise(done => setTimeout(done, 20_000));
-  const { devices, ...found } = await cdp.evaluate("window.__pipelines");
+  // Picks near a terrain edge draw an object mask and a depth marker. Click a
+  // grid of points so that several picks take that path.
+  await cdp.evaluate(`window.__pipelines.phase = "pick"`);
+  const box = await cdp.evaluate(`(() => { const r = document.querySelector(".viewport canvas.viewport-canvas:not([hidden])").getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`);
+  const mouse = (type, x, y, extra = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, ...extra });
+  for (const fy of [.45, .6, .75]) for (const fx of [.3, .45, .6, .75]) {
+    const x = Math.round(box.x + box.w * fx), y = Math.round(box.y + box.h * fy);
+    await mouse("mouseMoved", x, y);
+    await new Promise(done => setTimeout(done, 150));
+    await mouse("mousePressed", x, y, { button: "left", buttons: 1, clickCount: 1 });
+    await mouse("mouseReleased", x, y, { button: "left", buttons: 0, clickCount: 1 });
+    await new Promise(done => setTimeout(done, 1_500));
+  }
+  await new Promise(done => setTimeout(done, 10_000));
+  const { devices, phase, ...found } = await cdp.evaluate("window.__pipelines");
+  if (!found.picks.length) throw Error("No pick pipelines were recorded");
   if (devices.length !== 1) throw Error(`Expected one device request, found ${devices.length}`);
   const { dependencies } = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
   const tarball = await readFile(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
@@ -76,5 +97,5 @@ try {
   const lines = Object.entries(fields).map(([key, value]) => `${JSON.stringify(key)}: ${Array.isArray(value)
     ? `[\n${value.map(entry => JSON.stringify(entry)).join(",\n")}\n]` : JSON.stringify(value)}`);
   await writeFile(new URL("src/viewport/webgpuPipelines.json", root), `{\n${lines.join(",\n")}\n}\n`);
-  console.log(`${found.render.length} render and ${found.compute.length} compute pipelines`);
+  console.log(`${found.render.length} render and ${found.compute.length} compute pipelines, ${found.picks.length} for picks`);
 } finally { await app.close(); }

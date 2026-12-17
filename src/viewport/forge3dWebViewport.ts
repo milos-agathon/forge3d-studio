@@ -7,7 +7,7 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { dropPreparedDevice, pendingObjectPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
+import { dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
 import { buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
@@ -226,12 +226,12 @@ class ViewportReadback {
     return result;
   }
 
-  // A warm-up device may still be compiling the scatter pipelines (P01). Any
-  // scatter batch drawn before they finish, even a pick marker, makes the
-  // runtime compile them on the GPU process's main thread and stalls every
-  // frame. Wait inside the tracked read: draws hold the displayed frame meanwhile.
+  // A warm-up device may still be compiling the object and pick pipelines
+  // (P01, P02). A mask or depth-marker pass drawn before they finish makes the
+  // runtime compile them on the GPU process's main thread, which stalls every
+  // frame for seconds. Wait inside the tracked read: draws hold the displayed frame meanwhile.
   private async objectPipelines(current?: () => boolean) {
-    const pending = pendingObjectPipelines(this.device);
+    const pending = pendingPickPipelines(this.device);
     if (!pending) return;
     await pending;
     this.checkCurrent(current);
