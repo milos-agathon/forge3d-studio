@@ -1,20 +1,20 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "ffc5ce977c4f1fb53fc0812b0bd805b6a56e59af",
-  "tree": "8ef7232936ffc5d7bbaea66f9fdbd66c8c9a8761",
-  "package": "forge3d-web-ffc5ce97-p2async-studio.tgz",
+  "commit": "e49c37701e718e1423a5cd0591eb1e9338d96adc",
+  "tree": "1d339c133d93b5ecc2568736383bf0e7147f1ca2",
+  "package": "forge3d-web-e49c3770-p2async-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
     "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
     "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "a3827370d74b2bbb293c6ee05a617ca62bab894c180c1ee00c3a6cb1f6ee0d54",
-  "integrity": "sha512-cwhETMI4ZHRmBypzjTgLoMRUmEVoL+BPVIllmusHo2oGD7MMuqhpw2J/6a7hyKNGjPxDZKxCLupGhTLdMv/svA==",
+  "sha256": "f4ecbe3bb65a6e9889d4b2e16d22619895c3a72fe80ed049314776eb045eb0e7",
+  "integrity": "sha512-m4zKvmInzvVZ8D/2WZ1fd2QsU5u0lRSJIuaN/NrVR5vd0jW84oLI+Dg8mjCglKVkuzAq7/bZFaFZKC+6nBw6TQ==",
   "artifacts": {
     "dist/index.js": "07ba2dd84246874bf55d653a19f185790b3b284ead546e9493c35dfded83ee18",
     "dist/forge3d_web.js": "0395a28bad3630d6bd50cd04d800fdc9b4ca05bbfbceb4383eeeb5fff0dac9f5",
-    "dist/forge3d_web_bg.wasm": "60439c72b65e86c40cdeb037b1bcdde171a777151c8410c383fdbc6d5af02379",
+    "dist/forge3d_web_bg.wasm": "a923ad1d628f4b7bc39c9bb9044b0d432169d58661399f5e9ea87c798ac3d681",
     "types/index.d.ts": "66fa7c00aaa20a9afe9d6ea48b24a05999c27bf78d5faa6e3c499363847dcc44",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
