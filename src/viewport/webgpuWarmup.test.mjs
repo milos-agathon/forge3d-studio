@@ -16,7 +16,7 @@ class FakeDevice {
   createShaderModule(entry) { return { module: entry }; }
   createBindGroupLayout(entry) { return { group: entry }; }
   createPipelineLayout(entry) { assert.ok(entry.bindGroupLayouts.every(x => x.group)); return { layout: entry }; }
-  async createRenderPipelineAsync(entry) { assert.ok(entry.vertex.module.module && entry.layout.layout); log.push("render"); return entry; }
+  async createRenderPipelineAsync(entry) { assert.ok(entry.vertex.module.module && (entry.layout === "auto" || entry.layout.layout)); log.push("render"); return entry; }
   async createComputePipelineAsync(entry) { assert.ok(entry.compute.module.module); log.push("compute"); return entry; }
 }
 const compileRender = FakeDevice.prototype.createRenderPipelineAsync;
@@ -31,6 +31,10 @@ const runtime = (descriptor = recorded.device, described = adapterInfo) => async
   new GPUAdapter("runtime", described).requestDevice(descriptor);
 const load = async () => recorded;
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
+const total = recorded.render.length + recorded.compute.length;
+// The terrain waits for every pipeline except the four object pipelines and the pick pipelines.
+const terrainCount = total - 4 - recorded.picks.length;
+const compiled = () => log.filter(x => x === "render" || x === "compute").length;
 
 beforeEach(async () => {
   log = []; live = new Set(); fail = undefined; adapterInfo = info;
@@ -45,14 +49,15 @@ test("the record belongs to the vendored runtime", () => {
   const { dependencies } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
   const tarball = readFileSync(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
   assert.equal(recorded.runtime, createHash("sha256").update(tarball).digest("hex"));
-  assert.deepEqual([recorded.render.length, recorded.compute.length], [19, 13]);
+  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [28, 13, 7]);
 });
 
 test("a runtime receives the prepared device once", async () => {
   warm.keepDeviceReady("low-power", load);
   const first = await warm.withPreparedDevice("low-power", runtime());
   assert.equal(first.from, "warm");
-  assert.equal(log.filter(x => x === "render" || x === "compute").length, 32);
+  await warm.pendingPickPipelines(first);
+  assert.equal(compiled(), total);
   assert.equal(GPUAdapter.prototype.requestDevice, native);
   assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "runtime");
   warm.refillPreparedDevice();
@@ -158,12 +163,13 @@ test("the device is handed over before the object pipelines finish", async () =>
     const device = await warm.withPreparedDevice("low-power", runtime());
     assert.equal(device.from, "warm");
     // Every pipeline the terrain needs is compiled. The four object pipelines are still compiling.
-    assert.equal(log.filter(x => x === "render" || x === "compute").length, 28);
+    assert.equal(compiled(), terrainCount);
     const pending = warm.pendingObjectPipelines(device);
     assert.ok(pending instanceof Promise);
     release();
     await pending;
-    assert.equal(log.filter(x => x === "render" || x === "compute").length, 32);
+    await warm.pendingPickPipelines(device);
+    assert.equal(compiled(), total);
     assert.equal(warm.pendingObjectPipelines(device), undefined);
   } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
 });
@@ -191,7 +197,7 @@ test("a device that wasn't prepared has no pending object pipelines", async () =
 
 // One unique non-object pipeline stands in for a recorded pick pipeline.
 const pickIndex = recorded.render.findIndex(entry => entry.label === "fs_surface");
-const withPicks = async () => ({ ...recorded, picks: [...recorded.picks ?? [], `render:${pickIndex}`] });
+const withPicks = async () => ({ ...recorded, picks: [`render:${pickIndex}`] });
 
 test("pick pipelines hold neither the device nor the objects", async () => {
   let release;
@@ -212,7 +218,7 @@ test("pick pipelines hold neither the device nor the objects", async () => {
     release();
     await picks;
     assert.equal(warm.pendingPickPipelines(device), undefined);
-    assert.equal(log.filter(x => x === "render" || x === "compute").length, recorded.render.length + recorded.compute.length);
+    assert.equal(compiled(), total);
   } finally { FakeDevice.prototype.createRenderPipelineAsync = original; }
 });
 

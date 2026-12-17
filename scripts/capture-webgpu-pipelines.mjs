@@ -66,8 +66,12 @@ try {
     await until(`!!${agent(id)} && !${agent(id)}.disabled`);
     await cdp.evaluate(`${agent(id)}.click()`);
   };
+  // Scripts for new documents need the Page domain.
+  await cdp.send("Page.enable");
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${record})()` });
-  await cdp.evaluate(`localStorage.setItem("studio.performance.tier", "eco"); localStorage.setItem("studio.viewport.renderer", "forge3d-web")`);
+  // High records every Eco pipeline, as well as the grid pipelines and the
+  // unlit variants that picks draw. Eco picks found no new ones (P02).
+  await cdp.evaluate(`localStorage.setItem("studio.performance.tier", "high"); localStorage.setItem("studio.viewport.renderer", "forge3d-web")`);
   await cdp.send("Page.reload");
   await until("!!window.__pipelines");
   for (const id of ["menu.file", "file.new", "new.preset.swiss"]) await click(id);
