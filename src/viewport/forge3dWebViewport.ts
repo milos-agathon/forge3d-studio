@@ -11,7 +11,7 @@ import { sceneSun } from "./lighting";
 import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
-import { buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
+import { warmMarkerPass, buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
 import { base64ToArrayBuffer, loadAssetScene, type ReadMesh } from "./assets";
 import { assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { bridge } from "../bridge/env";
@@ -182,6 +182,26 @@ export { queryTerrainDataset };
 
 // Display mutations on the pinned facade are synchronous only outside a capture.
 // All Studio GPU reads go through this handle, including development diagnostics.
+class PendingMarker extends Error {
+  readonly ready: Promise<void>;
+  constructor(ready: Promise<void>) { super("Preparing pick pipelines"); this.ready = ready; }
+}
+
+// The timer belongs to the waiter. A retired owner never depends on a
+// browser compilation promise settling before it can finish teardown.
+function waitForPreparation(ready: Promise<void>, current: () => boolean, end: number) {
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = () => {
+      if (!current()) reject(new DOMException("Retired pipeline request", "AbortError"));
+      else if (performance.now() >= end) reject(new Error("Object pipeline preparation timed out"));
+      else timer = setTimeout(poll, Math.min(100, end - performance.now()));
+    };
+    poll();
+    ready.then(() => { clearTimeout(timer); resolve(); }, error => { clearTimeout(timer); reject(error); });
+  });
+}
+
 export class ViewportReadback {
   #web: Forge3DRuntime;
   #idle?: Promise<void>;
@@ -243,10 +263,12 @@ export class ViewportReadback {
   private async objectPipelines(current?: () => boolean) {
     const pending = pendingPickPipelines(this.device);
     if (!pending) return;
-    let settled = false;
-    void pending.then(() => { settled = true; });
-    for (const end = performance.now() + deferredLimitMs; !settled && this.live && current?.() !== false &&
-      performance.now() < end;) await Promise.race([pending, new Promise(resolve => setTimeout(resolve, 100))]);
+    try {
+      await waitForPreparation(pending, () => this.live && current?.() !== false, performance.now() + deferredLimitMs);
+    } catch (error) {
+      // Fixed warm-up is advisory. Exact marker readiness is required below.
+      this.checkCurrent(current);
+    }
     this.checkCurrent(current);
   }
 
@@ -300,14 +322,17 @@ export class ViewportReadback {
     }
     const web = this.#web;
     this.restore([
-      () => web.setScatterBatches(submitted.scene.batches),
-      () => web.setMaterials(submitted.scene.materials),
       () => web.setLighting(lights),
+      () => web.setMaterials(submitted.scene.materials),
+      () => web.setScatterBatches(submitted.scene.batches),
       // Release the mask and depth marker allocations before readmitting the
       // framebuffer-sized vector pass under the original scene's budget.
       () => { if (display.vectors) this.setVectors(display.vectors); },
     ]);
-    if (this.live && (this.map || this.overlay || this.grid || display.vectors)) this.presentDisplay();
+    if (this.live) {
+      this.requirePrepared();
+      if (this.map || this.overlay || this.grid || display.vectors) this.presentDisplay();
+    }
   }
 
   mapHit(pixel: Pixel, current: () => boolean) {
@@ -363,9 +388,46 @@ export class ViewportReadback {
     }, current);
   }
 
+  private requirePrepared() {
+    const preparation = this.#web.prepareObjectPipelines();
+    if (preparation.failed || preparation.pending) throw new PendingMarker(preparation.ready);
+  }
+
+  private async markerRead<T>(operation: () => Promise<T>, current: () => boolean) {
+    const end = performance.now() + deferredLimitMs;
+    for (;;) {
+      try { return await this.track(operation, current); }
+      catch (error) {
+        if (!(error instanceof PendingMarker)) throw error;
+        // The operation's finally block has restored display state. Release
+        // the tracked read before waiting, so a newer draw can cancel us.
+        await waitForPreparation(error.ready, () => this.live && current(), end);
+        this.checkCurrent(current);
+      }
+    }
+  }
+
+  warmMarkers(module: WebModule, submitted: SubmittedFrame, lights: LightingSnapshot,
+    display: DisplayVectors, current: () => boolean) {
+    if (!current() || this.idle || !submitted.scene.drawn.length) return;
+    const web = this.#web;
+    const dark = new module.LightCollection();
+    dark.setExposure(0);
+    const mask = warmMarkerPass(module, submitted.scene);
+    try {
+      if (display.vectors) this.setVectors(null);
+      web.setLighting(dark.snapshot());
+      web.setMaterials(mask.materials);
+      web.setScatterBatches(mask.batches);
+      void web.prepareObjectPipelines().ready.catch(error => console.warn("Marker preparation failed", error));
+    } finally {
+      this.restoreScene(submitted, lights, display, current);
+    }
+  }
+
   readObjectMask(module: WebModule, id: string, submitted: SubmittedFrame, lights: LightingSnapshot,
     display: ReturnType<typeof helperVectors>, current: () => boolean) {
-    return this.track(async () => {
+    return this.markerRead(async () => {
       await this.objectPipelines(current);
       const web = this.#web;
       const dark = new module.LightCollection();
@@ -377,6 +439,7 @@ export class ViewportReadback {
         const maskPass = objectMaskPass(module, submitted.scene, objectId => objectId === id, ground);
         web.setMaterials(maskPass.materials);
         web.setScatterBatches(maskPass.batches);
+        this.requirePrepared();
         const rgba = await this.readGpu(web.readRgba()), mask = new Uint8Array(rgba.length / 4);
         for (let i = 0; i < mask.length; i++) {
           const p = i * 4;
@@ -395,7 +458,7 @@ export class ViewportReadback {
   // GPU actually rasterized, even if the centre ray hits a different face.
   readPixelDepth(module: WebModule, submitted: SubmittedFrame, pixel: Pixel, depths: PixelDepthHints,
     display: ReturnType<typeof helperVectors>, lights: LightingSnapshot, current: () => boolean, owner?: string) {
-    return this.track(async () => {
+    return this.markerRead(async () => {
       await this.objectPipelines(current);
       const web = this.#web, { camera } = submitted;
       const dark = new module.LightCollection();
@@ -421,6 +484,7 @@ export class ViewportReadback {
           }, { name: "pick-depth", materialIndex, color: [1, 1, 1, 1] });
           try {
             web.setScatterBatches([...batches, triangle.toBatch()]);
+            this.requirePrepared();
             const rgba = await this.readGpu(web.readRgba());
             const red = rgba[offset] - rgba[offset + 1];
             // The black marker must hide every sample of the picked object.
@@ -478,6 +542,9 @@ export class ForgeTerrainViewport {
   // Object pipelines this viewport waits for before installing objects (P01).
   private awaitedObjectPipelines?: Promise<void>;
   private objectsInstalled?: Forge3DRuntime;
+  private preparing?: { owner: ViewportReadback; revision: string; generation: number; ready: Promise<void> };
+  private warmedMarkers?: string;
+  private preparationError?: { revision: string; error: unknown };
   // Objects inside the view frustum on the last traced frame (P02 rebuild census).
   private inFrustum?: Set<string>;
   private lastEye?: THREE.Vector3Tuple;
@@ -628,6 +695,7 @@ export class ForgeTerrainViewport {
     this.waitingForReads = undefined;
     // An outgoing runtime's objects-ready callback must not redraw its replacement.
     this.awaitedObjectPipelines = this.objectsInstalled = undefined;
+    this.preparing = this.warmedMarkers = this.preparationError = undefined;
     this.surfaceRetries = 0;
     if (readback) readback.overlay = readback.map = readback.grid = undefined;
     // A thrown JS GPU call can leave a borrowed WASM object that rejects
@@ -1285,17 +1353,8 @@ export class ForgeTerrainViewport {
               this.setVectors(web,null);
               this.boxKey = undefined;
             }
-            const start = performance.now();
             web.setMaterials(scene.materials);
             web.setScatterBatches(scene.batches);
-            // Once per runtime: when the first objects reach the screen (P01).
-            if (scene.records.size && this.objectsInstalled !== web) {
-              this.objectsInstalled = web;
-              performance.measure("forge3d:load:objects-installed", { start, end: performance.now(), detail: scene.records.size });
-            }
-            // W11 sizes its actual HDR capture on the first draw with the new
-            // batches. Resolve its temporary reservation before readmitting W12.
-            if (compactMap && !scene.solid) this.settleMaterialCapture(web);
           },
           // scene.drawn already holds the staged list. Rebuild it next draw.
           abandon: () => { this.objectsKey = undefined; },
@@ -1485,7 +1544,19 @@ export class ForgeTerrainViewport {
     return true;
   }
 
-  private redrawWhenObjectsReady(owner: ViewportReadback, objectPipelines: Promise<void>) {
+  private holdObjects(owner: ViewportReadback, revision: string, preparation: ReturnType<Forge3DRuntime["prepareObjectPipelines"]>) {
+    const { generation, ready } = preparation;
+    const request = { owner, revision, generation, ready };
+    this.preparing = request;
+    const current = () => this.preparing === request && this.preparing.generation === generation &&
+      this.preparing.revision === revision && this.owns(owner);
+    const barrier = waitForPreparation(ready, current, performance.now() + deferredLimitMs)
+      .catch(error => { if (current()) this.preparationError = { revision, error }; });
+    this.redrawWhenObjectsReady(owner, barrier, current);
+    return barrier;
+  }
+
+  private redrawWhenObjectsReady(owner: ViewportReadback, objectPipelines: Promise<void>, current = () => true) {
     if (this.awaitedObjectPipelines === objectPipelines) return;
     this.awaitedObjectPipelines = objectPipelines;
     void objectPipelines.then(async () => {
@@ -1495,8 +1566,9 @@ export class ForgeTerrainViewport {
       do {
         for (let idle = this.readback?.idle; idle; idle = this.readback?.idle) await idle;
         await new Promise(resolve => setTimeout(resolve, 0));
-        if (this.awaitedObjectPipelines !== objectPipelines || !this.owns(owner)) return;
+        if (this.awaitedObjectPipelines !== objectPipelines || !this.owns(owner) || !current()) return;
       } while (this.readback?.idle);
+      this.preparing = undefined;
       this.awaitedObjectPipelines = undefined;
       this.invalidate();
     });
@@ -1628,7 +1700,7 @@ export class ForgeTerrainViewport {
       // A warm-up device may still be compiling the scatter pipelines that draw
       // objects (P01). The terrain is shown without them until they finish, so
       // the runtime never compiles them on the GPU process's main thread.
-      const objectPipelines = objects.length
+      let objectPipelines = objects.length
         ? pendingObjectPipelines(this.canvas.getContext("webgpu")?.getConfiguration()?.device) : undefined;
       if (objectPipelines) this.redrawWhenObjectsReady(owner, objectPipelines);
       const preparingAppearance = appearanceError ? undefined : drape && !image ? "Preparing imagery"
@@ -1639,7 +1711,7 @@ export class ForgeTerrainViewport {
         ? `WebGPU available · ${terrain.preview.resolution} × ${terrain.preview.resolution} terrain (${terrain.admission.requestedResolution} × ${terrain.admission.requestedResolution} requested)`
         : "WebGPU available";
       const adjustment = width < dimensions.width || height < dimensions.height ? ` · Preview limited to ${width} × ${height}` : "";
-      const status = `Viewport forge3d-web · ${previewError ?? waiting ?? preparingAppearance ?? ready}${adjustment}`;
+      let status = `Viewport forge3d-web · ${previewError ?? waiting ?? preparingAppearance ?? ready}${adjustment}`;
       if (declineWaitingDraw({ waiting, previewError, uploaded: !!this.uploaded, recovery: !!this.recovery, presented: this.runtimePresented })) {
         if (!this.submitted && !this.recovery) this.report(status, previewError);
         return { submitted: false };
@@ -1741,11 +1813,36 @@ export class ForgeTerrainViewport {
         ? { kind: "map", grid: mapGrid, edges: nearMapEdges(frameCamera.position[0], frameCamera.position[2]) }
         : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
       const { ready: imports, error: importError, importsPending } = this.prepareImports(view, objects);
-      // Objects stay out of the batches, picking and the visible list until their pipelines are ready.
+      // Camera changes do not supersede a scene. Rebuild faces at the
+      // current pose when installing the completed generation.
+      const revision = JSON.stringify([frame.projectId, frame.projectGeneration, objects, view.objectPreview,
+        [...imports.keys()], settings, iblKey, key, transform.translation, transform.scale]);
+      if (this.preparing && (this.preparing.revision !== revision || this.preparing.owner !== owner)) {
+        this.preparing = undefined;
+      }
+      if (this.preparationError?.revision !== revision) this.preparationError = undefined;
+      if (this.preparationError) throw this.preparationError.error;
+      if (this.preparing) objectPipelines = this.awaitedObjectPipelines;
       const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
-      const stagedObjects = this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
+      const stage = (list: ViewportObject[]) => this.submitObjects(web, list, imports, transform, view, frameCamera, sun.direction);
+      const compactMap = !!this.mapScratch;
+      const stagedObjects = stage(displayed);
+      const start = performance.now();
       if (!presentStaged([stagedTerrain, stagedObjects],
         () => this.setSunShadows(web, frameCamera, settings, transform.scale, presentedTerrain))) return { submitted: false };
+      if (displayed.length) {
+        const preparation = web.prepareObjectPipelines();
+        if (preparation.failed || preparation.pending) {
+          objectPipelines = this.holdObjects(owner, revision, preparation);
+          stage([])?.commit();
+        }
+      }
+      if (objectPipelines) status = "Viewport forge3d-web · Preparing objects" + adjustment;
+      if (compactMap && stagedObjects && !this.objects!.solid) this.settleMaterialCapture(web);
+      if (!objectPipelines && this.objects!.records.size && this.objectsInstalled !== web) {
+        this.objectsInstalled = web;
+        performance.measure("forge3d:load:objects-installed", { start, end: performance.now(), detail: this.objects!.records.size });
+      }
       previewError ??= importError;
       const mapped = presentedTerrain && presentedTerrain.upload.terrain === view.mapTerrain;
       const strokes = mapped ? view.mapStrokes : undefined;
@@ -1854,6 +1951,11 @@ export class ForgeTerrainViewport {
       this.incompleteSurface = false;
       this.surfaceRetries = 0;
       this.recovery = undefined;
+      if (!objectPipelines && !importsPending && this.objects!.drawn.length && this.warmedMarkers !== revision) {
+        const submitted = this.submitted;
+        this.warmedMarkers = revision;
+        owner.warmMarkers(this.module!, submitted, this.lights!.snapshot(), this.display!, () => this.submissionCurrent(submitted));
+      }
       if (presentedTerrain && drape && draped) drape.presented = draped;
       this.presentedAppearance = { skyIntensity: appliedSky, iblEnvironmentRevision: appliedSky ? source?.assetRevision : undefined,
         backgroundIntensity, backgroundEnvironmentRevision: backgroundIntensity ? source?.assetRevision : undefined,

@@ -37,6 +37,7 @@ function stuckPick(t) {
   const device = { lost: loss.promise, pending: new Promise(() => {}) };
   const runtime = {
     getCapabilities: () => ({ deviceState: "ready" }),
+    prepareObjectPipelines: () => ({ pending: 0, ready: Promise.resolve(), generation: 1 }),
     setLighting() {}, setMaterials() {}, setScatterBatches() {},
     async readRgba() { reads++; return Uint8Array.of(255, 0, 0, 255); },
   };
@@ -219,4 +220,74 @@ test("Fit waits for a loading glTF and resumes on success or failure", () => {
   assert.deepEqual(fit({ error: "bad mesh", started: performance.now() }), bounds);
   // An import that never settles stops holding Fit after 30 s.
   assert.deepEqual(fit({ started: performance.now() - 31_000 }), bounds);
+});
+
+function coldMask() {
+  const calls = [], job = Promise.withResolvers();
+  let current = true, cold = true, marker = false, reads = 0;
+  const display = { batches: ["original"], materials: "original", drawn: [] };
+  const runtime = {
+    getCapabilities: () => ({ deviceState: "ready" }),
+    setLighting(value) { calls.push("light " + value); },
+    setMaterials(value) { calls.push("material " + value); },
+    setScatterBatches(value) { marker = value !== display.batches; calls.push(marker ? "marker" : "display"); },
+    prepareObjectPipelines() {
+      return marker && cold ? { generation: 1, pending: 1, ready: job.promise }
+        : { generation: 2, pending: 0, ready: Promise.resolve() };
+    },
+    async readRgba() { reads++; return Uint8Array.of(255, 0, 0, 255); },
+  };
+  const owner = new ViewportReadback(runtime, null, () => {}, null, null, { lost: new Promise(() => {}) });
+  const module = {
+    LightCollection: class { setExposure() {} snapshot() { return "dark"; } },
+    MaterialCollection: class { set() {} snapshot() { return "marker"; } },
+  };
+  const result = owner.readObjectMask(module, "mesh", { scene: display }, "original", {}, () => current);
+  return { owner, calls, result, reads: () => reads, cancel() { current = false; },
+    finish() { cold = false; job.resolve(); }, fail: job.reject };
+}
+
+test("cold pick restores display before waiting outside the read fence, then retries once", async () => {
+  const p = coldMask();
+  await flush();
+  assert.equal(p.owner.idle, undefined);
+  assert.equal(p.reads(), 0);
+  assert.deepEqual(p.calls.slice(-3), ["light original", "material original", "display"]);
+  p.finish();
+  assert.deepEqual(await p.result, Uint8Array.of(255));
+  assert.equal(p.reads(), 1);
+});
+
+test("a superseded marker never reads a newer submission", async () => {
+  const p = coldMask();
+  await flush();
+  p.cancel();
+  p.finish();
+  await assert.rejects(p.result, { name: "AbortError" });
+  assert.equal(p.reads(), 0);
+});
+
+test("a rejected marker cannot become a background hit", async () => {
+  const p = coldMask();
+  await flush();
+  p.fail(new Error("compile failed"));
+  await assert.rejects(p.result, /compile failed/);
+  assert.equal(p.reads(), 0);
+});
+
+test("held generations invalidate exactly once for the current scene", async t => {
+  const h = redraw(t);
+  const a = Promise.withResolvers(), b = Promise.withResolvers();
+  h.viewport.holdObjects(h.owner, "old", { generation: 4, pending: 1, ready: a.promise });
+  h.viewport.holdObjects(h.owner, "new", { generation: 6, pending: 2, ready: b.promise });
+  a.resolve();
+  await flush();
+  await h.yieldFrame();
+  assert.equal(h.viewport.preparing.generation, 6);
+  assert.deepEqual(h.invalidations, []);
+  b.resolve();
+  await flush();
+  await h.yieldFrame();
+  assert.equal(h.viewport.preparing, undefined);
+  assert.deepEqual(h.invalidations, [h.owner]);
 });

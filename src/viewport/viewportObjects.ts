@@ -498,6 +498,12 @@ export function objectMaskBatches(module: WebModule, scene: ObjectScene, marked:
   return batches;
 }
 
+// Marker colours and marker geometry are data. The material feature union
+// is identical for the depth triangle and every object ownership mask.
+export function warmMarkerPass(module: WebModule, scene: ObjectScene) {
+  return objectMaskPass(module, scene, () => false);
+}
+
 /** Force depth writes and emit a marker only after the display shader's
  * sidedness and sampled-alpha tests. Each alpha-blended surface that
  * contributes is eligible to win against both terrain and other objects. */

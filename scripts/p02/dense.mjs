@@ -1,0 +1,109 @@
+// P02 dense and transparent scene: batch-rebuild causes, frustum crossings, active frame gaps and picks.
+// Opens p2scene/dense.studio3d (41 objects incl. alpha-blended and transmissive glTF boxes) on each renderer and tier.
+// Motion: 3 s orbit drag, 12 wheel steps in and out (objects leave and re-enter the frustum), 2 s fly each way.
+// Rebuild census (WebGPU only, frame tracing on): every object-batch rebuild with its causes; frustum-only must be 0.
+// Picks: at 3 camera poses, each pick target (a distinct saturated hue) is found in a compositor capture and
+// clicked at its pixel nearest the hue centroid; the session selection must be exactly that object.
+// usage: node p2_dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>]
+import { mkdir, readFile, writeFile } from "node:fs/promises"; import { dirname, join, resolve } from "node:path"; import { parseArgs } from "node:util"; import { setTimeout as delay } from "node:timers/promises";
+import { launchStudio } from "../vp03/desktop.mjs";
+import { pixels } from "../phase-e/terrain_pixels.mjs";
+const { values } = parseArgs({ options: { exe: { type: "string" }, out: { type: "string" }, scene: { type: "string" }, only: { type: "string", default: "." } } });
+const exe = resolve(values.exe), out = resolve(values.out), scene = resolve(values.scene), all = []; await mkdir(out, { recursive: true });
+const targets = JSON.parse(await readFile(join(dirname(scene), "picks.json"), "utf8"));
+const hueOf = ([r, g, b]) => { const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min; if (!d) return [0, 0, max];
+  const h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4; return [(h * 60 + 360) % 360, d / max, max]; };
+// The glTF opaque (orange, ~30 deg) and blended (blue, ~215 deg) boxes share hues with two targets: leave those out.
+const usable = targets.filter(t => t.id === "07fa0b0e-177a-43dd-a74b-17c8f67bd8af").map(t => ({ ...t, hue: hueOf(t.baseColor)[0] }));
+for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["eco", "high"]) {
+  const id = `dense-${tier}-${renderer}`; if (!new RegExp(values.only).test(id)) continue;
+  const dir = join(out, id); await mkdir(join(dir, "profile"), { recursive: true });
+  const app = await launchStudio({ shell: exe, root: dirname(exe), endpoint: new URL("http://127.0.0.1:0"), dir: join(dir, "user"), webviewProfile: join(dir, "webview"), blocked: true, packaged: true, deviceScaleFactor: null, env: { FORGE3D_STUDIO_PROFILE_DIR: join(dir, "profile") } });
+  const { cdp } = app, ev = e => cdp.evaluate(e), row = { id, picks: [], phases: {} }; all.push(row);
+  const until = async (e, ms = 60000) => { for (const end = Date.now() + ms; ; await delay(20)) { const v = await ev(e); if (v) return v; if (Date.now() > end) throw Error("timeout " + e.slice(0, 160)); } };
+  const mouse = (type, x, y, o = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, ...o });
+  const key = (k, type, code, vk) => cdp.send("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: vk });
+  try {
+    await cdp.send("Page.enable"); await until(`!!document.querySelector('[data-agent-id="menu.file"]')`);
+    await ev(`localStorage.setItem("studio.performance.tier","${tier}");localStorage.setItem("studio.viewport.renderer","${renderer}")`);
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.forge3dTraceViewportFrames = true; window.forge3dTracePresentation = true; window.__gaps = []; let last = performance.now();
+      const tick = t => { if (t - last > 100) __gaps.push([Math.round(last), Math.round(t - last)]); last = t; requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+      window.__m = []; if (window.GPUDevice) { const S = (o, n, tag) => { const f = o[n]; o[n] = function (...a) { const t = performance.now(); const r = f.apply(this, a); __m.push([tag, Math.round(t), a[0]?.label]); return r; }; };
+        S(GPUDevice.prototype, "createRenderPipeline", "sync-render"); S(GPUDevice.prototype, "createComputePipeline", "sync-compute");
+        const A = (o, n, tag) => { const f = o[n]; o[n] = function (...a) { const t = performance.now(); const p = f.apply(this, a); p.then(() => __m.push([tag, Math.round(t), a[0]?.label, Math.round(performance.now() - t)])); return p; }; };
+        A(GPUDevice.prototype, "createRenderPipelineAsync", "async-render"); A(GPUBuffer.prototype, "mapAsync", "map"); }` });
+    row.opened = await ev(`__TAURI_INTERNALS__.invoke("open_project", { path: ${JSON.stringify(scene)} }).then(s => s?.project?.scene?.objects?.length ?? null, e => "error: " + e)`);
+    await cdp.send("Page.reload"); await delay(500); await cdp.send("Page.bringToFront");
+    await until(`/available|compatibility/i.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "") && !/Preparing|Loading|Starting/.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "")`, 90000);
+    await delay(3000);
+    row.status = await ev(`document.querySelector("[data-viewport-backend]")?.textContent`);
+    const r = await ev(`(() => { const r = document.querySelector(".viewport canvas.viewport-canvas:not([hidden])").getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`);
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    const census = async (name, act) => {
+      const n = await ev(`({ e: performance.getEntries().length, g: __gaps.length, t: performance.now() })`);
+      await act(); await delay(600);
+      row.phases[name] = await ev(`(() => { const e = performance.getEntries().slice(${n.e});
+        const rebuilds = e.filter(m => m.name === "forge3d:viewport:batch-rebuild").map(m => m.detail);
+        const count = k => rebuilds.filter(d => d[k]).length;
+        const frames = e.filter(m => m.name.startsWith("forge3d:viewport:frame:")).map(m => m.startTime);
+        const intervals = frames.slice(1).map((t, i) => t - frames[i]);
+        return { rebuilds: rebuilds.length, frustumOnly: count("frustumOnly"), content: count("content"), faces: count("faces"), raster: count("raster"), order: count("order"), sun: count("sun"),
+          crossings: e.filter(m => m.name === "forge3d:viewport:frustum-crossing").reduce((s, m) => s + m.detail, 0),
+          crossingFrames: e.filter(m => m.name === "forge3d:viewport:frustum-crossing").length, frames: frames.length,
+          over500: intervals.filter(v => v > 500).length, worstFrameMs: Math.round(Math.max(0, ...intervals)),
+          rafGapsOver500: __gaps.slice(${n.g}).filter(g => g[1] > 500).length }; })()`);
+    };
+    const pickPass = async pose => {
+      const { data: png } = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });
+      await writeFile(join(dir, pose + ".png"), Buffer.from(png, "base64"));
+      const img = pixels(png), found = new Map();
+      for (let y = 2; y < img.height - 2; y += 2) for (let x = 2; x < img.width - 2; x += 2) {
+        const i = (y * img.width + x) * img.channels, [h, s, v] = hueOf([img.data[i], img.data[i + 1], img.data[i + 2]]);
+        // Leave out the toolbar, the axis gizmo and the bottom view buttons.
+        if (y < 60 || y > img.height - 100 || (x > img.width - 120 && y < 120) || s < .35 || v < 50) continue;
+        const t = usable.find(t => Math.abs(((h - t.hue + 540) % 360) - 180) < 12); if (!t) continue;
+        const list = found.get(t.id) ?? []; list.push([x, y]); found.set(t.id, list);
+      }
+      for (const t of usable) {
+        const list = found.get(t.id); if (!list || list.length < 30) continue;
+        const mx = list.reduce((s, p) => s + p[0], 0) / list.length, my = list.reduce((s, p) => s + p[1], 0) / list.length;
+        const [px, py] = list.reduce((b, p) => Math.hypot(p[0] - mx, p[1] - my) < Math.hypot(b[0] - mx, b[1] - my) ? p : b);
+        const selections = await ev('performance.getEntriesByName("forge3d:display:pick").length');
+        const before = await ev(`__TAURI_INTERNALS__.invoke("project_state").then(s => JSON.stringify(s.project.selection))`);
+        const clickedAt = Math.round(await ev("performance.now()"));
+        await mouse("mouseMoved", r.x + px, r.y + py); await mouse("mousePressed", r.x + px, r.y + py, { button: "left", buttons: 1, clickCount: 1 });
+        await mouse("mouseReleased", r.x + px, r.y + py, { button: "left", buttons: 0, clickCount: 1 });
+        let selection = null;
+        let answeredMs = null;
+        for (const end = Date.now() + 10000; Date.now() < end; await delay(40)) {
+          selection = await ev(`__TAURI_INTERNALS__.invoke("project_state").then(s => s.project.selection)`);
+          if ((JSON.stringify(selection) !== before || JSON.stringify(selection) === JSON.stringify([t.id])) && await ev(`performance.getEntriesByName("forge3d:display:pick").length > ${selections}`)) { answeredMs = Math.round(await ev("performance.now()")) - clickedAt; break; }
+        }
+        const fresh = await ev(`performance.getEntriesByName("forge3d:display:pick")[${selections}]?.detail?.object`);
+        const ok = fresh === t.id && answeredMs !== null && answeredMs <= 10000 && selection?.length === 1 && selection[0] === t.id;
+        row.picks.push({ pose, clickedAt, answeredMs, target: t.id, pixel: [px, py], pixels: list.length, selection, fresh, ok });
+        await writeFile(join(dir, `pick-${row.picks.length}.png`), Buffer.from(png, "base64"));
+        await mouse("mouseMoved", 4, 4); await delay(150);
+      }
+    };
+    await pickPass("initial");
+    await census("orbit", async () => { await mouse("mouseMoved", cx, cy); await mouse("mousePressed", cx, cy, { button: "left", buttons: 1, clickCount: 1 });
+      for (let i = 1; i <= 180; i++) { await mouse("mouseMoved", cx + 160 * Math.sin(i / 30), cy + 40 * Math.sin(i / 45), { button: "left", buttons: 1 }); await delay(16); }
+      await mouse("mouseReleased", cx, cy, { button: "left", buttons: 0, clickCount: 1 }); });
+    await pickPass("after-orbit");
+    await census("zoom", async () => { for (let i = 0; i < 24; i++) { await mouse("mouseWheel", cx + (i < 12 ? 120 : -120), cy, { deltaX: 0, deltaY: i < 12 ? -120 : 120 }); await delay(120); } });
+    await pickPass("after-zoom");
+    const fly = `document.querySelector('button[title^="Fly camera"]')`; await ev(`${fly}.click()`); await until(`${fly}.getAttribute("aria-pressed") === "true"`); await ev("document.activeElement?.blur()");
+    await census("fly", async () => { for (const [k, c, vk] of [["w", "KeyW", 87], ["s", "KeyS", 83]]) { await key(k, "keyDown", c, vk); await delay(2000); await key(k, "keyUp", c, vk); } });
+    await writeFile(join(dir, "after-fly.png"), Buffer.from((await cdp.send("Page.captureScreenshot", {format:"png", clip:{x:r.x,y:r.y,width:r.w,height:r.h,scale:1}})).data, "base64"));
+    await ev(`${fly}.click()`);
+    row.gpu = await ev(`__m`); row.gaps = await ev(`__gaps`); row.pickMarks = await ev(`performance.getEntriesByName("forge3d:display:pick").length`);
+    const phases = Object.values(row.phases);
+    row.summary = { rebuilds: phases.reduce((s, p) => s + p.rebuilds, 0), frustumOnly: phases.reduce((s, p) => s + p.frustumOnly, 0), crossings: phases.reduce((s, p) => s + p.crossings, 0),
+      over500: phases.reduce((s, p) => s + p.over500 + p.rafGapsOver500, 0), picks: `${row.picks.filter(p => p.ok).length}/${row.picks.length}` };
+    console.log(id, row.opened, JSON.stringify(row.summary), JSON.stringify(row.phases));
+  } catch (error) { row.error = String(error.stack ?? error).slice(0, 1500); console.log(id, "ERROR", row.error.slice(0, 300)); }
+  finally { await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1)); await app.close(); }
+}
+
+if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3)) process.exitCode = 1;

@@ -1,0 +1,297 @@
+--- a/src/backend/webgpu/webgpu_sys/gen_GpuDevice.rs
++++ b/src/backend/webgpu/webgpu_sys/gen_GpuDevice.rs
+@@ -286,7 +286,7 @@
+         descriptor: &GpuRenderPipelineDescriptor,
+     ) -> Result<GpuRenderPipeline, JsValue>;
+ 
+-    # [wasm_bindgen (method , structural , js_class = "GPUDevice" , js_name = createRenderPipelineAsync)]
++    # [wasm_bindgen (catch , method , structural , js_class = "GPUDevice" , js_name = createRenderPipelineAsync)]
+     #[doc = "The `createRenderPipelineAsync()` method."]
+     #[doc = ""]
+     #[doc = "[MDN Documentation](https://developer.mozilla.org/en-US/docs/Web/API/GPUDevice/createRenderPipelineAsync)"]
+@@ -298,7 +298,7 @@
+     pub fn create_render_pipeline_async(
+         this: &GpuDevice,
+         descriptor: &GpuRenderPipelineDescriptor,
+-    ) -> ::js_sys::Promise;
++    ) -> Result<::js_sys::Promise, JsValue>;
+ 
+     # [wasm_bindgen (method , structural , js_class = "GPUDevice" , js_name = createSampler)]
+     #[doc = "The `createSampler()` method."]
+--- a/src/backend/webgpu.rs
++++ b/src/backend/webgpu.rs
+@@ -2164,104 +2164,7 @@
+         &self,
+         desc: &crate::RenderPipelineDescriptor<'_>,
+     ) -> dispatch::DispatchRenderPipeline {
+-        let module = desc.vertex.module.inner.as_webgpu();
+-        let mapped_vertex_state = webgpu_sys::GpuVertexState::new(&module.module);
+-        insert_constants_map(
+-            &mapped_vertex_state,
+-            desc.vertex.compilation_options.constants,
+-        );
+-        if let Some(ep) = desc.vertex.entry_point {
+-            mapped_vertex_state.set_entry_point(ep);
+-        }
+-
+-        let buffers = desc
+-            .vertex
+-            .buffers
+-            .iter()
+-            .map(|vbuf| {
+-                let mapped_attributes = vbuf
+-                    .attributes
+-                    .iter()
+-                    .map(|attr| {
+-                        webgpu_sys::GpuVertexAttribute::new(
+-                            map_vertex_format(attr.format),
+-                            attr.offset as f64,
+-                            attr.shader_location,
+-                        )
+-                    })
+-                    .collect::<js_sys::Array>();
+-
+-                let mapped_vbuf = webgpu_sys::GpuVertexBufferLayout::new(
+-                    vbuf.array_stride as f64,
+-                    &mapped_attributes,
+-                );
+-                mapped_vbuf.set_step_mode(map_vertex_step_mode(vbuf.step_mode));
+-                mapped_vbuf
+-            })
+-            .collect::<js_sys::Array>();
+-
+-        mapped_vertex_state.set_buffers(&buffers);
+-
+-        let auto_layout = wasm_bindgen::JsValue::from(webgpu_sys::GpuAutoLayoutMode::Auto);
+-        let mapped_desc = webgpu_sys::GpuRenderPipelineDescriptor::new(
+-            &match desc.layout {
+-                Some(layout) => {
+-                    let layout = &layout.inner.as_webgpu().inner;
+-                    JsValue::from(layout)
+-                }
+-                None => auto_layout,
+-            },
+-            &mapped_vertex_state,
+-        );
+-
+-        if let Some(label) = desc.label {
+-            mapped_desc.set_label(label);
+-        }
+-
+-        if let Some(ref depth_stencil) = desc.depth_stencil {
+-            mapped_desc.set_depth_stencil(&map_depth_stencil_state(depth_stencil));
+-        }
+-
+-        if let Some(ref frag) = desc.fragment {
+-            let targets = frag
+-                .targets
+-                .iter()
+-                .map(|target| match target {
+-                    Some(target) => {
+-                        let mapped_format = map_texture_format(target.format);
+-                        let mapped_color_state =
+-                            webgpu_sys::GpuColorTargetState::new(mapped_format);
+-                        if let Some(ref bs) = target.blend {
+-                            let alpha = map_blend_component(&bs.alpha);
+-                            let color = map_blend_component(&bs.color);
+-                            let mapped_blend_state = webgpu_sys::GpuBlendState::new(&alpha, &color);
+-                            mapped_color_state.set_blend(&mapped_blend_state);
+-                        }
+-                        mapped_color_state.set_write_mask(target.write_mask.bits());
+-                        wasm_bindgen::JsValue::from(mapped_color_state)
+-                    }
+-                    None => wasm_bindgen::JsValue::null(),
+-                })
+-                .collect::<js_sys::Array>();
+-            let module = frag.module.inner.as_webgpu();
+-            let mapped_fragment_desc = webgpu_sys::GpuFragmentState::new(&module.module, &targets);
+-            insert_constants_map(&mapped_fragment_desc, frag.compilation_options.constants);
+-            if let Some(ep) = frag.entry_point {
+-                mapped_fragment_desc.set_entry_point(ep);
+-            }
+-            mapped_desc.set_fragment(&mapped_fragment_desc);
+-        }
+-
+-        let mapped_multisample = webgpu_sys::GpuMultisampleState::new();
+-        mapped_multisample.set_count(desc.multisample.count);
+-        mapped_multisample.set_mask(desc.multisample.mask as u32);
+-        mapped_multisample
+-            .set_alpha_to_coverage_enabled(desc.multisample.alpha_to_coverage_enabled);
+-        mapped_desc.set_multisample(&mapped_multisample);
+-
+-        let mapped_primitive = map_primitive_state(&desc.primitive);
+-        mapped_desc.set_primitive(&mapped_primitive);
+-
++        let mapped_desc = Self::map_render_pipeline(desc);
+         let render_pipeline = self.inner.create_render_pipeline(&mapped_desc).unwrap();
+ 
+         WebRenderPipeline {
+@@ -4055,3 +3958,126 @@
+ 
+     JsValue::from(obj)
+ }
++
++impl WebDevice {
++    fn map_render_pipeline(desc: &crate::RenderPipelineDescriptor<'_>) -> webgpu_sys::GpuRenderPipelineDescriptor {
++        let module = desc.vertex.module.inner.as_webgpu();
++        let mapped_vertex_state = webgpu_sys::GpuVertexState::new(&module.module);
++        insert_constants_map(
++            &mapped_vertex_state,
++            desc.vertex.compilation_options.constants,
++        );
++        if let Some(ep) = desc.vertex.entry_point {
++            mapped_vertex_state.set_entry_point(ep);
++        }
++
++        let buffers = desc
++            .vertex
++            .buffers
++            .iter()
++            .map(|vbuf| {
++                let mapped_attributes = vbuf
++                    .attributes
++                    .iter()
++                    .map(|attr| {
++                        webgpu_sys::GpuVertexAttribute::new(
++                            map_vertex_format(attr.format),
++                            attr.offset as f64,
++                            attr.shader_location,
++                        )
++                    })
++                    .collect::<js_sys::Array>();
++
++                let mapped_vbuf = webgpu_sys::GpuVertexBufferLayout::new(
++                    vbuf.array_stride as f64,
++                    &mapped_attributes,
++                );
++                mapped_vbuf.set_step_mode(map_vertex_step_mode(vbuf.step_mode));
++                mapped_vbuf
++            })
++            .collect::<js_sys::Array>();
++
++        mapped_vertex_state.set_buffers(&buffers);
++
++        let auto_layout = wasm_bindgen::JsValue::from(webgpu_sys::GpuAutoLayoutMode::Auto);
++        let mapped_desc = webgpu_sys::GpuRenderPipelineDescriptor::new(
++            &match desc.layout {
++                Some(layout) => {
++                    let layout = &layout.inner.as_webgpu().inner;
++                    JsValue::from(layout)
++                }
++                None => auto_layout,
++            },
++            &mapped_vertex_state,
++        );
++
++        if let Some(label) = desc.label {
++            mapped_desc.set_label(label);
++        }
++
++        if let Some(ref depth_stencil) = desc.depth_stencil {
++            mapped_desc.set_depth_stencil(&map_depth_stencil_state(depth_stencil));
++        }
++
++        if let Some(ref frag) = desc.fragment {
++            let targets = frag
++                .targets
++                .iter()
++                .map(|target| match target {
++                    Some(target) => {
++                        let mapped_format = map_texture_format(target.format);
++                        let mapped_color_state =
++                            webgpu_sys::GpuColorTargetState::new(mapped_format);
++                        if let Some(ref bs) = target.blend {
++                            let alpha = map_blend_component(&bs.alpha);
++                            let color = map_blend_component(&bs.color);
++                            let mapped_blend_state = webgpu_sys::GpuBlendState::new(&alpha, &color);
++                            mapped_color_state.set_blend(&mapped_blend_state);
++                        }
++                        mapped_color_state.set_write_mask(target.write_mask.bits());
++                        wasm_bindgen::JsValue::from(mapped_color_state)
++                    }
++                    None => wasm_bindgen::JsValue::null(),
++                })
++                .collect::<js_sys::Array>();
++            let module = frag.module.inner.as_webgpu();
++            let mapped_fragment_desc = webgpu_sys::GpuFragmentState::new(&module.module, &targets);
++            insert_constants_map(&mapped_fragment_desc, frag.compilation_options.constants);
++            if let Some(ep) = frag.entry_point {
++                mapped_fragment_desc.set_entry_point(ep);
++            }
++            mapped_desc.set_fragment(&mapped_fragment_desc);
++        }
++
++        let mapped_multisample = webgpu_sys::GpuMultisampleState::new();
++        mapped_multisample.set_count(desc.multisample.count);
++        mapped_multisample.set_mask(desc.multisample.mask as u32);
++        mapped_multisample
++            .set_alpha_to_coverage_enabled(desc.multisample.alpha_to_coverage_enabled);
++        mapped_desc.set_multisample(&mapped_multisample);
++
++        let mapped_primitive = map_primitive_state(&desc.primitive);
++        mapped_desc.set_primitive(&mapped_primitive);
++
++        mapped_desc
++    }
++}
++
++impl crate::Device {
++    /// Start browser compilation. The future owns the mapped descriptor's promise.
++    pub fn create_webgpu_render_pipeline_async(
++        &self,
++        desc: &crate::RenderPipelineDescriptor<'_>,
++    ) -> Pin<Box<dyn Future<Output = Result<crate::RenderPipeline, JsValue>>>> {
++        let mapped = WebDevice::map_render_pipeline(desc);
++        let promise = self.inner.as_webgpu().inner.create_render_pipeline_async(&mapped);
++        Box::pin(async move {
++            let value = wasm_bindgen_futures::JsFuture::from(promise?).await?;
++            let pipeline = WebRenderPipeline {
++                inner: value.dyn_into::<webgpu_sys::GpuRenderPipeline>()?,
++                ident: crate::cmp::Identifier::create(),
++            };
++            Ok(crate::RenderPipeline { inner: pipeline.into() })
++        })
++    }
++}
+--- a/src/util/texture_blitter.rs
++++ b/src/util/texture_blitter.rs
+@@ -50,6 +50,15 @@
+ 
+     /// Returns a new [`TextureBlitter`] with given settings.
+     pub fn build(self) -> TextureBlitter {
++        let device = self.device;
++        let (pipeline, finish) = self.build_with(|desc| device.create_render_pipeline(desc));
++        finish(pipeline)
++    }
++
++    /// Build with a caller-provided compiler, allowing asynchronous completion.
++    pub fn build_with<T>(self, compile: impl FnOnce(&RenderPipelineDescriptor<'_>) -> T)
++        -> (T, impl FnOnce(RenderPipeline) -> TextureBlitter + 'static)
++    {
+         let sampler = self.device.create_sampler(&SamplerDescriptor {
+             label: Some("wgpu::util::TextureBlitter::sampler"),
+             address_mode_u: AddressMode::ClampToEdge,
+@@ -98,9 +107,7 @@
+             });
+ 
+         let shader = self.device.create_shader_module(include_wgsl!("blit.wgsl"));
+-        let pipeline = self
+-            .device
+-            .create_render_pipeline(&RenderPipelineDescriptor {
++        let pipeline = compile(&RenderPipelineDescriptor {
+                 label: Some("wgpu::util::TextureBlitter::pipeline"),
+                 layout: Some(&pipeline_layout),
+                 vertex: VertexState {
+@@ -134,11 +141,7 @@
+                 cache: None,
+             });
+ 
+-        TextureBlitter {
+-            pipeline,
+-            bind_group_layout,
+-            sampler,
+-        }
++        (pipeline, move |pipeline| TextureBlitter { pipeline, bind_group_layout, sampler })
+     }
+ }
+ 
