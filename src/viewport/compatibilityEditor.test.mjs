@@ -187,11 +187,20 @@ test("the peak includes the lanes' shared colour buffer, so it never reads below
   h.editor.dispose?.();
 });
 
-test("a refused frame's shared colour buffer counts in the peak", () => {
-  const h = host({ lanes: 2 });
+test("a refused frame's shared colour buffer and staged scene count in the peak", () => {
+  // A large mesh makes the staged scene dominate, so the peak must include it.
+  const triangles = 20000, positions = new Float64Array(triangles * 9);
+  for (let i = 0; i < triangles; i++) positions.set([-1, -1, -i / triangles, 1, -1, -i / triangles, 0, 1, -i / triangles], i * 9);
+  const options = { lanes: 2, readPrimitive: () => ({ positions }) };
+  const shown = host(options);
+  assert.ok(shown.show(frame()));
+  const scene = shown.editor.memory().scene;
+  shown.editor.dispose?.();
+  assert.ok(scene > 100000, String(scene));
+  const h = host(options);
   h.refuse(10);
   assert.throws(() => h.show(frame()), /memory budget/i);
   const { retained, peak } = h.editor.memory();
-  assert.ok(retained > 0 && peak >= retained, JSON.stringify({ retained, peak }));
+  assert.ok(retained > 0 && peak >= retained + scene, JSON.stringify({ retained, peak, scene }));
   h.editor.dispose?.();
 });

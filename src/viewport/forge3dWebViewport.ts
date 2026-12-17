@@ -67,6 +67,7 @@ interface ImportedDraws {
   owner: ViewportReadback;
   draws?: ImportedPrimitive[];
   error?: string;
+  started: number;
 }
 interface EnvironmentIbl { snapshot?: IblSnapshot; error?: string }
 
@@ -123,6 +124,8 @@ interface SubmittedFrame {
   objectsHeld?: boolean;
   /** A glTF import of this frame is still loading. Its bounds aren't known yet. */
   importsPending?: boolean;
+  /** Imports whose draws this frame installed. Each new one is memory-verified. */
+  importsInstalled?: number;
   projectId: string | null;
   projectGeneration: number;
   width: number;
@@ -134,6 +137,8 @@ interface SubmittedFrame {
 
 const emptyTransform = { translation: [0, 0, 0] as [number, number, number], scale: 1 };
 const selectionWarningPrefix = "Selection outline unavailable · ";
+/** The longest Fit waits for a glTF import that hasn't settled. */
+const importWaitMs = 30_000;
 const skippedFrame = Symbol("WebGPU skipped a frame");
 const maxSurfaceRetries = 3;
 
@@ -558,7 +563,8 @@ export class ForgeTerrainViewport {
     for (const [id, record] of frame.scene.records) {
       if (frame.visibleIds.includes(id) && record.bounds) bounds.union(record.bounds);
     }
-    if (bounds.isEmpty()) return;
+    // Without Fit, a scene whose objects are still held is navigable before its bounds are known.
+    if (bounds.isEmpty()) return complete || !(frame.objectsHeld || frame.importsPending) ? undefined : bounds;
     const a = runtimeToStudio(bounds.min.toArray(), frame.placement);
     const b = runtimeToStudio(bounds.max.toArray(), frame.placement);
     return new THREE.Box3().setFromPoints([new THREE.Vector3(...a), new THREE.Vector3(...b)]);
@@ -1187,7 +1193,7 @@ export class ForgeTerrainViewport {
       if (!cached) {
         const owner = this.readback!;
         const source = assetSource(view.frame, file, meshRevision);
-        const entry: ImportedDraws = { source, node, owner };
+        const entry: ImportedDraws = { source, node, owner, started: performance.now() };
         this.imports.set(id, entry);
         cached = entry;
         const { decodePng } = this.module!;
@@ -1201,6 +1207,8 @@ export class ForgeTerrainViewport {
         }).catch(cause => {
           if (current()) entry.error = `Could not load ${file.name} · ${viewportErrorReason(cause)}`;
         }).finally(() => { if (current()) this.invalidate(); });
+        // Fit stops waiting for an import that never settles: redraw at the deadline.
+        setTimeout(() => { if (current() && !entry.draws && !entry.error) this.invalidate(); }, importWaitMs);
       }
       if (cached.draws) ready.set(id, cached.draws);
       error ??= cached.error;
@@ -1711,8 +1719,11 @@ export class ForgeTerrainViewport {
         ? { kind: "map", grid: mapGrid, edges: nearMapEdges(frameCamera.position[0], frameCamera.position[2]) }
         : modellingGridVisible(frame) ? { kind: "modelling" } : undefined;
       const { ready: imports, error: importError } = this.prepareImports(view, objects);
-      const importsPending = objects.some(object => object.kind.type === "mesh" && object.kind.source.type === "gltf" &&
-        !imports.has(object.id) && !!this.imports.get(object.id) && !this.imports.get(object.id)!.error);
+      const importsPending = objects.some(object => {
+        const entry = object.kind.type === "mesh" && object.kind.source.type === "gltf" && !imports.has(object.id)
+          ? this.imports.get(object.id) : undefined;
+        return !!entry && !entry.error && performance.now() - entry.started < importWaitMs;
+      });
       // Objects stay out of the batches, picking and the visible list until their pipelines are ready.
       const displayed = objectPipelines ? [] : objects.filter(object => object.kind.type !== "mesh" || object.kind.source.type !== "gltf" || imports.has(object.id));
       const stagedObjects = this.submitObjects(web, displayed, imports, transform, view, frameCamera, sun.direction);
@@ -1777,7 +1788,7 @@ export class ForgeTerrainViewport {
           this.submitted?.source.terrains !== frame.terrains || this.submitted?.source.dimensions !== dimensions ||
           this.verifyUpload || this.submitted?.mapRevision !== this.mapRevision ||
           // Installing held-back objects allocates their batches and materials (P01).
-          !!this.submitted?.objectsHeld !== !!objectPipelines || !!this.submitted?.importsPending !== importsPending) {
+          !!this.submitted?.objectsHeld !== !!objectPipelines || this.submitted?.importsInstalled !== imports.size) {
         const report = web.getMemoryReport();
         const actual = this.memoryInUse(web, report);
         const {ledger} = this.admitted.target;
@@ -1824,7 +1835,7 @@ export class ForgeTerrainViewport {
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
         placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
-        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld: !!objectPipelines, importsPending };
+        ground, terrain: presentedTerrain, grid, backdrop, objectsHeld: !!objectPipelines, importsPending, importsInstalled: imports.size };
       this.canvas.hidden = false;
       this.uploadsCurrent = true;
       this.incompleteSurface = false;

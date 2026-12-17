@@ -137,6 +137,7 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   // Ready means every attempt in the group finished or failed. A compile that never
   // settles must not hold the objects or the picks for good: past the limit the
   // runtime compiles what is left itself.
+  const timers: ReturnType<typeof setTimeout>[] = [];
   const settle = (tasks: typeof deferred, name: string) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const all = Promise.allSettled(tasks.map(task => task.result)).then(results => {
@@ -145,6 +146,7 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     });
     const late = new Promise<void>(resolve => {
       timer = setTimeout(() => { console.info(`WebGPU ${name} pipeline warm-up timed out`); resolve(); }, deferredLimitMs);
+      timers.push(timer);
     });
     return Promise.race([all, late]).finally(() => clearTimeout(timer));
   };
@@ -158,7 +160,8 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     if (error) throw Error(error.message);
     return pipelines;
   });
-  return { terrain, objects, picks };
+  // A discarded or lost device stops its group deadlines.
+  return { terrain, objects, picks, stop: () => timers.forEach(clearTimeout) };
 }
 
 /** Object pipelines still compiling on this device, or undefined once they are done. */
@@ -183,7 +186,9 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
   let device: GPUDevice | undefined, abandoned = false;
   let named: (value: string | undefined) => void = () => {};
   const adapter = new Promise<string | undefined>(resolve => { named = resolve; });
+  let stopDeadlines = () => {};
   const discard = () => {
+    stopDeadlines();
     abandoned = true;
     if (prepared?.discard === discard) prepared = undefined;
     device?.destroy();
@@ -204,7 +209,9 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         lost = true;
         if (prepared?.discard === discard) prepared = undefined;
       });
-      const { terrain, objects, picks } = compilePipelines(created, recorded);
+      const { terrain, objects, picks, stop } = compilePipelines(created, recorded);
+      stopDeadlines = stop;
+      void created.lost.then(stop);
       const pending = objects.then(() => {
         if (objectCompiles.get(created) === pending) objectCompiles.delete(created);
         performance.mark("forge3d:warmup:objects-ready");
@@ -263,9 +270,12 @@ export async function withPreparedDevice<T>(power: GPUPowerPreference, create: (
   const spare = prepared;
   if (!spare) return create();
   prepared = undefined;
+  // Claimed from the moment the spare is taken, so a repeated keepDeviceReady can't
+  // prepare a second device during the handover. Released unless a runtime adopts it.
+  claimed = true;
   const prototype = GPUAdapter.prototype, request = prototype.requestDevice;
   // A replaced requestDevice must see the viewport's own request.
-  if (spare.power !== power || spare.request !== request) { spare.discard(); return create(); }
+  if (spare.power !== power || spare.request !== request) { claimed = false; spare.discard(); return create(); }
   let used = false;
   const restore = () => { if (prototype.requestDevice === answer) prototype.requestDevice = request; };
   async function answer(this: GPUAdapter, descriptor?: GPUDeviceDescriptor) {
@@ -276,14 +286,20 @@ export async function withPreparedDevice<T>(power: GPUPowerPreference, create: (
       const late = new Promise<undefined>(resolve => { timer = setTimeout(resolve, limitMs); });
       const device = await Promise.race([spare!.ready, late]);
       clearTimeout(timer);
-      if (device) { used = true; claimed = true; return device; }
+      if (device) { used = true; return device; }
     }
     return request.call(this, descriptor);
   }
   prototype.requestDevice = answer;
-  try { return await create(); }
-  finally {
+  let adopted = false;
+  try {
+    const result = await create();
+    adopted = used;
+    return result;
+  } finally {
     restore();
+    // A failed creation destroyed or never took the device: warm up again on request.
+    if (!adopted) claimed = false;
     if (!used) spare.discard();
   }
 }

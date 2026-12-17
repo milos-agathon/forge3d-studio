@@ -288,3 +288,33 @@ test("a runtime holding the prepared device gets no second one beside it", async
   assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "warm");
   assert.equal(log.filter(x => x === "device:warm").length, 2);
 });
+
+test("no second device starts while the prepared one is being handed over", async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const original = FakeDevice.prototype.createComputePipelineAsync;
+  FakeDevice.prototype.createComputePipelineAsync = async function (entry) { await held; return original.call(this, entry); };
+  try {
+    warm.keepDeviceReady("low-power", load);
+    const handover = warm.withPreparedDevice("low-power", runtime());
+    await settle();
+    warm.keepDeviceReady("low-power", load);
+    await settle();
+    release();
+    assert.equal((await handover).from, "warm");
+    assert.equal(log.filter(x => x === "device:warm").length, 1);
+  } finally { FakeDevice.prototype.createComputePipelineAsync = original; }
+});
+
+test("a runtime that fails after taking the prepared device lets the warm-up start again", async () => {
+  warm.keepDeviceReady("low-power", load);
+  await assert.rejects(warm.withPreparedDevice("low-power", async () => {
+    const device = await runtime()();
+    assert.equal(device.from, "warm");
+    device.destroy();
+    throw Error("startup allocation refused");
+  }), /refused/);
+  warm.keepDeviceReady("low-power", load);
+  await settle();
+  assert.equal(log.filter(x => x === "device:warm").length, 2);
+});

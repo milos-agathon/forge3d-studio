@@ -262,11 +262,7 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
   }, () => { sharing = false; });
   /** One colour buffer serves every generation. Each frame is copied into its own ImageData. */
   function sharedColour(pixels: number) {
-    if (colour.length !== pixels * 4) {
-      colour = new Uint8ClampedArray(new SharedArrayBuffer(pixels * 4));
-      // The buffer stays held even if the rest of this frame's allocation is refused.
-      peak = Math.max(peak, retainedMemory().retained);
-    }
+    if (colour.length !== pixels * 4) colour = new Uint8ClampedArray(new SharedArrayBuffer(pixels * 4));
     return colour;
   }
   /** Each distinct colour buffer counts once: the lanes' current one and any a kept generation still holds. */
@@ -557,7 +553,12 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
         if (!reuse) traceAllocation("compatibility-offer", {
           width, height, attempt: recovery.attempt, requestedWidth: size.width, requestedHeight: size.height,
         });
-        const next = spare ?? rasterPlanes(context!, width, height, sharing ? sharedColour(width * height) : undefined);
+        const shared = !spare && sharing ? sharedColour(width * height) : undefined;
+        // The staged scene and the shared colour buffer are live even if the planes are refused.
+        const before = new Set([shared, previous?.planes.shared?.colour]);
+        peak = Math.max(peak, activeBytes + sceneBytes + previousScene + storage.transient + scratch.bytes +
+          [...before].reduce((sum, buffer) => sum + (buffer?.byteLength ?? 0), 0));
+        const next = spare ?? rasterPlanes(context!, width, height, shared);
         spare = undefined;
         scratch.prepare(storage.opaque);
         // The lanes' shared colour buffers live outside the planes. A resize holds the old and the new one.

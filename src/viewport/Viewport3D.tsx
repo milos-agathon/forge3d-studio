@@ -706,6 +706,10 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     // A local DEM is sampled by a Python run on each new grid: 0.6 s for Bryce and 2.4 s for
     // Swiss on the reference host. Once a grid is shown, sample the slider's neighbouring steps
     // while the app is idle, one at a time, so the next resolution edit reuses a held sample.
+    const reducedTerrain = (id: string) => {
+      const shown = viewport.current.terrains.get(id);
+      return !!shown?.admission && shown.preview.resolution < shown.admission.requestedResolution;
+    };
     // One schedule per terrain. A new start for that terrain replaces its old one.
     const prefetching = new Map<string, number>();
     let prefetchTickets = 0;
@@ -725,7 +729,9 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       // tier, and no foreground request for it runs: speculation never competes with it.
       const wanted = () => prefetching.get(request.objectId) === ticket && same() &&
         viewport.current.objects.some(object => object.id === request.objectId && object.visible) &&
-        budgetRef.current.eco === eco && desired() === resolution && !previews.has(request.objectId);
+        budgetRef.current.eco === eco && desired() === resolution && !previews.has(request.objectId) &&
+        // No speculation above a grid the GPU had to reduce under memory pressure.
+        !reducedTerrain(request.objectId);
       const next = () => {
         const grid = grids.shift();
         if (grid === undefined || !wanted()) return;
