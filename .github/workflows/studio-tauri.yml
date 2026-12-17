@@ -35,6 +35,11 @@ jobs:
       - name: VP-01 and VP-03 viewport probe unit tests
         run: node --test scripts/vp01/*.test.mjs scripts/vp03/*.test.mjs
 
+      - name: Replay warm-up and timed faults in every motion runner
+        run: |
+          python3 -B scripts/phase-e/qi_extra_motion.py --check
+          node scripts/phase-e/replay_motion_matrix.mjs "$RUNNER_TEMP/motion-$GITHUB_RUN_ATTEMPT" python3
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -50,13 +55,16 @@ jobs:
         run: cargo fmt --check
 
       - name: Rust lint
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Check both readers and every renderer fixture without regenerating inputs
+        run: python3 -B scripts/phase-a/a04_conformance.py --worktree . --python-exe "$(command -v python3)" --out-dir "$RUNNER_TEMP/contract" --verify-fixtures
 
       - name: studio-core tests
-        run: cargo test -p studio-core
+        run: cargo test --locked -p studio-core
 
       - name: Large-scene transaction stress
-        run: cargo test -p studio-core -- --ignored --test-threads=1
+        run: cargo test --locked -p studio-core -- --ignored --test-threads=1
 
       - name: Phase F render queue retries and terminal states
         run: node --experimental-strip-types scripts/phase-f/f01_admission.mjs "$RUNNER_TEMP/admission"
@@ -65,7 +73,7 @@ jobs:
         run: node --experimental-strip-types --test scripts/phase-f/*.test.mjs
 
       - name: Shell unit tests (render payload, view override)
-        run: cargo test -p forge3d-studio-shell --lib
+        run: cargo test --locked -p forge3d-studio-shell --lib
 
   studio-cap-windows:
     name: Windows — mesh import cap and temp-file cleanup
@@ -80,7 +88,10 @@ jobs:
           components: rustfmt, clippy
 
       - name: Rust cap test on Windows
-        run: cargo test -p forge3d-studio-shell --lib mesh_import_accepts_above_the_old_cap_and_rejects_oversized_before_reading
+        run: cargo test --locked -p forge3d-studio-shell --lib mesh_import_accepts_above_the_old_cap_and_rejects_oversized_before_reading
+
+      - name: Windows diagnostic rotation, recovery and privacy
+        run: cargo test --locked -p forge3d-studio-shell --lib diagnostics::tests -- --test-threads=1
 
       - name: Phase F rollback, full history, clone allocation and stress
         run: cargo test --locked --manifest-path scripts/phase-f/transactions/Cargo.toml -- --include-ignored --test-threads=1 --nocapture
@@ -133,7 +144,7 @@ jobs:
 
       - name: pytest (render service, mesh composite, Phase B safeguards, Phase D integration, Phase E qualification)
         run: |
-          "$HOME/studio-venv/bin/python" -m pytest -q tests/test_phase_a_contract_conformance.py tests/test_rev3_checks.py
+          "$HOME/studio-venv/bin/python" -m pytest -q tests/test_phase_a_contract_conformance.py tests/test_rev3_checks.py tests/test_phase1_inputs.py tests/test_phase1_measurement.py tests/test_defect_gate.py
           "$HOME/studio-venv/bin/python" -m pytest tests/ -q --junitxml=pytest-studio-python.xml
 
   studio-contract-gpu:
@@ -151,6 +162,7 @@ jobs:
         with:
           lfs: true
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "24.4.0"
@@ -159,7 +171,13 @@ jobs:
         run: |
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-a/integrated_freeze.py engine --engine-repo D:\forge3d --out "$env:EVIDENCE-A01/engine"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-a/integrated_freeze.py studio --engine-receipt "$env:EVIDENCE-A01/engine/engine.json" --python-exe D:\forge3d\.venv\Scripts\python.exe --out "$env:EVIDENCE-A01/studio"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/phase-e/e01_matrix.py "$env:EVIDENCE" --studio-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-a/integrated_identity.py --shell target/debug/forge3d-studio-shell.exe --python-exe D:\forge3d\.venv\Scripts\python.exe --engine-repo D:\forge3d --out "$env:EVIDENCE/A02"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/rev3/verify_ci.py "$env:EVIDENCE" "${{ github.sha }}"
       - uses: actions/upload-artifact@v4
@@ -201,6 +219,10 @@ jobs:
         run: |
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-a/integrated_freeze.py engine --engine-repo D:\forge3d --out "$env:EVIDENCE/rev3/A01/engine"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-a/integrated_freeze.py studio --engine-receipt "$env:EVIDENCE/rev3/A01/engine/engine.json" --python-exe D:\forge3d\.venv\Scripts\python.exe --out "$env:EVIDENCE/rev3/A01/studio"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked -p forge3d-studio-shell
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run build
@@ -226,11 +248,31 @@ jobs:
           if ($env:FIELD) { $options += @('--field', $env:FIELD) }
           if ($env:FIELD_SHELL) { $options += @('--field-shell', $env:FIELD_SHELL) }
           python scripts/phase-e/run_e_evidence.py --out "$env:EVIDENCE/rev3/6.1/phase-e" @options
+      - name: Match both NSIS shells to this build and probe the packaged Offline interpreter
+        if: "!cancelled() && steps.qualification.outcome != 'skipped'"
+        shell: pwsh
+        run: |
+          $verified = "$env:EVIDENCE/rev3/6.1/phase-e/E02"
+          python -B scripts/phase-a/integrated_freeze.py payloads --out "$env:EVIDENCE/rev3/A01/studio" --provenance "$verified/packages" --extracted "$verified/extracted" --unbundled target/release/forge3d-studio-shell.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-a/integrated_identity.py --shell "$verified/extracted/Offline/forge3d-studio-shell.exe" --python-exe D:\forge3d\.venv\Scripts\python.exe --engine-repo D:\forge3d --out "$env:EVIDENCE/rev3/A02"
       - name: Replay both verified packages with isolated desktop profiles
         if: "!cancelled() && steps.qualification.outcome != 'skipped'"
         shell: pwsh
         run: |
           python scripts/rev3/desktop_matrix.py --out "$env:EVIDENCE" --e02 "$env:EVIDENCE/rev3/6.1/phase-e/E02" --baseline "$env:BASELINE" --field "$env:FIELD" --field-shell "$env:FIELD_SHELL"
+
+      - name: Rehearse local failure reports and uninstrumented mouse controls on the idle private desktop
+        if: "!cancelled() && steps.qualification.outcome != 'skipped'"
+        shell: pwsh
+        run: |
+          $native = Join-Path $env:RUNNER_TEMP "studio-mouse-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          & 'D:\forge3d\.venv\Scripts\python.exe' -I -m venv --without-pip $native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $probe = Join-Path $native 'Scripts\python.exe'
+          python -B -m pip --python $probe install --disable-pip-version-check --only-binary=:all: --no-deps --require-hashes -r scripts/phase-e/native-mouse-windows.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/phase-e/phase1_desktop.py --native-python $probe --e02 "$env:EVIDENCE/rev3/6.1/phase-e/E02" --out "$env:EVIDENCE/rev3/6.1/phase1-desktop"
 
   studio-python-gpu:
     name: Trusted GPU — Python render suites (NVIDIA Vulkan)

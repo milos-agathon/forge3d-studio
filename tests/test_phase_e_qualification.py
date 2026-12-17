@@ -18,14 +18,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -89,6 +86,26 @@ def test_e01_inventory_diff_detects_unexplained_coverage_loss():
     )
     assert explained["passed"] is True
     assert explained["unexplainedMissing"] == []
+
+
+def test_e01_requires_later_registrations_and_preserves_duplicate_occurrences():
+    sys.path.insert(0, str(REPO / "scripts" / "phase-e"))
+    from e01_inventory import compare_recorded_inventory, npm_inventory, rust_inventory, node_execution
+
+    fixture = {"suites": {"test": ["A"]}, "changes": {"test": {"B": "Added regression"}}}
+    for bad in (["A"], ["A", "B", "B"], ["B"], ["A", "B", "C"]):
+        assert not compare_recorded_inventory(fixture, "test", bad)["passed"]
+    assert compare_recorded_inventory(fixture, "test", ["B", "A"])["passed"]
+    assert npm_inventory("✔ A (1.0ms)\n✔ A (1.3ms)\n") == ["A", "A"]
+    assert rust_inventory("test a ... ok\ntest a ... ok\n")["collectedIds"] == ["a", "a"]
+
+    log = "✔ A (1.0ms)\n✔ B (1.2ms)\nℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n"
+    assert node_execution(log)["passed"]
+    for bad in (log.split("ℹ")[0], log + "ℹ pass 2\n", log.replace("tests 2", "tests 1"),
+                log.replace("pass 2", "pass 0"), log.replace("fail 0", "fail 1"),
+                log.replace("skipped 0", "skipped 1"), log.replace("todo 0", "todo 1"),
+                log.replace("cancelled 0", "cancelled 1")):
+        assert not node_execution(bad)["passed"]
 
 
 def test_e01_ci_workflow_registers_phase_e_and_starters_suites():

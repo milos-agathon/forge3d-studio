@@ -186,6 +186,7 @@ export function desktopProfile(dir, env, inherited = process.env) {
 export async function launchStudio({
   shell, origin, endpoint, dir, root, blocked, packaged = false,
   webviewProfile = join(dir, "webview"), deviceScaleFactor = 1, autoDebugPort = false, env = {},
+  suppressCrashReporter = false,
 }) {
   const startupTimeoutMs = Number(process.env.FORGE3D_STUDIO_QA_STARTUP_TIMEOUT_MS ?? 120_000);
   assert.ok(Number.isSafeInteger(startupTimeoutMs) && startupTimeoutMs > 0, "Invalid Studio startup watchdog");
@@ -199,6 +200,7 @@ export async function launchStudio({
   if (!autoDebugPort) debugEndpoint.port = String(port);
   const portFile = join(webviewProfile, "EBWebView", "DevToolsActivePort");
   const flags = [`--remote-debugging-address=${address}`, `--remote-debugging-port=${port}`];
+  if (suppressCrashReporter) flags.push("--disable-breakpad", "--disable-crash-reporter");
   if (deviceScaleFactor != null) flags.push(`--force-device-scale-factor=${deviceScaleFactor}`);
   if (blocked) flags.push("--disable-webgl");
   if (packaged) flags.push("--disable-background-networking", "--proxy-server=127.0.0.1:9",

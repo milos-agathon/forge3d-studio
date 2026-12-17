@@ -19,6 +19,9 @@ REPO = Path(__file__).resolve().parents[2]
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
 MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 REQUIREMENTS = ("E01", "E02", "E03", "E04", "E05")
+QUALIFICATION_SCOPES = (
+    "tests", "scripts", "samples", "docs/vp18-fixtures", ".github/workflows/studio-tauri.yml",
+)
 FIELD_SHELL = (MAIN_REPO / "output/playwright/anvil-peak/rev3/qualification-20261207T170938732Z"
                / "field-control/replay/target/release/forge3d-studio-shell.exe")
 
@@ -35,8 +38,9 @@ def snapshot() -> dict[str, Any]:
     raw = subprocess.check_output(["node", "--input-type=module", "-e",
         "import {snapshotPackagingSources} from './scripts/package-windows-inputs.mjs';"
         "console.log(JSON.stringify(await snapshotPackagingSources(process.cwd())));"], cwd=REPO)
-    files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z", "--",
-        "tests", "scripts", "samples", "docs/vp18-fixtures", ".github/workflows/studio-tauri.yml"], cwd=REPO)
+    files = subprocess.check_output(
+        ["git", "ls-files", "-co", "--exclude-standard", "-z", "--", *QUALIFICATION_SCOPES], cwd=REPO,
+    )
     checks = {}
     for name in sorted(set(files.decode("utf-8").split("\0")) - {""}):
         path = REPO / name

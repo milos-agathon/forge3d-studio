@@ -1,0 +1,1055 @@
+{
+  "schema": 1,
+  "revision": 20,
+  "asOf": "2026-12-16",
+  "scope": "Phase 1 intake with original and subsequent measurement failures. Final candidate review pending.",
+  "findings": [
+    {
+      "id": "DEF-0001",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "P03",
+        "E05"
+      ],
+      "title": "Warm-up stalls and an empty frame stream were accepted",
+      "build": "E05 59565aa184879382642f5a5a13529e76411fe24e86269eea448bfc9cc06278d7",
+      "reproduce": "Inject a delayed callback, mid-drive stall, late first mark, lost tail and empty frames during E05 warm-up.",
+      "original": {
+        "path": "original/DEF-0001-e05-faults.json",
+        "sha256": "1b9439fd9aca2837e1e18da35afbcc4c53b3c4b50bcd1877ea5b92e200968ef3"
+      },
+      "resolution": "Reject incomplete preparation and include both boundaries. Verify all paths on the frozen candidate.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "E05 rejects every injected stall in warm-up and takes and accepts the controls"
+      ]
+    },
+    {
+      "id": "DEF-0002",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "P03",
+        "0.1",
+        "6.7"
+      ],
+      "title": "Paired and release samplers could not be generated",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Generate before, after and release variants with the retained QI generator against this E05 source.",
+      "original": {
+        "path": "original/DEF-0002-failed-first-qi.json",
+        "sha256": "1218de3665bc68a4fefb0487dd6bb02cacb0fb5ecd5b5c3df2669c061d8f34f9"
+      },
+      "resolution": "Share the E05 implementation and inject a pinned configuration once. Repeat on the frozen candidate.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "before uses the collector's faults, controls and full interval trace on both renderers",
+        "after uses the collector's faults, controls and full interval trace on both renderers",
+        "release uses the collector's faults, controls and full interval trace on both renderers"
+      ]
+    },
+    {
+      "id": "DEF-0003",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "P01",
+        "P02"
+      ],
+      "title": "Ready state preceded visible terrain during cold load",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Start Swiss Eco on a clean WebView profile and compare ready against visible terrain.",
+      "original": {
+        "path": "original/DEF-0003-summary.json",
+        "sha256": "a46991646a12e51f87bbf35fcc4aa37db5f9f8a06d96ca609a8eb55905798500"
+      },
+      "resolution": "Hold readiness until actual terrain presentation and meet the cold-load and interaction budgets.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0004",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "P02",
+        "3.7"
+      ],
+      "title": "WebGPU flight stalled when the light reentered view",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Drive Swiss Eco fly through the first second and inspect frame gaps after scatter batch changes.",
+      "original": {
+        "path": "original/DEF-0004-frame-swiss-eco-webgpu-fly-1.json",
+        "sha256": "4260b90880aac759b64c3d1fd2d9d67782b5943fe020ecb2551ba6ab81dda647"
+      },
+      "resolution": "Retain the stable scatter batch fix and repeat with native inputs and the frozen display path.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0005",
+      "severity": 2,
+      "state": "open",
+      "owner": "Joint",
+      "tasks": [
+        "P04",
+        "P02"
+      ],
+      "title": "WebGPU eco retained memory after 100 project changes",
+      "build": "acaf9625afa1fd564a5303bc3ccb4db24acae743137fdee187bca571fd22f41e",
+      "reproduce": "Alternate Swiss and Bryce at the named tier and compare the first and last median memory windows.",
+      "original": {
+        "path": "original/DEF-0005-memory-cycles.json",
+        "sha256": "d064972ad80093e4d3608ec8e76ded9c227e0b2e4452abbd45fd7f5250f4b44e"
+      },
+      "resolution": "Identify retained allocations. Verify the 5% bound and the Compatibility alternative before any deferral.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0006",
+      "severity": 2,
+      "state": "open",
+      "owner": "Joint",
+      "tasks": [
+        "P04",
+        "P02"
+      ],
+      "title": "WebGPU high retained memory after 100 project changes",
+      "build": "acaf9625afa1fd564a5303bc3ccb4db24acae743137fdee187bca571fd22f41e",
+      "reproduce": "Alternate Swiss and Bryce at the named tier and compare the first and last median memory windows.",
+      "original": {
+        "path": "original/DEF-0006-memory-cycles.json",
+        "sha256": "e59a175b4d6df49aa952e274cdd329489317796210868537f27df9e0433b84af"
+      },
+      "resolution": "Identify retained allocations. Verify the 5% bound and the Compatibility alternative before any deferral.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0007",
+      "severity": 1,
+      "state": "open",
+      "owner": "Joint",
+      "tasks": [
+        "P09",
+        "B03"
+      ],
+      "title": "Visible built-in primitives do not reach native mesh collection",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Inspect scene_meshes and export a scene with a visible primitive. Source finding, pixel check pending.",
+      "original": {
+        "path": "original/DEF-0007-commands.rs",
+        "sha256": "27cf8df7c75c85f01a93d6db8856137505b682cf1da78ba7f6c52ec4ac8dc0e2"
+      },
+      "resolution": "Carry every required object through the handoff and verify dispositions, or refuse before file creation.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0008",
+      "severity": 1,
+      "state": "open",
+      "owner": "Joint",
+      "tasks": [
+        "P09",
+        "B03"
+      ],
+      "title": "Node-scoped glTF can be skipped during export",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Inspect skipped_node_scoped and compare a selected node in preview and still. Pixel check pending.",
+      "original": {
+        "path": "original/DEF-0008-studio_render.py",
+        "sha256": "4a1fe22531d71fefcf312d401bbac22cceea3b3edccb63b78238775b13004b27"
+      },
+      "resolution": "Implement selected-node handoff and verify transformed parents and occlusion.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0009",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "P09"
+      ],
+      "title": "Terrain-only notice can misdescribe the frame",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Check the Rendered mode notice for a scene containing a supported whole GLB.",
+      "original": {
+        "path": "original/DEF-0009-Viewport3D.tsx",
+        "sha256": "00cc13683c08449ecfd06e42ea12cd32c9964d0ace790cc2a2ea22bfb1a5640f"
+      },
+      "resolution": "Derive the notice from actual per-frame dispositions and verify no false omissions.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0010",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "6.1",
+        "E01",
+        "E03"
+      ],
+      "title": "Archive extraction depended on PATH order",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Run VP01 runtime checks with Git Bash tar ahead of Windows tar and an absolute drive path.",
+      "original": {
+        "path": "original/DEF-0010-vp01-vp03-unit.log",
+        "sha256": "b1293a5d42bf00c773f7c9b28316d0b72d6f012c120654d368ec90e99db613e1"
+      },
+      "resolution": "Use the native Windows tar directly and recheck with a conflicting PATH.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0011",
+      "severity": 2,
+      "state": "open",
+      "owner": "Joint",
+      "tasks": [
+        "6.1",
+        "E01",
+        "A01"
+      ],
+      "title": "C07 source preflight could not attest both fixture objects",
+      "build": "32ccbde3373d732620c44e7eee1bcb3b4ef7c050",
+      "reproduce": "Verify the engine revision and the two TIFF pointers and compare the restored bytes.",
+      "original": {
+        "path": "original/DEF-0011-test-source.json",
+        "sha256": "7964c76e4837cb6bb7f665f93e2ba6596e457e819df9ee1df6c9794255e11776"
+      },
+      "resolution": "Verify the repaired source before compiling. Repeat in the full collector.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0012",
+      "severity": 2,
+      "state": "open",
+      "owner": "Forge3D",
+      "tasks": [
+        "6.1",
+        "E01",
+        "C07"
+      ],
+      "title": "Upstream scene pacing fell below 20x",
+      "build": "32ccbde3373d732620c44e7eee1bcb3b4ef7c050",
+      "reproduce": "Run the registered scene pacing case with the final C07 wheel and reference host.",
+      "original": {
+        "path": "original/DEF-0012-scene-pacing.log",
+        "sha256": "db8fb9e433960e3571b9a0918bc4bc0eaa1aa2df14cc832960aaed749b0067f6"
+      },
+      "resolution": "Keep the original timing and rerun in isolation before resolving the engine gate.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0013",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "W.4",
+        "E04"
+      ],
+      "title": "Lifecycle rehearsal did not return a readable receipt",
+      "build": "61e4378f1f90d123ff15096a7c4902fedb8c4f21",
+      "reproduce": "Run the lifecycle guest and retrieve the digest-bound receipt. Inspect VM disk headroom.",
+      "original": {
+        "path": "original/DEF-0013-raw.log",
+        "sha256": "b8c006a8e0f122509193000924eb9d33fa880c557c9ebaeb3a3b07523efb8cc0"
+      },
+      "resolution": "Provide enough disk space and repeat the lifecycle and recovery checks on the frozen candidate.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0014",
+      "severity": 0,
+      "state": "untriaged",
+      "owner": "Joint",
+      "tasks": [
+        "W.4",
+        "P15"
+      ],
+      "title": "Unconfirmed historical installer alert in an offline guest",
+      "build": "e759834b4fcc4affff1c79e1fe2b8836973e24df8b775e642e5922f62945f761",
+      "reproduce": "Review the original guest observation and identification against the retained seven host scan records.",
+      "original": {
+        "path": "original/DEF-0014-defender.json",
+        "sha256": "0684663e2f2da5d1979e78d81935589b4ee1f052b8ae27630b615a7b6ec09cb8"
+      },
+      "resolution": "Hold pending authorized security review. No malware determination from this single observation.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0015",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "2.5"
+      ],
+      "title": "Queued adapter dispatch could use a different request after validation",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Replace a valid command with an array while the asynchronous state read is pending.",
+      "original": {
+        "path": "original/DEF-0015-failed-first.log",
+        "sha256": "c0efba3922b1ad61e68e54fba1fcc230c4cc16c4e7bbc19c44d0e54e7db57036"
+      },
+      "resolution": "Dispatch the validated immutable snapshot only and require the regression on the candidate.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "the adapter dispatches only the immutable request it validated before awaiting state"
+      ]
+    },
+    {
+      "id": "DEF-0016",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "2.5"
+      ],
+      "title": "Adapter cursor survived a session revision change",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Change only revision after obtaining a one-object page. Request the next page.",
+      "original": {
+        "path": "original/DEF-0016-failed-first.log",
+        "sha256": "c0efba3922b1ad61e68e54fba1fcc230c4cc16c4e7bbc19c44d0e54e7db57036"
+      },
+      "resolution": "Bind each collection cursor to the revision. Recheck duplicate IDs and stale cursors.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0017",
+      "severity": 3,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "2.5"
+      ],
+      "title": "Clipped state could appear complete",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Read state with a single selected ID longer than 64 characters.",
+      "original": {
+        "path": "original/DEF-0017-failed-first.log",
+        "sha256": "c0efba3922b1ad61e68e54fba1fcc230c4cc16c4e7bbc19c44d0e54e7db57036"
+      },
+      "resolution": "Expose selection continuation and track truncation of every bounded label.",
+      "nextReview": "2026-12-17"
+    },
+    {
+      "id": "DEF-0018",
+      "severity": 1,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "A04",
+        "6.1"
+      ],
+      "title": "Malformed depth and failure replies could be admitted",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Submit malformed fixtures 23 through 40 to the prior v1 validator. Include a depth plane encoded as 8-bit color and a cancelled receipt with published files.",
+      "original": {
+        "path": "original/DEF-0018-failed-first-python.json",
+        "sha256": "e082d57c6391d2707bfd771c205df11fbeb24b7b71810755f7d12f8ef543a4ac"
+      },
+      "resolution": "Reject inconsistent planes, statuses, error codes, counts and output files in both readers. Repeat the exact fixtures before promotion.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "tests/test_phase_a_contract_conformance.py::test_python_and_rust_contract_readers_agree_on_every_fixture",
+        "tests/test_phase_a_contract_conformance.py::test_contract_binds_the_feature_matrix_to_real_request_reply_and_failure_triples[none]"
+      ]
+    },
+    {
+      "id": "DEF-0019",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "A01",
+        "6.1"
+      ],
+      "title": "Precompile manifest omitted packaging inputs and digest consistency",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Compare the two packaging scopes and replace only the captured tree digest. A stale digest used to survive verification.",
+      "original": {
+        "path": "original/DEF-0019-failed-first.log",
+        "sha256": "61cf15e0f74edbaa5ba5cba9f39ac805e4152845a8838d8a06dfec83a25b79f4"
+      },
+      "resolution": "Use the full packager path set and recompute both manifest digests before allowing a build.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_freeze_agrees_with_the_packager_on_each_input",
+        "tests/test_phase1_inputs.py::test_even_a_changed_manifest_digest_blocks_the_precompile_check"
+      ]
+    },
+    {
+      "id": "DEF-0020",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "6.1",
+        "E01"
+      ],
+      "title": "Loss of later test registrations did not fail the inventory",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "Remove a registered later addition or duplicate a Rust execution in a collected inventory.",
+      "original": {
+        "path": "original/DEF-0020-failed-first-inventory.log",
+        "sha256": "88bf8d2ac7a2881cc208c0476cc3b577c4838dcb70336a51f04d33cda2ba2ade"
+      },
+      "resolution": "Require additions once and compare the full registered inventory with the executed logs.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "tests/test_phase_e_qualification.py::test_e01_requires_later_registrations_and_preserves_duplicate_occurrences"
+      ]
+    },
+    {
+      "id": "DEF-0021",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "6.1",
+        "E01"
+      ],
+      "title": "IBL lifetime checks absent from CI",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "reproduce": "List front-end test modules and compare them with npm and CI commands.",
+      "original": {
+        "path": "original/DEF-0021-first-registration.log",
+        "sha256": "98e76d91b45bec79690bdde5730a66a065aa4add56197fc0ff94115e8a12c0ad"
+      },
+      "resolution": "Run the missing suite in npm and reject any new unregistered module.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_ci_invokes_every_frontend_and_probe_unit_module"
+      ]
+    },
+    {
+      "id": "DEF-0022",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "P03",
+        "E05"
+      ],
+      "title": "Second endpoint record missing from an otherwise smooth trace",
+      "build": "Phase 1 diagnostic E05 16989403c2ec5698cafecb7084ace0cd79f02b11fd43a928ffbcb8cb223d5f8a",
+      "reproduce": "Drop the first or last observation from the independent endpoint inventory before the warm-up or take is inspected.",
+      "original": {
+        "path": "original/DEF-0022-failed-first-endpoint.log",
+        "sha256": "13a28eda015f4db74c77aae5b562c7532a3d1bf2059b5cc4df850baae4a8f125"
+      },
+      "resolution": "Compare pre-release input and frame counts with both endpoints, retaining the raw stream. Reject inconsistent evidence in JS and Python.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "a missing independent endpoint invalidates even a smooth complete-looking drive"
+      ]
+    },
+    {
+      "id": "DEF-0023",
+      "severity": 2,
+      "state": "open",
+      "owner": "Studio",
+      "tasks": [
+        "A04",
+        "A01",
+        "6.1"
+      ],
+      "title": "Readers accepted undeclared keys and malformed optional fields",
+      "build": "9de216dbfbf58d84c7912c1ab2b180c232e4652c plus preliminary A04 validator before the field audit",
+      "reproduce": "Substitute an object for every scalar, remove required fields and add a key to every closed object. Check the original Studio receipts against the schema.",
+      "original": {
+        "path": "original/DEF-0023-first-field-audit.json",
+        "sha256": "413ef62fd0ace4e3137da1d10270ab6aa42ed155621b8a0218327d8706ef9525"
+      },
+      "resolution": "Declare the existing adapter and mesh metadata. Require the exact field checks on both implementations, with the schema pinned to the package.",
+      "nextReview": "2026-12-17",
+      "regressions": [
+        "tests/test_phase_a_contract_conformance.py::test_each_schema_field_is_checked_even_when_it_is_optional"
+      ]
+    },
+    {
+      "id": "DEF-0024",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0024-tests-history-first.log",
+        "sha256": "7a2f9636c2cd9dccd02d599fdbdf2ce1fed55666bdd332bab174abbff9ec853f"
+      },
+      "severity": 2,
+      "tasks": [
+        "P20",
+        "F01"
+      ],
+      "title": "Earlier findings could disappear from a subsequent review",
+      "build": "Phase 1 test register v3 gate 4abc1f3e779f26e42d4d327a9f40713eba20a88a3c60b29f98b31fc17e327723",
+      "reproduce": "Drop a major issue, replace a trace or change the affected build in a later register with a matching review. The previous gate validated only the last revision.",
+      "resolution": "Verify consecutive register hashes and preserve the original build and evidence references through every status change.",
+      "regressions": [
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[]",
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[erase]",
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[overwrite]",
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[build]",
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[digest]",
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[renumber]",
+        "tests/test_defect_gate.py::test_a_revision_cannot_drop_or_rewrite_an_original[omit]"
+      ]
+    },
+    {
+      "id": "DEF-0025",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0025-first-terminal-policy.json",
+        "sha256": "3488112e6b838a5109d2028bdf8319e1fdaa552367fb288dea72f0b29d7340ae"
+      },
+      "severity": 1,
+      "tasks": [
+        "A04",
+        "6.1"
+      ],
+      "title": "Contradictory terminal receipts and omitted meshes could be accepted",
+      "build": "Phase 1 contract reader 6330d8466ad05af619cf80538c625a023e750bc09a5b94652a8f3505d7029bd5",
+      "reproduce": "Submit a successful still with no files, a successful receipt with an unrendered mesh, an unsupported cancellation, a stale failure and a preview with published files. Use fixtures 41 through 45.",
+      "resolution": "Check file-producing success, requested mesh coverage, preview isolation and error status in both readers. Retain all original positive replies and publication order.",
+      "regressions": [
+        "tests/test_phase_a_contract_conformance.py::test_python_and_rust_contract_readers_agree_on_every_fixture"
+      ]
+    },
+    {
+      "id": "DEF-0026",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0026-compare-1.json",
+        "sha256": "d4b3968a0abee168a40737b9e84f8835c781d4ade08ff7f2cb4aeb5a5dde6fd7"
+      },
+      "severity": 2,
+      "tasks": [
+        "A03",
+        "6.1"
+      ],
+      "build": "Studio 9de216dbfbf58d84c7912c1ab2b180c232e4652c",
+      "title": "Paired historical counts hid missing cases and unrelated failures",
+      "reproduce": "Replace one recorded JUnit case with an earlier one or a worker crash containing hdri in the test name. Keep the suite totals unchanged.",
+      "resolution": "Check each exact node, exit status, actual assertion and exception. Retain the paired logs and repeat the original seven cases.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_baseline_requires_named_cases_and_failure_causes[copy-True]",
+        "tests/test_phase1_inputs.py::test_baseline_requires_named_cases_and_failure_causes[cause-True]"
+      ]
+    },
+    {
+      "id": "DEF-0027",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0027-skips-before.json",
+        "sha256": "8be21ba21da909bf0990212eb26247ea5234cd662aca873daa86113dd8ecc612"
+      },
+      "severity": 2,
+      "tasks": [
+        "6.1",
+        "E01"
+      ],
+      "build": "Phase 1 inventory reader 6e2fb32d11a0490cec5c297cbbeabfc869ffcc69d5da478ae3e6b5cce74920f2",
+      "title": "A skipped test or truncated Node summary could pass the inventory check",
+      "reproduce": "Retain every passing test name in a saved npm run. Add one skipped case to the counts or truncate the final summary. Compare against the registered suite.",
+      "resolution": "Require the full Node test totals, match all named passes and reject skips, cancellations, failures and pending tests.",
+      "regressions": [
+        "tests/test_phase_e_qualification.py::test_e01_requires_later_registrations_and_preserves_duplicate_occurrences"
+      ]
+    },
+    {
+      "id": "DEF-0028",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0028-summary.json",
+        "sha256": "f826a2bd55352cfcf86f442396856883629bbf01086297bdeb57afccbf9ad124"
+      },
+      "severity": 2,
+      "tasks": [
+        "A04",
+        "6.1"
+      ],
+      "build": "Phase 1 contract readers on a851b45e119ed40fa3aca62d757bfe81dd88d18a4923642f547117ec0f4ad94f",
+      "title": "Shared layer definitions accepted invalid plate settings and rejected relief",
+      "reproduce": "Submit a plate with a string legend, an object title, a numeric scale flag, a line width, a duplicate ID or a misspelled field. Submit a complete valid Studio layer stack including relief.",
+      "resolution": "Validate each supplied layer field and its owning type, accept relief and require distinct IDs. Recheck all historical request and reply examples.",
+      "regressions": [
+        "tests/test_phase_a_contract_conformance.py::test_python_and_rust_contract_readers_agree_on_every_fixture",
+        "tests/test_phase_a_contract_conformance.py::test_each_schema_field_is_checked_even_when_it_is_optional"
+      ]
+    },
+    {
+      "id": "DEF-0029",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0029-review.json",
+        "sha256": "d91ad9c44ab486c95b735fed1a12403b314dddd6f9183e138949470340bb971d"
+      },
+      "severity": 2,
+      "tasks": [
+        "6.1",
+        "E01"
+      ],
+      "build": "Studio E01 and verifier on private source tree 02f5cfa7d9bdcd292ad9612b00f846b9407474d07b0afb8233f022179286e4c8",
+      "title": "CI could miss a build warning or accept an edited skip report",
+      "reproduce": "Replay the Vite chunk warning, a passing test with skipped in its case name and a genuine skip. Remove either disclosure list without changing the log.",
+      "resolution": "Extract symbolic warnings, distinguish executed tests and verify both lists from the retained bytes.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_ci_disclosures_match_the_unedited_command_output"
+      ]
+    },
+    {
+      "id": "DEF-0030",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0030-probe.json",
+        "sha256": "a6ff5f6bd48e7cbd6481f8dfeb4d5642513696e70bd02a7fc8c5a2c1b73eb1bd"
+      },
+      "severity": 2,
+      "tasks": [
+        "P20",
+        "F01"
+      ],
+      "build": "Studio P20 on private source tree 02f5cfa7d9bdcd292ad9612b00f846b9407474d07b0afb8233f022179286e4c8",
+      "title": "A final review could leave significant defects unresolved without a valid follow-up",
+      "reproduce": "Use a complete synthetic review with an open or reopened S2 issue and no decision. Also replay a deferred S2 with the same issue ID padded and lowercased as its follow-up.",
+      "resolution": "Block promotion on unresolved significant findings and compare normalized follow-up IDs. Retain the actual owner decision and review date.",
+      "regressions": [
+        "tests/test_defect_gate.py::test_final_review_cannot_silently_defer_a_significant_defect",
+        "tests/test_defect_gate.py::test_deferral_requires_an_independent_follow_up"
+      ]
+    },
+    {
+      "id": "DEF-0031",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0031-result.json",
+        "sha256": "118616cc45fe7eecdcc424ba3d62808fa192856dcae5bf901e206465fc4f4805"
+      },
+      "severity": 2,
+      "tasks": [
+        "6.1",
+        "A02"
+      ],
+      "title": "CI could accept inconsistent engine import evidence",
+      "build": "Phase 1 local e0c1dee8d30db7f4f67f191a52ca8a6462160243b931e7384f72ffc7a49124ee",
+      "reproduce": "Run the independent seven-case A02 transcript review. Preserve the verdict and edit only the prefix, origin, native digest, module census, adapter or saved path.",
+      "resolution": "Replay the original imports against the pinned interpreter, selected root and wheel. Verify inner contract commands, logs and exit codes separately.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_ci_replays_import_origin_and_probe_transcript",
+        "tests/test_phase1_inputs.py::test_ci_requires_the_four_inner_merged_contract_logs"
+      ]
+    },
+    {
+      "id": "DEF-0032",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0032-summary.json",
+        "sha256": "cfbf2e34ff4f8f913685a59d158d887d3f834eae2cdae9833ba41ccb57aab97b"
+      },
+      "severity": 2,
+      "tasks": [
+        "A04"
+      ],
+      "title": "Preview admission can omit required planes or admit conflicting export settings",
+      "build": "Studio 9de216db with local Phase 1 tree 2064bc6a25579a4d4442827d1841ba8b6c78e60ebda04a8976d5b1796ff0a55a",
+      "reproduce": "Submit a preview with a visible plate and only render.terrain_still available. Compare both readers with the renderer and repeat with denoise plus OIDN alone, an explicit AOV or preview quality on an export.",
+      "resolution": "Check actual plane dependencies in every mode, preserve preview-only project settings, and reject output and quality mismatches. Rehearse native admission and both versioned readers on the selected build.",
+      "regressions": [
+        "tests/test_phase_a_contract_conformance.py::test_preview_features_require_the_same_planes_as_the_service",
+        "tests/test_phase_a_contract_conformance.py::test_python_and_rust_contract_readers_agree_on_every_fixture"
+      ]
+    },
+    {
+      "id": "DEF-0033",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0033-preview-ui-first.log",
+        "sha256": "6fa508e137fcf1aa3f66ad2e3e8a6cdcb3d8ce70bf2ab01e089d15527f3eedfd"
+      },
+      "severity": 2,
+      "tasks": [
+        "A04"
+      ],
+      "title": "Studio queue could admit a preview plate without a depth plane and permit preview-quality file export",
+      "build": "Studio 9de216db with local Phase 1 frontend 3446b211d5aa7df5f8c8f36062f50e6026d181ed2746ce004442ed7b8ce86a5b",
+      "reproduce": "Use the limited public 1.53.1 fixture in renderQueue.test.ts. Admit a preview with a visible plate and still or keyed-frame output at preview quality. Seven assertions fail in the client mirror even with native checks in place.",
+      "resolution": "Align queue preflight with the native quality and plate rules. Repeat the client assertions on the selected shell frontend and retain the visible and hidden controls.",
+      "regressions": [
+        "src/state/renderQueue.test.ts"
+      ]
+    },
+    {
+      "id": "DEF-0034",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0034-native-deps-8.log",
+        "sha256": "fe8392c2fb9e62ba233b3e3517ce0b726db6c572d977d18012cccdac1259cc02"
+      },
+      "severity": 2,
+      "tasks": [
+        "P03",
+        "6.1"
+      ],
+      "title": "The isolated desktop runner could not import Win32 mouse controls",
+      "build": "Studio development snapshot 2e630b043ea0374696a5999593ee88d2f119954ceaacb06c8d49e6ee262f4a0f on reference Python 3.13.14 with user imports disabled",
+      "reproduce": "Import win32api in the desktop subprocess with PYTHONNOUSERSITE=1. The user profile was the only source of that binary, so control input could not run.",
+      "resolution": "Use a separate, hash-locked harness interpreter for mouse input. Verify the approved module locations, replay the controls and keep the engine selection independent.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_native_mouse_control_uses_an_isolated_hash_locked_interpreter"
+      ]
+    },
+    {
+      "id": "DEF-0035",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0035-control-historical-first.log",
+        "sha256": "0c71cf641b55ea2206a5405743047cb2cd866d5e71921a6c4e4d55d3591bdbc4"
+      },
+      "severity": 2,
+      "tasks": [
+        "A01"
+      ],
+      "title": "The historical freeze selected a runtime from a later Studio build",
+      "build": "Phase 1 local b9f6ebdb85033fc5a68d54d3b83dba5de9f9b98adc8c53464e824cacb8896c7d with unguarded G at 8f7531b5",
+      "reproduce": "Run the freeze with G's unchanged sources and locks. The hardcoded P04 tarball is absent.",
+      "resolution": "Resolve the runtime from the package and npm lock, then verify the archive digest and lock integrity for both historical and current snapshots.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_historical_freeze_uses_only_the_vendored_runtime_selected_by_both_locks"
+      ]
+    },
+    {
+      "id": "DEF-0036",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0036-before-g-match.json",
+        "sha256": "84032a2a64cd19eb317a30aa8daa31a02489c11c167dfd3633883190c5459cc1"
+      },
+      "severity": 2,
+      "tasks": [
+        "A03",
+        "A01"
+      ],
+      "title": "Restoring the G commit without its local state changed 83 of 213 package entries",
+      "build": "Studio 8f7531b5ac9d1e05d35ff103f716606e36c69471 compared with Candidate G manifest 93c1e98975a1cd9a3544117c3581327f40146218442f2abf84c9c7d7640d40a2",
+      "reproduce": "Compare a clean Git export to the archived package manifest and the five original source and test hashes. Only one of those five files matches.",
+      "resolution": "Preserve the exact tracked changes, additions and deletions. Require the A01 manifest and frozen historical service, fixtures, tests, shell and modules before and after each paired replay.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_unguarded_replay_binds_frozen_service_tests_fixtures_shell_and_native_modules"
+      ]
+    },
+    {
+      "id": "DEF-0037",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0037-result.json",
+        "sha256": "afa19c9178e7916db2da14b0963ac0c1b1cf2a8ea77b0f4deff537864df7caab"
+      },
+      "severity": 2,
+      "tasks": [
+        "A02",
+        "6.1"
+      ],
+      "title": "The CI identity review could accept a shell that disagreed with the direct import",
+      "build": "Studio development snapshot 498bc9fd101baee2a0adccc06bf49de7a02479b3aa92a00691d2278684e42bb2, synthetic records with the four fixed wheel digests",
+      "reproduce": "Pair a valid direct import log with a different shell identity and matching saved shell summary. All 22 inconsistent variants were accepted along with the control.",
+      "resolution": "Compare raw shell selection, path, status, adapter, interpreter and module hashes against the direct import and pinned wheel. Recheck both the real shell evidence and the altered controls.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_shell_selection_requires_the_interpreter_archive_import_and_binary_to_agree"
+      ]
+    },
+    {
+      "id": "DEF-0038",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0038-results.json",
+        "sha256": "34c1ce288804fd3ec3147155072d4f9a640a4fcf74b939c671572817f141216c"
+      },
+      "severity": 2,
+      "tasks": [
+        "P14"
+      ],
+      "title": "A write failure could drop the active lease and misclassify a clean exit as a crash",
+      "build": "Studio development snapshot f5ad76f4b83cc059e4dfb30f35711de72ef59639637fbaaec94d402d2fd36c52. Production journal in an isolated Windows process with simulated frame events.",
+      "reproduce": "Block the temporary replacement file after a valid frame. Inject device loss, remove the obstruction, close cleanly and relaunch. The report said shellExit and dropped gpuLoss. A permanent failure also left a false crash marker.",
+      "resolution": "Keep the lease through write failures and retry from bounded memory. If final replacement fails, record the digest of the stale session via a reserved file handle. Require both clean cases and a real abrupt exit control.",
+      "regressions": [
+        "diagnostics::tests::a_temporary_write_error_keeps_exclusive_ownership_and_retries_the_report",
+        "diagnostics::tests::a_failed_final_write_cannot_turn_a_clean_session_into_a_crash"
+      ]
+    },
+    {
+      "id": "DEF-0039",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0039-desktop-app.log",
+        "sha256": "a5d88d536ffa3dc921a5d9869ae4a52f9f6fafe1afc4bb3007922265ca3825a3"
+      },
+      "severity": 2,
+      "tasks": [
+        "6.1",
+        "A01",
+        "E02"
+      ],
+      "title": "Standard accepted starter files outside its extracted package and empty cache",
+      "build": "Studio NSIS shell d4a3e74f388046d78dae970403c87d27f59a8e6197ab03ca389e8fbe0b32dfb6",
+      "reproduce": "Extract Standard under output/phase1-4/extracted/Standard in a checkout with all eight assets. Open the five starter listings with a fresh profile. All five appeared available without a download.",
+      "resolution": "Resolve packaged Windows starters only beside the executable or via the verified cache. Repeat both editions from the original directory depth with an empty profile.",
+      "regressions": [
+        "forge3d::tests::packaged_starters_ignore_ancestor_and_working_directory_assets"
+      ]
+    },
+    {
+      "id": "DEF-0040",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0040-attributes-red.log",
+        "sha256": "c9cba4b26952c036c635fca6865c8b98ed176ce91352ad0671cf81069d141e9c"
+      },
+      "severity": 2,
+      "tasks": [
+        "A01",
+        "6.1"
+      ],
+      "title": "The audit omitted the Git attributes used for LFS and line ending checks",
+      "build": "Studio verification tree 854ea867674f14ccae66d52829a15bcc6a09743bb128db1bdb6c12a5dd658169",
+      "reproduce": "Compare the input archive with the Git attributes that control LFS and CRLF handling. The attributes were absent. Checking the two CRLF release files directly also produced 32 false whitespace findings.",
+      "resolution": "Include .gitattributes in the audit inputs. Retain the existing CRLF policy for the two release files and verify that trailing spaces still fail.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_freeze_agrees_with_the_packager_on_each_input"
+      ]
+    },
+    {
+      "id": "DEF-0041",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0041-native.json",
+        "sha256": "d25a27a6d71bef9e78b32aae38e50fc55727bc3679560233a08507ed25852871"
+      },
+      "severity": 2,
+      "tasks": [
+        "P03",
+        "6.1"
+      ],
+      "title": "Native mouse rehearsal stops when Windows refuses foreground activation",
+      "build": "Studio 9de216db with local test tree 1ee6392349356c55, shell 8b473f814742a297",
+      "reproduce": "On an idle reference desktop with another window in front, run phase1_desktop.py --check native_motion. The foreground request failed before a drag in all eight configurations.",
+      "resolution": "Restore only the test window and require an idle desktop and owned caption before activation. Stop on occlusion, input or focus loss. Replay every configuration with no instrumentation.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_native_focus_requires_an_idle_owned_caption_and_restores_window_order"
+      ]
+    },
+    {
+      "id": "DEF-0042",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0042-missing-swiss-eco-webgpu-active.png",
+        "sha256": "be67a15ac0d1b5b59a0449fe329f8d6cb70ccf1cc237164a24e73aa397842061"
+      },
+      "severity": 2,
+      "tasks": [
+        "P03",
+        "6.1"
+      ],
+      "title": "A small center crop rejects visible low-saturation terrain in the live recorder",
+      "build": "Studio 9de216db with local test tree 1ee6392349356c55, shell 8b473f814742a297 and historical control ef3ebf148cbef1f8",
+      "reproduce": "Run phase1_motion.py --mode e05 --lane swiss-eco-webgpu-active. The 160 by 100 patch has 108 coarse colour groups despite visible terrain. The 480 by 280 patch alone still fails for the control.",
+      "resolution": "Measure a larger foreground patch. For low-saturation WebGPU views require 150 fine colour groups and contrast in at least 25% of 16-pixel tiles. Reject blank, smooth gradient and small-label controls. Recheck both renderers and scenes.",
+      "regressions": [
+        "the visible terrain patch samples slopes below the horizon and rejects blank or flat frames"
+      ]
+    },
+    {
+      "id": "DEF-0043",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0043-inputs-gap-16.json",
+        "sha256": "b40e02b80b36759f4c0fca882dd90f23f8a80cc4ab509eb8124bc9ee73dceb62"
+      },
+      "severity": 2,
+      "tasks": [
+        "A01",
+        "6.1"
+      ],
+      "title": "The audit did not hash all sample and survey inputs used by the qualification tests",
+      "build": "Studio 9de216db with local test tree 720efa32d2d5ff3c225d68300b310531347dcbbe7f3d4b27208d5ee154534b5a",
+      "reproduce": "Compare Phase E qualificationSources with the Studio build and audit sources. Thirteen files from samples and docs/vp18-fixtures were outside the audited set. All thirteen still matched HEAD in the original run.",
+      "resolution": "Include the sample and survey fixtures and the ignore rules in the input archive. Check the qualification scopes against the audit list and repeat the two restores and the Phase 1 checks.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_freeze_agrees_with_the_packager_on_each_input"
+      ]
+    },
+    {
+      "id": "DEF-0044",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0044-results.json",
+        "sha256": "f8c19716a4e3b811cf2677b12d9b133d8975d94391b90b0290408429d0e330c9"
+      },
+      "severity": 2,
+      "tasks": [
+        "A04",
+        "6.1"
+      ],
+      "title": "Both readers reject real worker failures and cancellation after publication starts",
+      "build": "Studio 9de216db, local test tree 556a13077b240648612b36e6e0cdfe87697167d782d5cb8fccc2e4ba627a1b0f",
+      "reproduce": "Validate all 145 native receipts from the candidate boundary run. The two job types that write files each report a retryable worker crash and a cancellation with one committed file. Both readers and the schema reject those four valid receipts.",
+      "resolution": "Allow a retryable unavailable worker on failed job receipts with no files. Require a strict published subset when the shell reports partial cancellation. Retain the previous fixtures and replay both engines and the negative reply cases.",
+      "regressions": [
+        "tests/test_phase_a_contract_conformance.py::test_python_and_rust_contract_readers_agree_on_every_fixture",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[partial]",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[cause]"
+      ]
+    },
+    {
+      "id": "DEF-0045",
+      "state": "open",
+      "owner": "Studio",
+      "nextReview": "2026-12-17",
+      "original": {
+        "path": "original/DEF-0045-results.json",
+        "sha256": "b3176d27d8ede98634b7f1ef8dab602b09f7bb0f3342cfde76cbf048babdce0f"
+      },
+      "severity": 2,
+      "tasks": [
+        "6.1",
+        "A04"
+      ],
+      "title": "The native log inventory misses changes to saved and published files",
+      "build": "Studio 9de216db, local test tree 556a13077b240648612b36e6e0cdfe87697167d782d5cb8fccc2e4ba627a1b0f",
+      "reproduce": "Compare a fresh boundary inventory with ten substitutions in disposable evidence. Six log changes modify its digest but four file substitutions go undetected. The original verifier accepts a reused request and a mismatched native module on first inspection.",
+      "resolution": "Require distinct request IDs, the selected engine, an unchanged project hash and exact file listings. Record each artifact digest and compare it with the original inventory in CI.",
+      "regressions": [
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[request]",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[engine]",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[save]",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[output]",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[digest]",
+        "tests/test_phase1_inputs.py::test_native_boundary_receipts_require_all_distinct_executed_cases[extra-file]"
+      ]
+    }
+  ],
+  "history": [
+    {
+      "path": "register-v1.json",
+      "sha256": "8f48cb399dd82b00ee02dc2d2738c42ade8dec232dd0a09dc355ead6b16040e8"
+    },
+    {
+      "path": "register-v2.json",
+      "sha256": "2b7d83dae96eda824c2485f70a2fd14856c8a0408cf2240d8064f8a5608dccde"
+    },
+    {
+      "path": "register-v3.json",
+      "sha256": "2aa18c2e44d456b4596f068e8ea222814b4bc4feeaa6c4752e4825c1f6a80d24"
+    },
+    {
+      "path": "register-v4.json",
+      "sha256": "e6a6e127a424454cab50b3ee01cb42949a3f95b220b8a5465121799cf6b850d9"
+    },
+    {
+      "path": "register-v5.json",
+      "sha256": "4f47807d84e03660342bd497cddb44995f6e4cac3082d9b891374e0b133711ad"
+    },
+    {
+      "path": "register-v6.json",
+      "sha256": "0ea7d4337967680ee379a7e6a9f999729d575540c3fc9e2b8d1867689e1d6a74"
+    },
+    {
+      "path": "register-v7.json",
+      "sha256": "374c383a95d296c212bb1dc16dbec9e84b8c2621bcdaae9ea03a4f4230bf09f2"
+    },
+    {
+      "path": "register-v8.json",
+      "sha256": "ad04979fe4237ea1c9b82d92228c899b5eff4961c4e6eeefac24ef43bdf5191b"
+    },
+    {
+      "path": "register-v9.json",
+      "sha256": "8d0eb10e29bc44ec4a9b4105b1113b7d343ca2a156e58f791c3383f399ae2243"
+    },
+    {
+      "path": "register-v10.json",
+      "sha256": "8b3aa997b5578cb5b3c1577c6f50a9f8e9c73f8cd7fd4c9127625c36a3c1280d"
+    },
+    {
+      "path": "register-v11.json",
+      "sha256": "71c47e0ebeed01fd2f33a3bf48f48b45915c8b4270b06d5df64c2e81c2ffcc5f"
+    },
+    {
+      "path": "register-v12.json",
+      "sha256": "c838e4fab483200fc9c60cc0c08e00b8b42b9b8eab830ed88216ad6c71c1184d"
+    },
+    {
+      "path": "register-v13.json",
+      "sha256": "9743633e1e3df5acf0d170a39fb68e9a95bd8f666370d6f27ea9651b0340f182"
+    },
+    {
+      "path": "register-v14.json",
+      "sha256": "f20f2b10f6035d6df55db8f547d1e2b50216b405628e314cea0a2d2012cbc138"
+    },
+    {
+      "path": "register-v15.json",
+      "sha256": "ca6cdb4f6d5b6b6fa2d8b133585d3d9c34a65639b80adb6f2b0b51f01cc4dad3"
+    },
+    {
+      "path": "register-v16.json",
+      "sha256": "96fa197782796ec956769911d1415df93db9f568f4da1810f1c5c70d9a66010e"
+    },
+    {
+      "path": "register-v17.json",
+      "sha256": "568727f0783c4202646dfeb2e735c91374821331cf689cef51a8edfce242c61a"
+    },
+    {
+      "path": "register-v18.json",
+      "sha256": "ad1139c21b9795c1861cdcfcd05e01bc8e870951e20f72ee7c5355687541683d"
+    },
+    {
+      "path": "register-v19.json",
+      "sha256": "4b5569d020dcd25d1227c0c6dcd79f34dba9b8206c3405655973e35a466c8ce6"
+    }
+  ]
+}

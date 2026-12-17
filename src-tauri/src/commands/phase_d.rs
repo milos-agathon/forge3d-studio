@@ -827,6 +827,8 @@ fn run_boundary_group(kind: &'static str, boundary: &'static str) {
             assert_eq!(at_ack, files, "write after cancel acknowledgement");
         }
         if !receipt.is_null() {
+            let decision = studio_core::renderer_contract::validate_document(&receipt);
+            assert!(decision.valid, "{label}: {:?}", decision.rule_codes);
             let mut listed: Vec<String> =
                 serde_json::from_value(receipt["publishedFiles"].clone()).unwrap();
             listed.sort();
@@ -848,7 +850,10 @@ fn run_boundary_group(kind: &'static str, boundary: &'static str) {
             let mut outputs = done.published_files.clone();
             outputs.sort();
             assert_eq!(outputs, inventory(&job.dir));
-            pending.push(json!(done));
+            let queued_receipt = json!(done);
+            let decision = studio_core::renderer_contract::validate_document(&queued_receipt);
+            assert!(decision.valid, "{label} queued: {:?}", decision.rule_codes);
+            pending.push(queued_receipt);
         }
         assert_eq!(crate::forge3d::sha256_file(&save).unwrap(), hash);
         let reopened = lock(&app).unwrap().open_project(&save).unwrap();

@@ -28,9 +28,16 @@ import type {
   VectorGeometry,
 } from "./types";
 
+// Keep progress events ordered. An inaccessible journal must never stop the editor.
+let healthQueue = Promise.resolve();
+
 /** The real bridge: Tauri IPC. Argument names match the Rust command params. */
 export const tauriBridge: StudioBridge = {
   kind: "tauri",
+  health(event) {
+    healthQueue = healthQueue.then(() => invoke<void>("diagnostic_event", { event })).catch(() => undefined);
+  },
+  supportReports: () => invoke("support_reports"),
 
   info: () => invoke<ShellInfo>("shell_info"),
 

@@ -2,7 +2,18 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { win32 } from "node:path";
+import { runtimeTar } from "../runtime-archive.mjs";
 import { observeContexts, observeStartup, verifyRuntimeAssets } from "./startup.mjs";
+
+test("runtime extraction cannot resolve Git Bash tar ahead of Windows tar", () => {
+  if (process.platform === "win32") {
+    assert.ok(win32.isAbsolute(runtimeTar));
+    assert.equal(runtimeTar, win32.join(process.env.SystemRoot, "System32", "tar.exe"));
+  } else {
+    assert.equal(runtimeTar, "tar");
+  }
+});
 
 for (const role of ["candidate", "webgl-blocked"]) {
   test("startup context requests for " + role, () => {

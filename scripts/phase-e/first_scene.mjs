@@ -16,7 +16,7 @@ import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { inflateSync } from "node:zlib";
+import { colours, difference, pixels, showsTerrain, terrainClip } from "./terrain_pixels.mjs";
 import { launchStudio } from "../vp03/desktop.mjs";
 
 const { values } = parseArgs({ options: { exe: { type: "string" }, out: { type: "string" }, scene: { type: "string" },
@@ -31,53 +31,6 @@ await mkdir(out, { recursive: false });
 const now = () => performance.timeOrigin + performance.now();
 const agent = id => `document.querySelector(${JSON.stringify(`[data-agent-id="${id}"]`)})`;
 const canvas = `document.querySelector(".viewport-canvas${values.renderer === "compatibility" ? "--compatibility" : "--terrain"}")`;
-
-/** Decodes the 8-bit RGB or RGBA PNG that Page.captureScreenshot returns. */
-function pixels(base64) {
-  const png = Buffer.from(base64, "base64"), parts = [];
-  let width = 0, height = 0, channels = 0;
-  for (let at = 8; at < png.length;) {
-    const size = png.readUInt32BE(at), type = png.toString("latin1", at + 4, at + 8), body = png.subarray(at + 8, at + 8 + size);
-    if (type === "IHDR") {
-      width = body.readUInt32BE(0); height = body.readUInt32BE(4); channels = body[9] === 6 ? 4 : 3;
-      assert.ok(body[8] === 8 && [2, 6].includes(body[9]) && body[12] === 0, "Unexpected PNG layout");
-    } else if (type === "IDAT") parts.push(body);
-    at += size + 12;
-  }
-  const raw = inflateSync(Buffer.concat(parts)), stride = width * channels, data = Buffer.alloc(stride * height);
-  for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
-    for (let x = 0; x < stride; x++) {
-      const a = x >= channels ? data[y * stride + x - channels] : 0, b = y ? data[(y - 1) * stride + x] : 0;
-      const c = x >= channels && y ? data[(y - 1) * stride + x - channels] : 0, p = a + b - c;
-      const near = Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c) ? a : Math.abs(p - b) <= Math.abs(p - c) ? b : c;
-      data[y * stride + x] = raw[y * (stride + 1) + 1 + x] + [0, a, b, (a + b) >> 1, near][filter];
-    }
-  }
-  return { width, height, channels, data };
-}
-/** Colours in a patch and the share of the commonest one. */
-function colours({ data, channels }) {
-  const seen = new Map();
-  for (let i = 0; i < data.length; i += channels) {
-    const key = data[i] >> 2 << 12 | data[i + 1] >> 2 << 6 | data[i + 2] >> 2;
-    seen.set(key, (seen.get(key) ?? 0) + 1);
-  }
-  return { count: seen.size, common: Math.max(...seen.values()) * channels / data.length };
-}
-/** A lit surface has many colours and none covers most of it. The empty canvas,
- * the sky and a message over them have one that does. Compatibility shades
- * whole facets, so it shows fewer colours. */
-function showsTerrain(view) {
-  const { count, common } = colours(view);
-  return common < .6 && count >= (values.renderer === "compatibility" ? 25 : 150);
-}
-function difference(a, b) {
-  if (a.data.length !== b.data.length) return 255;
-  let sum = 0;
-  for (let i = 0; i < a.data.length; i++) sum += Math.abs(a.data[i] - b.data[i]);
-  return sum / a.data.length;
-}
 
 async function launch(dir, webview, profile, act) {
   await mkdir(dir, { recursive: true });
@@ -131,7 +84,7 @@ async function measure(cdp, spawned, dir, pressAfter) {
   await mouse("mousePressed", usable.x, usable.y, 1);
   await mouse("mouseReleased", usable.x, usable.y, 0);
   const box = await until(`(() => { const b = document.querySelector(".viewport")?.getBoundingClientRect(); return b && b.width > 200 ? { x: b.x, y: b.y, w: b.width, h: b.height } : null; })()`, 90_000);
-  const clip = { x: Math.round(box.x + box.w * .5 - 80), y: Math.round(box.y + box.h * .5 - 50), width: 160, height: 100, scale: 1 };
+  const clip = terrainClip({ x: box.x, y: box.y, width: box.w, height: box.h });
   const patch = async () => {
     const from = now(), { data } = await cdp.send("Page.captureScreenshot", { format: "png", clip, optimizeForSpeed: true });
     return { from, at: now(), base64: data, ...pixels(data) };
@@ -139,7 +92,7 @@ async function measure(cdp, spawned, dir, pressAfter) {
   let view, lastBlank = 0;
   for (row.samples = 1; ; row.samples++) {
     view = await patch();
-    if (showsTerrain(view)) break;
+    if (showsTerrain(view, values.renderer)) break;
     lastBlank = view.from;
     // Keep what a ready viewport without terrain looked like.
     if (!row.blankAfterReady && await cdp.evaluate(`window.__ready && performance.timeOrigin + performance.now() - window.__ready > 1500`)) {
@@ -154,7 +107,7 @@ async function measure(cdp, spawned, dir, pressAfter) {
     const ready = await until("window.__ready", 90_000);
     await delay(Math.max(0, ready + pressAfter * 1000 - now()));
     view = await patch();
-    row.visibleAtPress = showsTerrain(view);
+    row.visibleAtPress = showsTerrain(view, values.renderer);
   }
   // Drag until the captured patch changes. Terrain that merely finishes loading
   // also changes it, so the app must first present the view for a new camera.

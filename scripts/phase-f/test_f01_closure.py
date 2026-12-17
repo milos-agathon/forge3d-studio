@@ -24,7 +24,12 @@ class ClosureChecks(unittest.TestCase):
         required = {"scripts/phase-f/transactions/" + name
                     for name in ("Cargo.toml", "Cargo.lock", "transactions.rs", "build.rs")}
         required.update({"crates/studio-core/tests/performance.rs", "scripts/vp30-33/page.mjs",
-                         "docs/forge3d-studio-release-roadmap.html", "tests/test_phase_f_release.py"})
+                         "docs/forge3d-studio-release-roadmap.html", "tests/test_phase_f_release.py",
+                         "scripts/phase-f/defects.json", "scripts/phase-f/defect_gate.py", "tests/test_defect_gate.py",
+                         "scripts/phase-a/integrated_freeze.py", "scripts/phase-a/integrated_identity.py",
+                         "scripts/phase-e/motion_audit.py", "tests/test_phase1_measurement.py",
+                         "scripts/rev3/verify_ci.py", "tests/test_phase1_inputs.py", "scripts/runtime-archive.mjs",
+                         "contracts/renderer-contract/v1/schema.json", "contracts/renderer-contract/v1/python_validator.py"})
         required.update(p.relative_to(REPO).as_posix()
                         for p in (REPO / "scripts/phase-f").glob("test_*.py"))
         for key in inputs:

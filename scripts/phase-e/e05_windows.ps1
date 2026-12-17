@@ -96,7 +96,7 @@ if ($Mode -eq 'Tree') {
   while ($true) {
     $start = [DateTimeOffset]::UtcNow
     try {
-      $processes = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,Name,PrivatePageCount)
+      $processes = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,Name,PrivatePageCount,UserModeTime,KernelModeTime)
       $byId = @{}
       foreach ($process in $processes) { $byId[[int]$process.ProcessId] = $process }
       $below = @{}
@@ -142,13 +142,33 @@ if ($Mode -eq 'Tree') {
           }
         }
       })
+      $engines = @()
+      $engineError = $null
+      if ($alive.Count) {
+        try {
+          $engines = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Property Name,UtilizationPercentage |
+            ForEach-Object {
+              if ($_.Name -match '^pid_(\d+)_(luid_.+)' -and $ids.ContainsKey([int]$Matches[1])) {
+                @{ pid = [int]$Matches[1]; engine = $Matches[2]; percent = $_.UtilizationPercentage }
+              }
+            })
+        } catch { $engineError = $_.Exception.Message }
+      }
       if ($null -eq $stoppedAt -and $StopFile -and (Test-Path -LiteralPath $StopFile)) { $stoppedAt = [DateTime]::Now }
       $phase = if ($null -ne $stoppedAt) { 'teardown' } elseif ($known.Count -eq 0) { 'prelaunch' } else { 'running' }
       $record = @{
         timeMs = $start.ToUnixTimeMilliseconds(); phase = $phase; tracked = $known.Count
         processes = @(foreach ($process in $alive) {
-          @{ pid = [int]$process.ProcessId; parent = [int]$process.ParentProcessId; name = $process.Name; privateBytes = $process.PrivatePageCount }
+          @{
+            pid = [int]$process.ProcessId; parent = [int]$process.ParentProcessId; name = $process.Name
+            privateBytes = $process.PrivatePageCount; started = $process.CreationDate.ToUniversalTime().ToString("o")
+            cpuMs = if ($null -ne $process.UserModeTime -and $null -ne $process.KernelModeTime) {
+              ($process.UserModeTime + $process.KernelModeTime) / 10000.0
+            } else { $null }
+          }
         })
+        logicalProcessors = [Environment]::ProcessorCount
+        engines = $engines; engineError = $engineError
         gpu = $gpu
       }
       $done = $null -ne $stoppedAt -and ($alive.Count -eq 0 -or ([DateTime]::Now - $stoppedAt).TotalMilliseconds -ge $GraceMs)

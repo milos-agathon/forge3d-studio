@@ -1,4 +1,5 @@
 import { isEditable } from "./state/shortcuts";
+import { bridge } from "./bridge/env";
 import { useKeyboardHints } from "./components/keyboardHints";
 import { useEffect, useState } from "react";
 
@@ -23,6 +24,9 @@ const rendererPreferenceKey = "studio.viewport.renderer";
 
 export default function App() {
   const { state, error, notice, actions, budget } = useSession();
+  useEffect(() => {
+    bridge.health?.({ type: "ready" });
+  }, []);
   const compatibility = state?.terrainCompatibility;
   // Properties sidebar visibility (N). UI state, like the timeline.
   const [sidebarOpen, setSidebarOpen] = useState(true);

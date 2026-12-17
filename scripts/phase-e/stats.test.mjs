@@ -17,7 +17,45 @@ import {
   boundedIntervals,
   gapCounts,
   motionEvidence,
+  inputResponse,
+  utilization,
+  threadBlocking,
 } from "./stats.mjs";
+
+test("coalesced and unmatched inputs are preserved independently of display latency", () => {
+  const result = inputResponse([[5], [6], [11], [22]], [10, 20]);
+  assert.deepEqual(result.entries.map(e => e.delay), [5, 4, 9, null]);
+  assert.equal(result.unpaired, 1);
+  assert.equal(result.coalesced, 1);
+  assert.equal(result.distinctSubmissions, 2);
+  assert.equal(result.inputToSubmitted.p95Ms, 9);
+});
+
+test("active and idle utilization counts missing observations instead of filling zeroes", () => {
+  const sample = (timeMs, cpuMs, gpu) => ({
+    timeMs, logicalProcessors: 4, processes: [{ pid: 3, started: 1, cpuMs, privateBytes: 123 }],
+    engines: gpu?.map(([engine, percent]) => ({ pid: 3, engine, percent })),
+  });
+  const rows = [sample(100, 0), sample(1100, 1000, [["a", 12], ["b", 20]]),
+    sample(2100, 1500, [["a", 0]]), sample(3100, 2000)];
+  const u = utilization(rows, 0, 3200);
+  assert.equal(u.cpuPercent.p95, 25);
+  assert.equal(u.gpuPercent.p95, 20);
+  assert.equal(u.gpuPercent.measured, 2);
+  assert.equal(u.gpuPercent.missing, 2);
+  assert.equal(u.cpuPercent.missing, 1);
+  assert.deepEqual(u.pids, [3]);
+  assert.equal(u.durationMs, 3200);
+  assert.equal(utilization([], 0, 2000).cpuPercent.p95, null);
+  assert.equal(utilization(rows, 2050, 3500).cpuPercent.measured, 1);
+});
+
+test("long task blocking is clipped to the sampled window and missing support stays unmeasured", () => {
+  const events = [{ start: 5, duration: 120 }, { start: 180, duration: 200 }, { start: 400, duration: 50 }];
+  assert.deepEqual(threadBlocking(events, 100, 300), { tasks: 2, totalMs: 95, longestMs: 120 });
+  assert.equal(threadBlocking(null, 0, 20), null);
+  assert.equal(threadBlocking([], 0, 20).totalMs, 0);
+});
 
 test("only observed external interruptions can invalidate a timed take", () => {
   const blur = { kind: "blur", focused: false, visible: true };

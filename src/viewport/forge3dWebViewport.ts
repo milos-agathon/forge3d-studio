@@ -510,7 +510,8 @@ export class ForgeTerrainViewport {
     private onAdmittedGrid: (source: ViewportTerrain, resolution: number, heights: Float32Array, owner: ViewportReadback) => void,
     private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void,
     private budget: Budget = resolveBudget("auto"),
-    private onReleased?: (owner: object, data: object) => void) {}
+    private onReleased?: (owner: object, data: object) => void,
+    private onDeviceLost?: () => void) {}
 
   setBudget(next: Budget) {
     if (this.budget === next) return;
@@ -775,6 +776,7 @@ export class ForgeTerrainViewport {
 
   private retireLostDevice(reason: string) {
     if (!this.#web) return;
+    this.onDeviceLost?.();
     this.release(reason);
     this.onPresentationInterrupted();
     if (this.recovery) {

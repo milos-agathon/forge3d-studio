@@ -1,0 +1,160 @@
+{
+  "contractVersion": "1.0.0",
+  "messageType": "render_request",
+  "requestId": "req-layer-stack",
+  "sessionId": 1,
+  "revision": 4,
+  "sequence": 12,
+  "kind": "still",
+  "dem": "assets/tif/Mount_Fuji_30m.tif",
+  "width": 512,
+  "height": 512,
+  "zScale": 1.0,
+  "exposure": 1.35,
+  "iblIntensity": 1.0,
+  "environment": null,
+  "environmentBackgroundIntensity": 1.0,
+  "camera": {
+    "handedness": "right-handed-z-up",
+    "coordinateFrame": "mesh:zup:north:dem",
+    "units": "metres",
+    "phiDeg": 90.0,
+    "thetaDeg": 45.0,
+    "rollDeg": 0.0,
+    "radius": 24000.0,
+    "target": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "fovDeg": 45.0,
+    "clip": [
+      10.0,
+      400000.0
+    ]
+  },
+  "sun": {
+    "azimuthDeg": 315.0,
+    "elevationDeg": 35.0,
+    "intensity": 3.0,
+    "color": [
+      1.0,
+      0.97,
+      0.92
+    ]
+  },
+  "quality": {
+    "mode": "final",
+    "shadows": true,
+    "sky": true,
+    "skyModel": "hosek",
+    "skyTurbidity": 2.0,
+    "skyGroundAlbedo": 0.3,
+    "skyExposure": 0.08,
+    "aov": {
+      "albedo": false,
+      "normal": false,
+      "depth": false
+    },
+    "denoise": false
+  },
+  "cartography": [
+    {
+      "id": "relief",
+      "type": "relief",
+      "visible": true,
+      "name": "Terrain"
+    },
+    {
+      "id": "ramp",
+      "type": "elevationRamp",
+      "visible": true,
+      "colormap": "terrain",
+      "strength": 0.6,
+      "legend": true
+    },
+    {
+      "id": "photo",
+      "type": "imagery",
+      "visible": true,
+      "opacity": 0.5,
+      "path": "assets/ortho.tif",
+      "preserveColors": false,
+      "despeckle": true
+    },
+    {
+      "id": "roads",
+      "type": "vector",
+      "visible": true,
+      "path": "assets/roads.gpkg",
+      "colour": [
+        0.2,
+        0.4,
+        0.8,
+        1.0
+      ],
+      "widthPx": 3.0,
+      "legendField": "class"
+    },
+    {
+      "id": "area",
+      "type": "polygon",
+      "visible": true,
+      "path": "assets/area.gpkg",
+      "colour": [
+        0.2,
+        0.5,
+        0.3,
+        0.75
+      ]
+    },
+    {
+      "id": "names",
+      "type": "labels",
+      "visible": true,
+      "source": "roads",
+      "field": "name",
+      "colour": [
+        0.3,
+        0.3,
+        0.2,
+        1.0
+      ],
+      "path": "assets/roads.gpkg",
+      "sizePx": 5.0
+    },
+    {
+      "id": "lines",
+      "type": "graticule",
+      "visible": true,
+      "intervalDeg": 1.0,
+      "colour": [
+        0.3,
+        0.3,
+        0.2,
+        0.6
+      ],
+      "widthPx": 1.0,
+      "labels": false
+    },
+    {
+      "id": "page",
+      "type": "plate",
+      "visible": true,
+      "title": "Terrain",
+      "caption": "Height in metres",
+      "northArrow": false,
+      "scaleBar": true,
+      "legend": false
+    }
+  ],
+  "meshes": [],
+  "keyedFrame": null,
+  "output": "C:/exports/still.png",
+  "expectedCapabilities": [
+    "aov.depth",
+    "frame.in_memory_aov",
+    "frame.terrain_projection",
+    "render.terrain_still"
+  ]
+}

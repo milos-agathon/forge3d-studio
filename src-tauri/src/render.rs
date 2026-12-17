@@ -433,6 +433,7 @@ impl Drop for StillLease<'_> {
 }
 
 pub struct RenderState {
+    diagnostics: Option<crate::diagnostics::Diagnostics>,
     stills: Mutex<HashMap<(u64, String), Arc<AtomicBool>>>,
     activity: Mutex<Activity>,
     /// Only the job owning the serialized child can request its retirement.
@@ -467,8 +468,14 @@ impl Default for RenderState {
 }
 
 impl RenderState {
+    pub(crate) fn with_diagnostics(mut self, health: crate::diagnostics::Diagnostics) -> Self {
+        self.diagnostics = Some(health);
+        self
+    }
+
     pub fn new() -> Self {
         Self {
+            diagnostics: None,
             stills: Mutex::default(),
             session: Mutex::new(None),
             shared: Arc::new(Shared::new()),
@@ -493,6 +500,7 @@ impl RenderState {
     #[cfg(test)]
     pub fn new_for_test(script_override: PathBuf, scratch_root_override: PathBuf) -> Self {
         Self {
+            diagnostics: None,
             stills: Mutex::default(),
             session: Mutex::new(None),
             shared: Arc::new(Shared::new()),
@@ -916,16 +924,18 @@ impl RenderState {
             activity.low_ram
         };
         let _lease = RequestLease(&self.activity);
-        let result = self.render_locked(
-            cancellation,
-            engine,
-            dem,
-            payload,
-            timeout,
-            low_ram,
-            None,
-            None,
-        );
+        let result = self.observe_request(crate::diagnostics::Operation::Preview, || {
+            self.render_locked(
+                cancellation,
+                engine,
+                dem,
+                payload,
+                timeout,
+                low_ram,
+                None,
+                None,
+            )
+        });
         drop(request_guard);
         result
     }
@@ -1044,17 +1054,53 @@ impl RenderState {
         let _lease = RequestLease(&self.activity);
         let _request = self.request.lock().map_err(lock_error)?;
         *self.owner.lock().map_err(lock_error)? = job.cloned();
-        let result = self.render_locked(
-            cancellation,
-            engine,
-            dem,
-            payload,
-            timeout,
-            low_ram,
-            job,
-            lease.map(|l| l.cancelled.as_ref()),
-        );
+        use crate::diagnostics::Operation;
+        let operation = if lease.is_some() || job.is_some_and(|job| job.ctx.kind == "still") {
+            Operation::Still
+        } else {
+            Operation::Sequence
+        };
+        let result = self.observe_request(operation, || {
+            self.render_locked(
+                cancellation,
+                engine,
+                dem,
+                payload,
+                timeout,
+                low_ram,
+                job,
+                lease.map(|l| l.cancelled.as_ref()),
+            )
+        });
         *self.owner.lock().map_err(lock_error)? = None;
+        result
+    }
+
+    fn observe_request(
+        &self,
+        operation: crate::diagnostics::Operation,
+        run: impl FnOnce() -> Result<RenderFrame, RenderCallError>,
+    ) -> Result<RenderFrame, RenderCallError> {
+        use crate::diagnostics::{Fault, Operation};
+        if let Some(health) = &self.diagnostics {
+            health.begin(operation);
+        }
+        let result = run();
+        if let Some(health) = &self.diagnostics {
+            let fault = result
+                .as_ref()
+                .err()
+                .and_then(|error| match error.error_code.as_deref() {
+                    Some("renderer_crashed") => Some(Fault::WorkerExit),
+                    Some("cancelled" | "stale") => None,
+                    _ if error.message == "the renderer did not answer in time" => {
+                        Some(Fault::WorkerTimeout)
+                    }
+                    _ if operation != Operation::Preview => Some(Fault::FailedExport),
+                    _ => None,
+                });
+            health.finish(result.is_ok(), fault);
+        }
         result
     }
 
@@ -1333,6 +1379,9 @@ impl RenderState {
                 if !alive {
                     let dead_pid = session.pid;
                     drop(guard);
+                    if let Some(health) = &self.diagnostics {
+                        health.worker_exited_idle();
+                    }
                     self.handle_child_crash(&format!(
                         "renderer child pid={dead_pid} exited while idle"
                     ));
@@ -1837,8 +1886,7 @@ impl RenderRequest {
         self
     }
 
-    /// Whether the map's stack has a plate: the plate is a final artifact, so
-    /// its cut-out asks for the depth AOV it borrows.
+    /// Visible plates borrow a depth mask for previews and file exports.
     pub fn has_plate(&self) -> bool {
         self.cartography.iter().any(|layer| {
             layer.visible
@@ -1906,12 +1954,12 @@ impl RenderRequest {
                 // a 16 Mpx target at 2x, which the GPU takes; above that the
                 // frame keeps its pixels and loses the antialiasing.
                 "sky": self.sky,
-                // Final stills (and the frames of a sequence) may ask for AOVs
-                // and an OIDN pass; previews never pay for either.
+                // Preview quality omits project export settings. A visible
+                // plate needs its depth mask even for an in-memory preview.
                 "aov": {
                     "albedo": final_quality && self.aov_albedo,
                     "normal": final_quality && self.aov_normal,
-                    "depth": final_quality && (self.aov_depth || self.has_plate()),
+                    "depth": (final_quality && self.aov_depth) || self.has_plate(),
                 },
                 "denoise": final_quality && self.still_denoise,
                 "shadowTechnique": self.shadow_technique,
@@ -2128,8 +2176,7 @@ fn error_code_for_missing_capabilities(
     if quality == "final" && request.still_denoise && has("denoise.oidn_runtime") {
         return "denoise_unavailable";
     }
-    if quality == "final" && request.has_plate() && (has("aov.depth") || has("frame.in_memory_aov"))
-    {
+    if request.has_plate() && (has("aov.depth") || has("frame.in_memory_aov")) {
         return "plate_depth_unavailable";
     }
     if quality == "final"
@@ -3050,10 +3097,25 @@ mod tests {
         // for that AOV even when the project's own AOV boxes are off.
         assert_eq!(final_["quality"]["aov"]["depth"], true);
 
+        let preview = payload.to_payload("preview", None);
+        assert_eq!(preview["quality"]["aov"]["depth"], true);
+        let required = payload.required_capabilities("preview", "preview");
+        for cap in ["aov.depth", "frame.in_memory_aov"] {
+            assert!(required.iter().any(|value| value == cap));
+            assert_eq!(
+                error_code_for_missing_capabilities(&payload, "preview", &[cap.to_owned()]),
+                "plate_depth_unavailable"
+            );
+        }
+
         // A hidden plate is not drawn, so it does not borrow the depth pass.
         payload.cartography[0].visible = false;
         let preview = payload.to_payload("preview", None);
         assert_eq!(preview["quality"]["aov"]["depth"], false);
+        assert!(!payload
+            .required_capabilities("preview", "preview")
+            .iter()
+            .any(|value| value == "aov.depth"));
     }
 
     #[test]
@@ -4796,7 +4858,10 @@ for line in sys.stdin:
 
         let py = resolve_test_python();
         let eng = fake_engine_status(&py, "eng-crash");
-        let render = RenderState::new_for_test(script, scratch.clone());
+        let reports = root.join("diagnostics");
+        let health = crate::diagnostics::Diagnostics::start(&reports);
+        let render =
+            RenderState::new_for_test(script, scratch.clone()).with_diagnostics(health.clone());
 
         // 0. Crash at startup (child exits before emitting `ready`): must wake immediately
         //    (not 240s), return renderer_crashed, clear reservation, and leave no wedged child.
@@ -4900,7 +4965,24 @@ for line in sys.stdin:
         let events = render.lifecycle_events();
         assert!(events.iter().any(|e| e.event == "child_crashed"));
 
+        health.close();
+        let raw = std::fs::read_to_string(reports.join("reports-v1.json")).unwrap();
+        for secret in ["CRASH_STARTUP", "dem_x.tif", "fake_service.py", "eng-crash"] {
+            assert!(!raw.contains(secret));
+        }
+        let journal: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let incidents = journal["reports"].as_array().unwrap();
+        assert_eq!(incidents.len(), 3);
+        for incident in incidents {
+            assert_eq!(incident["fault"], "workerExit");
+            assert_eq!(incident["category"], "crash");
+            assert_eq!(incident["recovery"], "workerResponded");
+        }
+        assert!(journal["current"].is_null());
+
         render.stop();
+        drop(render);
+        drop(health);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

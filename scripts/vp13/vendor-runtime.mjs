@@ -1,6 +1,7 @@
 // --reconstruct <directory> [runtime-worktree] exports and patches the pinned source.
 // Build WASM in the export. Prepare the TypeScript and static assets in the runtime worktree.
 // --from-clean <directory> [runtime-worktree] packages the clean WASM build.
+import { runtimeTar } from "../runtime-archive.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -39,7 +40,7 @@ if (mode === "--reconstruct") {
   await mkdir(checkout);
   const base = join(dir, "base.tar");
   git(...checkoutConfig, "archive", "--format=tar", `--output=${base}`, provenance.commit);
-  execFileSync("tar", ["-xf", base, "-C", checkout]);
+  execFileSync(runtimeTar, ["-xf", base, "-C", checkout]);
   await unlink(base);
   apply("--check");
   apply();
@@ -57,7 +58,7 @@ const baseSha = sha256(baseline);
 assert.equal(baseSha, provenance.baseStudioArchiveSha256 ?? provenance.sha256);
 const baseArchive = join(dir, baseName);
 await writeFile(baseArchive, baseline);
-execFileSync("tar", ["-xf", baseArchive, "-C", dir, ...["package.json", "README.md", "LICENSE", "LICENSE-APACHE", "assets"].map(file => `package/${file}`)]);
+execFileSync(runtimeTar, ["-xf", baseArchive, "-C", dir, ...["package.json", "README.md", "LICENSE", "LICENSE-APACHE", "assets"].map(file => `package/${file}`)]);
 const staged = join(dir, "package");
 await mkdir(join(staged, "assets/three"), { recursive: true });
 await cp(join(checkout, "crates/forge3d-web/assets/three/LICENSE"), join(staged, "assets/three/LICENSE"));
@@ -71,7 +72,7 @@ assert.match(types, /interface MaterialInput extends MaterialSurfaceOptions/);
 const wasm = await readFile(join(staged, "dist/forge3d_web_bg.wasm"));
 assert.equal(sha256(wasm), sha256(await readFile(join(rebuiltPkg, "forge3d_web_bg.wasm"))));
 const archive = join(vendor, nextName);
-execFileSync("tar", ["-czf", archive, "-C", dir, "package"]);
+execFileSync(runtimeTar, ["-czf", archive, "-C", dir, "package"]);
 const archiveBytes = await readFile(archive);
 await writeFile(join(vendor, "vp13-materials.patch"), patch);
 const version = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();

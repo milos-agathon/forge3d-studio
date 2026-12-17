@@ -1,5 +1,6 @@
 Cargo.lock
 Cargo.toml
+contracts/renderer-contract/v1/schema.json
 crates/studio-core/Cargo.toml
 crates/studio-core/src/**/*.rs
 src-tauri/Cargo.toml

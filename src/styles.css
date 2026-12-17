@@ -329,6 +329,24 @@ kbd {
   flex-shrink: 0;
 }
 
+.about__reports {
+  padding-block: 8px;
+  border-block: 1px solid var(--border);
+  line-height: 1.5;
+}
+
+.about__reports summary { cursor: pointer; font-weight: 600; }
+.about__reports p { margin: 6px 0; color: var(--text-muted); }
+.about__reports [role="status"] { margin-inline-start: 6px; }
+.about__reports pre {
+  max-height: min(30vh, 240px);
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 8px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
 .about__source {
   display: block;
   color: var(--text-muted);

@@ -49,11 +49,13 @@ export function watchProcessTree({ stopFile, graceMs = 30_000 }) {
     "-StopFile", stopFile, "-GraceMs", String(graceMs)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   const samples = [];
   const errors = [];
+  const first = Promise.withResolvers();
   const stdout = createInterface({ input: child.stdout });
   stdout.on("line", line => {
     try {
       const record = JSON.parse(line);
-      if (record.error) errors.push(record.error); else samples.push(record);
+      if (record.error) errors.push(record.error);
+      else { samples.push(record); first.resolve(); }
     } catch { errors.push("Windows process-tree sampler returned a malformed record"); }
   });
   child.stderr.setEncoding("utf8").on("data", data => errors.push(data.trim()));
@@ -61,6 +63,17 @@ export function watchProcessTree({ stopFile, graceMs = 30_000 }) {
   const closed = new Promise(resolve => child.once("close", resolve));
   return {
     samples, errors, pid: child.pid,
+    async ready() {
+      // Do not miss a fast shell launch while PowerShell/CIM initializes.
+      const timer = setTimeout(() => first.reject(Error("No initial process-tree observation")), 15_000);
+      try { await first.promise; } finally { clearTimeout(timer); }
+    },
+    async flushThrough(epochMs) {
+      const deadline = Date.now() + 3500;
+      while ((samples.at(-1)?.timeMs ?? 0) <= epochMs && Date.now() < deadline && child.exitCode === null) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    },
     final: () => samples.findLast(sample => sample.final) ?? null,
     async close() {
       if (child.exitCode === null) await writeFile(stopFile, "stop\n");

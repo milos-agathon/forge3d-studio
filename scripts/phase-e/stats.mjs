@@ -118,11 +118,11 @@ export function gapCounts(intervals, thresholds = gapThresholdsMs) {
  */
 export function motionEvidence({ moveTimes, marks, elapsedMs }, renderer, maximumGapMs = 500) {
   const reasons = [];
-  const series = { moves: moveTimes, frames: rendererIntervals(marks ?? [], renderer).frameTimes };
+  const series = { moves: moveTimes, frames: marks?.filter(mark => mark.kind === `frame:${renderer}`).map(mark => mark.atMs) };
   const result = { reasons, maximumGapMs, elapsedMs };
   if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) reasons.push("no elapsed time");
   for (const [name, times] of Object.entries(series)) {
-    const valid = Array.isArray(times) && times.every((time, index) =>
+    const valid = Number.isFinite(elapsedMs) && Array.isArray(times) && times.every((time, index) =>
       Number.isFinite(time) && time >= 0 && time <= elapsedMs && (index === 0 || time >= times[index - 1]));
     result[name] = Array.isArray(times) ? times.length : 0;
     if (!valid) { reasons.push(`invalid ${name} timestamps`); continue; }
@@ -130,6 +130,7 @@ export function motionEvidence({ moveTimes, marks, elapsedMs }, renderer, maximu
     result[`${name}Intervals`] = intervals;
     result[`worst${name === "moves" ? "Move" : "Frame"}GapMs`] = Math.max(...intervals);
     result[`${name}Gaps`] = gapCounts(intervals);
+    result[`${name}Stats`] = summarizeIntervals(intervals);
     if (times.length < 2) { reasons.push(`fewer than 2 ${name}`); continue; }
     if (intervals[0] > maximumGapMs) reasons.push(`missing first ${name} sample (${intervals[0].toFixed(1)} ms)`);
     if (intervals.at(-1) > maximumGapMs) reasons.push(`missing last ${name} sample (${intervals.at(-1).toFixed(1)} ms)`);
@@ -140,9 +141,88 @@ export function motionEvidence({ moveTimes, marks, elapsedMs }, renderer, maximu
   return result;
 }
 
+// A long queue wait alone can exceed the entire scene budget. A shorter one
+// cannot establish a P01 pass, which also needs visible, interactive terrain.
+export function queueBudgets(waitMs) {
+  if (!Number.isFinite(waitMs) || waitMs < 0) throw Error("Invalid GPU wait");
+  const budget = limitMs => ({ limitMs, withinLimit: waitMs <= limitMs });
+  return { cold: budget(5000), warm: budget(2000) };
+}
+
+// Match each input to its next renderer mark. Keep coalescing and missing
+// responses explicit. This is a submission proxy, never a desktop paint.
+export function inputResponse(samples, frameTimes) {
+  let frame = 0;
+  const matched = new Set();
+  const entries = samples.map(([time, x, y]) => {
+    while (frame < frameTimes.length && frameTimes[frame] < time) frame++;
+    const index = frame < frameTimes.length ? frame : null;
+    if (index !== null) matched.add(index);
+    return { time, x, y, frame: index, delay: index === null ? null : frameTimes[index] - time };
+  });
+  const delays = entries.map(e => e.delay).filter(Number.isFinite);
+  return {
+    entries, inputToSubmitted: delays.length ? summarizeIntervals(delays) : null,
+    unpaired: entries.length - delays.length, coalesced: delays.length - matched.size,
+    distinctSubmissions: matched.size, firstSubmittedMs: entries[0]?.delay ?? null,
+  };
+}
+
 /** The evidence without its interval arrays, for summaries. */
 export function evidenceSummary({ movesIntervals: _moves, framesIntervals: _frames, ...rest }) {
   return rest;
+}
+
+// Long Tasks API. Only the portion beyond 50 ms blocks the main thread.
+export function threadBlocking(tasks, start, end) {
+  if (!Array.isArray(tasks)) return null;
+  const overlap = tasks.filter(task => task.start < end && task.start + task.duration > start);
+  const duration = (task, free) => Math.max(0,
+    Math.min(task.start + task.duration, end) - Math.max(start, task.start + free));
+  return {
+    tasks: overlap.length,
+    totalMs: overlap.reduce((sum, task) => sum + duration(task, 50), 0),
+    longestMs: Math.max(0, ...overlap.map(task => duration(task, 0))),
+  };
+}
+
+// CPU is the fraction of total logical-processor time. GPU is the busiest
+// physical engine after summing each process's share of that same engine.
+export function utilization(samples, start, end, periodMs = 1000) {
+  const rows = samples.filter(row => row.timeMs >= start && row.timeMs <= end);
+  const cpu = [], gpu = [], pids = new Set();
+  for (const [i, row] of rows.entries()) {
+    const processes = row.processes ?? [];
+    for (const proc of processes) pids.add(proc.pid);
+    const prior = rows[i - 1];
+    if (prior && processes.length && row.logicalProcessors > 0) {
+      const previous = new Map(prior.processes?.map(p => [p.pid, p]));
+      const elapsed = row.timeMs - prior.timeMs;
+      const deltas = processes.map(p => {
+        const old = previous.get(p.pid);
+        return old?.started === p.started && Number.isFinite(old?.cpuMs) && Number.isFinite(p.cpuMs)
+          ? p.cpuMs - old.cpuMs : NaN;
+      });
+      if (elapsed > 0 && elapsed <= 3 * periodMs && deltas.every(d => d >= 0) && previous.size === processes.length) {
+        cpu.push(deltas.reduce((a, b) => a + b, 0) * 100 / elapsed / row.logicalProcessors);
+      }
+    }
+    const byEngine = new Map();
+    if (row.engines?.length && row.engines.every(e => processes.some(p => p.pid === e.pid) &&
+      e.engine && Number.isFinite(e.percent) && e.percent >= 0)) {
+      for (const e of row.engines) byEngine.set(e.engine, (byEngine.get(e.engine) ?? 0) + e.percent);
+      gpu.push(Math.max(...byEngine.values()));
+    }
+  }
+  const expected = Math.max(rows.length, Math.floor((end - start) / periodMs));
+  const summary = values => ({
+    measured: values.length, missing: expected - values.length,
+    median: values.length ? median(values) : null,
+    p95: values.length ? nearestRankPercentile(values, 95) : null,
+    worst: values.length ? Math.max(...values) : null,
+  });
+  return { periodMs, durationMs: end - start, samples: rows.length, expected, pids: [...pids].sort((a, b) => a - b),
+    cpuPercent: summary(cpu), gpuPercent: summary(gpu) };
 }
 
 export function applicationMemory(samples, startMs, endMs, maximumGapMs = 3_000) {
@@ -159,7 +239,7 @@ export function applicationMemory(samples, startMs, endMs, maximumGapMs = 3_000)
   const coversRun = rows => {
     if (!rows.length) return false;
     const edges = [startMs, ...rows.map(row => row.timeMs), endMs];
-    return edges.slice(1).every((time, i) => time - edges[i] <= maximumGapMs);
+    return edges.slice(1).every((time, i) => time >= edges[i] && time - edges[i] <= maximumGapMs);
   };
   const peak = (rows, getBytes) => rows.length ? Math.max(...rows.map(getBytes)) : null;
   const gpuPeak = field => peak(gpuSamples, row => row.gpu.reduce((sum, item) => sum + item[field], 0));

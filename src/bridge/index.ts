@@ -4,6 +4,7 @@
  * app shows a "start the shell" notice instead of mounting the editor.
  */
 
+import type { HealthEvent } from "../state/viewportHealth";
 import type {
   AssetIntegrity,
   AutosaveStatus,
@@ -36,6 +37,8 @@ import type {
 
 export interface StudioBridge {
   readonly kind: "tauri" | "browser";
+  health?(event: HealthEvent): void;
+  supportReports?(): Promise<{ capBytes: number; persistent: boolean; reports: unknown[] }>;
   info(): Promise<ShellInfo>;
   /** Per-parameter capability table, from studio-core. */
   capabilityTable(): Promise<CapabilityTable | null>;

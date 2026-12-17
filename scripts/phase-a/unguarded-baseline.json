@@ -1,0 +1,33 @@
+{
+  "head": "8f7531b5ac9d1e05d35ff103f716606e36c69471",
+  "sourceFingerprint": "93c1e98975a1cd9a3544117c3581327f40146218442f2abf84c9c7d7640d40a2",
+  "files": {
+    "control/forge3d/_forge3d.pyd": "2c821c7f9a14dc79cd69faa535309ec43e7e73f1fcd159fec8343c7cb084a3f4",
+    "control/forge3d/geometry.py": "a8ce8970d22dd3951a816a6207e955909bab0a9315497d10284a1b3087c080ba",
+    "control/forge3d/io.py": "da1777a887dc989c0cbe668814097f7aa9d9ce497684becbc41900fa35c07552",
+    "control/forge3d/map_scene.py": "78e06e9dd1bdbd17ef20e8677d6df0cf9b81f21fcc5435eebd566df5b9042fe7",
+    "control/forge3d/terrain_params.py": "b4614462c92bd0f5a68f3390239d9a8ab31f4b4345015664845b587dde3a92ba",
+    "offline/forge3d-studio-shell.exe": "4dd84571d8bd9ebf99ab1b3d70c8df706e3a6ffc347cdf7c69de7ad290e36351",
+    "public/forge3d/_forge3d.pyd": "6b498e32328a039ae4db6153dccda98ba976717c6c28fcf6b7eb4ac094471ff1",
+    "public/forge3d/geometry.py": "375060f7d9c4579c821fad14c0fdec55ae13f8571b93a903f2863b9cdf6c5008",
+    "public/forge3d/io.py": "4e1e1c1cc25df0155ee2a0df614337df21207376dcd8b584bdbbc2ae41a7b241",
+    "public/forge3d/map_scene.py": "64bea13e51735d50786df16fa65a22c3d99e53ea88b06916fb3bcc30970a1e74",
+    "public/forge3d/terrain_params.py": "2475076d462085467bf798eb933518ceb3a9e15ea8b0f4899d655049c7fa2928",
+    "snapshot/assets/gpkg/luxembourg_rail.gpkg": "980dc1659c712c67a80c9b57acf31eb3b26b14213f69a5c6c7f7ffb84385e1ec",
+    "snapshot/assets/tif/Bryce_Canyon_1024.tif": "5d6f34b93f2c8a2d18ee077629b2b940e3a0ac610625854abb25f51fe37767db",
+    "snapshot/assets/tif/Bryce_Canyon_naip.tif": "8a5ee2f2374ff17bb77daf5beedf647227f5e26f57a6e44bd3612a12f063bdf0",
+    "snapshot/assets/tif/Mount_Fuji_30m.tif": "cff39b4e02d7ba13c48f3d8b1a4080d40ada753ade62fa951459fe4e01e98b48",
+    "snapshot/assets/tif/luxembourg_dem.tif": "c332f7abb41a911449596f86277e05ef340cef37620115c1c78a56af35cc83e8",
+    "snapshot/assets/tif/switzerland_dem.tif": "d09d229fa265749720a6b4bd40c440799f43286bf2d401d732ea77f89d0bd478",
+    "snapshot/src-tauri/src/forge3d.rs": "8ba38928960912d5fcd68c5c57c567dbad0febf6adbd0a174437d7cf26f765a1",
+    "snapshot/src-tauri/src/render.rs": "14c96d9785094374156f94eebde381c3fc935c16c365b5e42ea5e0762095dd34",
+    "snapshot/src-tauri/src/studio_cog.py": "dec5c7c8b1603aae67d911400beed088e0ea3e9abdba58a47ee7f66ac7a4ca9a",
+    "snapshot/src-tauri/src/studio_render.py": "e9f8736efae8c83aa9af3b1cc46f3dfc1d49e86f4d76db6a21abbdc856976113",
+    "snapshot/tests/_engine_gate.py": "664c23a8f40bcfd075134283443ef177f903f0a4e8a17feb8e73ccd5e0e6ef25",
+    "snapshot/tests/_terrain_runtime.py": "57a30dc76e2cfff36f70ac329541c0c5b29723e985f52cedd4d269c5bfc906da",
+    "snapshot/tests/fixtures/mesh-handoff.json": "b4331f97597be9096d6a6592af2cb706257a536b821ba832fddcccf7f5b7aac6",
+    "snapshot/tests/test_gltf_import.py": "b3ec1b45f63284deb96b72fab766d75851d6661f145b1c51d72e1dc32041519f",
+    "snapshot/tests/test_studio_mesh_composite.py": "1519b2c08d0bb1d44226b2f44c2dc8b9b3ec76e8ee1f051de05e8132ccca4e19",
+    "snapshot/tests/test_studio_render_service.py": "ca23d4ae49cbcee9466c5c0240d2c631731efff2ef4cc232e0a8845d72f78500"
+  }
+}

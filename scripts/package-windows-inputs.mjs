@@ -35,6 +35,7 @@ export async function snapshotPackagingSources(root) {
     "index.html", "src", "src-tauri", "crates", "public", "assets", "vendor",
     "scripts/package-windows.mjs", "scripts/package-windows-inputs.mjs", "scripts/package-windows-nsis.mjs",
     "scripts/prepare-viewport-runtime.mjs",
+    "contracts/renderer-contract/v1/schema.json",
   ).split("\0").filter(Boolean));
   const head = git("rev-parse", "HEAD").trim();
   const sources = Object.fromEntries(await Promise.all([...inputs].sort().map(async name => {

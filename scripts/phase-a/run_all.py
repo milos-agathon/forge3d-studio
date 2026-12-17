@@ -210,6 +210,7 @@ def build_evidence_ledger(
             "elapsedSeconds": ctrl_pytest["elapsedSeconds"],
             "junitSuiteTimeSeconds": ctrl_pytest["junitSuiteTimeSeconds"],
             "outputPaths": [
+                str(run_dir / "A03/historical-inputs.json"),
                 str(run_dir / "A03/junit-control-98040910.xml"),
                 str(run_dir / "A03/pytest-control-98040910.log"),
             ],
@@ -399,8 +400,8 @@ def main() -> int:
     shell_exe = (extracted_offline / "forge3d-studio-shell.exe").resolve()
 
     run_dir = wt / "output/phase-a" / args.run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    snap_dir = wt / ".phase-a-env/snapshots"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    snap_dir = run_dir / "snapshots"
     scripts_dir = wt / "scripts/phase-a"
 
     step_meta: dict[str, dict[str, Any]] = {}
@@ -438,6 +439,7 @@ def main() -> int:
         [
             "--worktree", str(wt),
             "--snapshot-root", str(snap_dir / "studio-snapshot-1"),
+            "--frozen-inputs", str(run_dir / "A01/inputs.json"),
             "--extracted-offline-dir", str(extracted_offline),
             "--python-exe", str(python_exe),
             "--lanes-dir", str(lanes_dir),
@@ -453,6 +455,7 @@ def main() -> int:
             "--worktree", str(wt),
             "--python-exe", str(python_exe),
             "--out-dir", str(run_dir / "A04"),
+            "--verify-fixtures",
         ],
     )
     step_meta["A04"] = {"command": cmd, "exitCode": rc, "startedAtUtc": st, "completedAtUtc": en, "elapsedSeconds": el}

@@ -59,7 +59,12 @@
         "forge3dFile": { "type": "string", "minLength": 1 },
         "nativeExtensionPath": { "type": "string", "minLength": 1 },
         "nativeExtensionSha256": { "$ref": "#/$defs/Sha256Hex" },
-        "wheelSha256": { "type": ["string", "null"] },
+        "wheelSha256": { "oneOf": [{ "$ref": "#/$defs/Sha256Hex" }, { "type": "null" }] },
+        "adapterProfile": { "type": "string", "minLength": 1 },
+        "adapterVersion": { "type": "string", "minLength": 1 },
+        "nativeContracts": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+        "frameResultVersion": { "type": ["string", "null"] },
+        "c07NativeMatch": { "type": "boolean" },
         "adapter": { "type": "string", "minLength": 1 },
         "backend": { "type": "string", "minLength": 1 },
         "driverVersion": { "type": ["string", "null"] },
@@ -153,13 +158,51 @@
     },
     "CartographyLayerRequest": {
       "type": "object",
-      "additionalProperties": true,
+      "additionalProperties": false,
       "required": ["id", "type", "visible"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
-        "type": { "enum": ["imagery", "elevationRamp", "vector", "polygon", "graticule", "labels", "plate"] },
-        "visible": { "type": "boolean" }
-      }
+        "type": { "enum": ["relief", "elevationRamp", "imagery", "vector", "polygon", "labels", "graticule", "plate"] },
+        "visible": { "type": "boolean" },
+        "name": { "type": "string" },
+        "colormap": { "type": "string", "minLength": 1 },
+        "strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "legend": { "type": "boolean" },
+        "path": { "type": "string", "minLength": 1 },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "preserveColors": { "type": "boolean" },
+        "despeckle": { "type": "boolean" },
+        "colour": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number", "minimum": 0, "maximum": 1 } },
+        "widthPx": { "type": "number", "minimum": 1, "maximum": 20 },
+        "legendField": { "type": ["string", "null"] },
+        "source": { "type": "string", "minLength": 1 },
+        "field": { "type": "string", "minLength": 1 },
+        "sizePx": { "type": "number", "minimum": 8, "maximum": 48 },
+        "intervalDeg": { "type": "number", "minimum": 0.05, "maximum": 30 },
+        "labels": { "type": "boolean" },
+        "title": { "type": "string" },
+        "caption": { "type": "string" },
+        "northArrow": { "type": "boolean" },
+        "scaleBar": { "type": "boolean" }
+      },
+      "oneOf": [
+        { "type": "object", "properties": { "type": { "const": "relief" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible"] } },
+        { "type": "object", "properties": { "type": { "const": "elevationRamp" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "colormap", "strength", "legend"] } },
+        { "type": "object", "properties": { "type": { "const": "imagery" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "path", "opacity", "preserveColors", "despeckle"] } },
+        { "type": "object", "properties": { "type": { "const": "vector" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "path", "colour", "widthPx", "legendField"] } },
+        { "type": "object", "properties": { "type": { "const": "polygon" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "path", "colour"] } },
+        { "type": "object", "properties": { "type": { "const": "labels" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "source", "path", "field", "colour", "sizePx"] } },
+        { "type": "object", "properties": { "type": { "const": "graticule" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "intervalDeg", "colour", "widthPx", "labels"] } },
+        { "type": "object", "properties": { "type": { "const": "plate" } },
+          "propertyNames": { "enum": ["id", "type", "name", "visible", "title", "caption", "northArrow", "scaleBar", "legend"] } }
+      ]
     },
     "KeyedFrameSpec": {
       "type": "object",
@@ -175,6 +218,9 @@
     "RenderRequestMessage": {
       "type": "object",
       "additionalProperties": false,
+      "if": { "properties": { "kind": { "const": "preview" } } },
+      "then": { "properties": { "output": { "type": "null" } } },
+      "else": { "properties": { "quality": { "properties": { "mode": { "const": "final" } } } } },
       "required": [
         "contractVersion",
         "messageType",
@@ -203,7 +249,7 @@
         "requestId": { "type": "string", "minLength": 1 },
         "sessionId": { "type": "integer", "minimum": 1 },
         "revision": { "type": "integer", "minimum": 0 },
-        "sequence": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
         "kind": { "enum": ["preview", "still", "keyed-frame"] },
         "dem": { "type": "string", "minLength": 1 },
         "width": { "type": "integer", "minimum": 64, "maximum": 4096 },
@@ -225,7 +271,7 @@
           "items": { "$ref": "#/$defs/MeshRequest" }
         },
         "keyedFrame": { "oneOf": [{ "$ref": "#/$defs/KeyedFrameSpec" }, { "type": "null" }] },
-        "output": { "type": ["string", "null"] },
+        "output": { "type": ["string", "null"], "pattern": "\\S" },
         "expectedCapabilities": {
           "type": "array",
           "items": { "$ref": "#/$defs/CapabilityId" },
@@ -254,7 +300,8 @@
             "unsupported_camera"
           ]
         },
-        "reason": { "type": ["string", "null"] }
+        "reason": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] }
       }
     },
     "MeshReport": {
@@ -272,6 +319,8 @@
           "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true
         },
+        "meshesRendered": { "type": "integer", "minimum": 0 },
+        "meshesSkipped": { "type": "array", "items": { "type": "string" } },
         "dispositions": {
           "type": "array",
           "items": { "$ref": "#/$defs/MeshDisposition" }
@@ -282,6 +331,17 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["channel", "width", "height", "dtype", "channels", "colorSpace", "pixelOrigin"],
+      "oneOf": [
+        { "properties": { "channel": { "enum": ["beauty", "plate"] }, "dtype": { "const": "uint8" },
+          "channels": { "const": 3 }, "colorSpace": { "const": "srgb" } } },
+        { "properties": { "channel": { "const": "albedo" }, "dtype": { "const": "float32" },
+          "channels": { "const": 3 }, "colorSpace": { "const": "linear_rgb" } } },
+        { "properties": { "channel": { "const": "normal" }, "dtype": { "const": "float32" },
+          "channels": { "const": 3 }, "colorSpace": { "const": "world_normal" } } },
+        { "required": ["invalidSentinel"], "properties": { "channel": { "const": "depth" },
+          "dtype": { "const": "float32" }, "channels": { "const": 1 }, "colorSpace": { "const": "linear_depth" },
+          "invalidSentinel": { "type": "number", "maximum": 0 } } }
+      ],
       "properties": {
         "channel": { "enum": ["beauty", "albedo", "normal", "depth", "plate"] },
         "width": { "type": "integer", "minimum": 1 },
@@ -292,7 +352,7 @@
         "pixelOrigin": { "const": "top-left" },
         "invalidSentinel": { "type": ["number", "string", "null"] },
         "path": { "type": ["string", "null"] },
-        "sha256": { "type": ["string", "null"] }
+        "sha256": { "oneOf": [{ "$ref": "#/$defs/Sha256Hex" }, { "type": "null" }] }
       }
     },
     "ContractError": {
@@ -315,7 +375,9 @@
             "cancelled",
             "stale_session_or_engine",
             "malformed_reply",
-            "renderer_failed"
+            "renderer_failed",
+            "renderer_crashed",
+            "renderer_busy"
           ]
         },
         "message": { "type": "string", "minLength": 1 },
@@ -328,8 +390,59 @@
         "retryable": { "type": "boolean" }
       }
     },
+    "TerminalPolicy": {
+      "allOf": [
+        { "if": { "properties": { "status": { "const": "ok" } } },
+          "then": { "properties": { "error": { "type": "null" } } },
+          "else": { "required": ["error"], "properties": { "error": { "$ref": "#/$defs/ContractError" } } } },
+        { "if": { "properties": { "status": { "enum": ["unsupported", "stale", "malformed", "failed"] } } },
+          "then": { "properties": { "publishedFiles": { "maxItems": 0 } } } },
+        { "if": { "properties": { "status": { "const": "unsupported" } } },
+          "then": { "properties": { "error": { "required": ["missingCapabilities"],
+            "properties": {
+              "missingCapabilities": { "minItems": 1 },
+              "code": { "enum": ["capability_unsupported", "camera_invalid", "mesh_missing_or_failed",
+                "hdr_invalid_or_missing", "ibl_invalid", "aov_unavailable", "denoise_unavailable", "plate_depth_unavailable"] }
+            } } } } },
+        { "if": { "properties": { "status": { "const": "failed" } } },
+          "then": { "properties": { "error": { "properties": { "code": {
+            "not": { "enum": ["cancelled", "stale_session_or_engine", "malformed_reply", "capability_unsupported"] }
+          } } } } } },
+        { "if": { "required": ["error"], "properties": {
+            "error": { "type": "object", "required": ["code"],
+              "properties": { "code": { "enum": ["renderer_crashed", "renderer_busy"] } } } } },
+          "then": { "properties": {
+            "messageType": { "const": "job_receipt" }, "status": { "const": "failed" },
+            "error": { "properties": { "retryable": { "const": true } } } } } },
+        { "if": { "properties": { "status": { "const": "partial" } } },
+          "then": {
+            "properties": { "publishedFiles": { "minItems": 1 } },
+            "if": { "properties": { "messageType": { "const": "job_receipt" } } },
+            "then": { "properties": { "error": { "properties": {
+              "code": { "enum": ["destination_collision", "publication_io_error", "cancelled"] } } } } },
+            "else": { "properties": { "error": { "properties": {
+              "code": { "enum": ["destination_collision", "publication_io_error"] } } } } }
+          } },
+        { "if": { "properties": { "status": { "const": "stale" } } },
+          "then": { "properties": { "error": { "properties": { "code": { "const": "stale_session_or_engine" } } } } } },
+        { "if": { "properties": { "status": { "const": "malformed" } } },
+          "then": { "properties": { "error": { "properties": { "code": { "const": "malformed_reply" } } } } } },
+        { "if": { "properties": { "status": { "const": "cancelled" } } },
+          "then": { "properties": { "error": { "properties": { "code": { "const": "cancelled" } } } },
+            "if": { "not": { "required": ["kind"], "properties": { "kind": { "const": "keyed-frame" } } } },
+            "then": { "properties": { "publishedFiles": { "maxItems": 0 } } } } }
+      ]
+    },
     "RenderReplyMessage": {
       "type": "object",
+      "allOf": [
+        { "$ref": "#/$defs/TerminalPolicy" },
+        { "if": { "properties": { "status": { "const": "ok" } } },
+          "then": { "required": ["planes", "width", "height", "pixelOrigin"], "properties": {
+            "width": { "type": "integer" }, "height": { "type": "integer" }, "pixelOrigin": { "const": "top-left" },
+            "planes": { "contains": { "properties": { "channel": { "const": "beauty" } } }, "maxContains": 1 }
+          } } }
+      ],
       "additionalProperties": false,
       "required": [
         "contractVersion",
@@ -347,7 +460,7 @@
         "requestId": { "type": "string", "minLength": 1 },
         "sessionId": { "type": "integer", "minimum": 1 },
         "revision": { "type": "integer", "minimum": 0 },
-        "sequence": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
         "status": {
           "enum": ["ok", "unsupported", "partial", "cancelled", "stale", "malformed", "failed"]
         },
@@ -375,6 +488,16 @@
     },
     "JobReceiptMessage": {
       "type": "object",
+      "allOf": [
+        { "$ref": "#/$defs/TerminalPolicy" },
+        { "if": { "properties": { "kind": { "const": "preview" } } },
+          "then": { "properties": { "expectedFiles": { "maxItems": 0 }, "publishedFiles": { "maxItems": 0 } } } },
+        { "if": { "properties": { "kind": { "enum": ["still", "keyed-frame"] }, "status": { "const": "ok" } } },
+          "then": { "properties": { "expectedFiles": { "minItems": 1 }, "publishedFiles": { "minItems": 1 } } } },
+        { "if": { "properties": { "kind": { "const": "keyed-frame" } } },
+          "then": { "required": ["sequenceId", "frameIndex"],
+            "properties": { "sequenceId": { "type": "string", "minLength": 1 }, "frameIndex": { "type": "integer" } } } }
+      ],
       "additionalProperties": false,
       "required": [
         "contractVersion",
@@ -398,7 +521,7 @@
         "requestId": { "type": "string", "minLength": 1 },
         "sessionId": { "type": "integer", "minimum": 1 },
         "revision": { "type": "integer", "minimum": 0 },
-        "sequence": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
         "frameIndex": { "type": ["integer", "null"], "minimum": 0 },
         "sequenceId": { "type": ["string", "null"] },
         "kind": { "enum": ["preview", "still", "keyed-frame"] },
@@ -406,6 +529,7 @@
           "enum": ["ok", "unsupported", "partial", "cancelled", "stale", "malformed", "failed"]
         },
         "engineIdentity": { "$ref": "#/$defs/EngineIdentity" },
+        "meshReport": { "$ref": "#/$defs/MeshReport" },
         "requiredCapabilities": {
           "type": "array",
           "items": { "$ref": "#/$defs/CapabilityId" },
