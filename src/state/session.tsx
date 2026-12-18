@@ -286,6 +286,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         .map((asset) => `${asset.id}:${asset.path}:${asset.byteSize}`)
         .join("|")
     : "";
+  const restoredSession = useRef<number | undefined>(undefined);
   const hasProject = Boolean(state);
   useEffect(() => {
     if (!hasProject) {
@@ -306,6 +307,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         ]);
         if (cancelled) return;
         setInfo(shellInfo);
+        restoredSession.current = snapshot?.sessionId;
         snapshots.initialize(snapshot, generation);
         setRecovery(entries);
       } catch (cause) {
@@ -337,11 +339,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (engineChecked.current) return;
     const check = () => { engineChecked.current = true; void refreshEngine(); };
-    const delay = engineProbeDelay(budget.eco, hasProject);
+    const delay = engineProbeDelay(budget.eco, hasProject, sessionId === restoredSession.current);
     if (!delay) { check(); return; }
     const timer = window.setTimeout(check, delay);
     return () => window.clearTimeout(timer);
-  }, [budget.eco, hasProject, refreshEngine]);
+  }, [budget.eco, hasProject, sessionId, refreshEngine]);
 
   useEffect(() => {
     void refreshStarters().catch(() => flash("Could not inspect starter data. Open New project to retry."));
@@ -381,6 +383,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         : action === "open" ? { action, path: value! } : action === "restore" ? { action, id: value! } : { action };
       let decision: import("../bridge").ReplacementGuard["decision"];
       if (current?.dirty) {
+        snapshots.holdReplacementFrames();
         const answer = await new Promise<Decision>(resolve => setPrompt({
           name: current.project.name, action: ({new:"create a project", open:"open a project", close:"close the project", restore:"restore a snapshot"})[action],
           respond(answer) { setPrompt(null); resolve(answer); },
@@ -400,6 +403,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           throw new CommandFailure("stale", "Project changed during confirmation. Review the current edits first.");
       }
       const guard = { expectedSession, expectedSequence: current?.projectSequence, decision };
+      snapshots.holdReplacementFrames();
       setBusy(true);
       const reply = action === "new" ? await bridge.newProject(null, value ?? null, guard, terrainResolution)
         : action === "open" ? await bridge.openProject(value!, guard)

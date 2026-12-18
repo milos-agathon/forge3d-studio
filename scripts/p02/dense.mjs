@@ -4,13 +4,16 @@
 // Rebuild census (WebGPU only, frame tracing on): every object-batch rebuild with its causes; frustum-only must be 0.
 // Picks: at 3 camera poses, each pick target (a distinct saturated hue) is found in a compositor capture and
 // clicked at its pixel nearest the hue centroid; the session selection must be exactly that object.
-// usage: node scripts/p02/dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>]
+// usage: node scripts/p02/dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>] [--variant reload|launcher]
 import { checkDenseRenderer } from "./renderer-evidence.mjs";
 import { denseFixture } from "./dense-fixture.mjs";
 import { mkdir, writeFile } from "node:fs/promises"; import { dirname, join, resolve } from "node:path"; import { parseArgs } from "node:util"; import { setTimeout as delay } from "node:timers/promises";
 import { launchStudio } from "../vp03/desktop.mjs";
 import { pixels } from "../phase-e/terrain_pixels.mjs";
-const { values } = parseArgs({ options: { exe: { type: "string" }, out: { type: "string" }, scene: { type: "string" }, only: { type: "string", default: "." } } });
+const { values } = parseArgs({ options: { exe: { type: "string" }, out: { type: "string" }, scene: { type: "string" },
+  only: { type: "string", default: "." }, variant: { type: "string", default: "reload" } } });
+const { variant } = values;
+if (!["reload", "launcher"].includes(variant)) throw Error("Expected --variant reload or launcher");
 const exe = resolve(values.exe), out = resolve(values.out), all = []; await mkdir(out, { recursive: true });
 const { scene, targets } = await denseFixture(resolve(values.scene), join(out, "fixture"));
 const hueOf = ([r, g, b]) => { const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min; if (!d) return [0, 0, max];
@@ -31,7 +34,8 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
   const id = `dense-${tier}-${renderer}`; if (!new RegExp(values.only).test(id)) continue;
   const dir = join(out, id); await mkdir(join(dir, "profile"), { recursive: true });
   const app = await launchStudio({ shell: exe, root: dirname(exe), endpoint: new URL("http://127.0.0.1:0"), dir: join(dir, "user"), webviewProfile: join(dir, "webview"), blocked: true, packaged: true, deviceScaleFactor: null, env: { FORGE3D_STUDIO_PROFILE_DIR: join(dir, "profile") } });
-  const { cdp } = app, ev = e => cdp.evaluate(e), row = { id, picks: [], phases: {} }; all.push(row);
+  const { cdp } = app, ev = e => cdp.evaluate(e), row = { id, variant, picks: [], phases: {} }; all.push(row);
+  const warmup = () => ev('performance.getEntries().filter(e => e.name.startsWith("forge3d:warmup:")).map(e => e.toJSON())');
   const until = async (e, ms = 60000) => { for (const end = Date.now() + ms; ; await delay(20)) { const v = await ev(e); if (v) return v; if (Date.now() > end) throw Error("timeout " + e.slice(0, 160)); } };
   const mouse = (type, x, y, o = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, ...o });
   const key = (k, type, code, vk) => cdp.send("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: vk });
@@ -44,8 +48,26 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
         S(GPUDevice.prototype, "createRenderPipeline", "sync-render"); S(GPUDevice.prototype, "createComputePipeline", "sync-compute");
         const A = (o, n, tag) => { const f = o[n]; o[n] = function (...a) { const t = performance.now(); const p = f.apply(this, a); p.then(() => __m.push([tag, Math.round(t), a[0]?.label, Math.round(performance.now() - t)])); return p; }; };
         A(GPUDevice.prototype, "createRenderPipelineAsync", "async-render"); A(GPUBuffer.prototype, "mapAsync", "map"); }` });
-    row.opened = await ev(`__TAURI_INTERNALS__.invoke("open_project", { path: ${JSON.stringify(scene)} }).then(s => s?.project?.scene?.objects?.length ?? null, e => "error: " + e)`);
+    if (variant === "reload") {
+      row.opened = await ev(`__TAURI_INTERNALS__.invoke("open_project", { path: ${JSON.stringify(scene)} }).then(s => s?.project?.scene?.objects?.length ?? null, e => "error: " + e)`);
+    }
+    // Apply the profile and tracing. For launcher runs this document still
+    // has no project. Open via Studio's own transition and keep it mounted.
     await cdp.send("Page.reload"); await delay(500); await cdp.send("Page.bringToFront");
+    if (variant === "launcher") {
+      const control = name => `document.querySelector('[data-agent-id="${name}"]')`;
+      await until(`!!window.__gaps && !!${control("start.command")}`);
+      const origin = await ev("performance.timeOrigin");
+      await ev(`${control("start.command")}.click()`);
+      await until(`document.activeElement === ${control("command-forge-input")}`);
+      await cdp.send("Input.insertText", { text: `open "${scene}"` });
+      await until(`${control("command.run")}?.disabled === false`);
+      await ev(`${control("command.run")}.click()`);
+      const status = await until(`!${control("command-forge-input")}?.readOnly && ${control("command-result")}?.dataset.status`);
+      if (status !== "applied" || origin !== await ev("performance.timeOrigin")) throw Error("Launcher open failed: " + status);
+      await ev(`${control("command.close")}.click()`);
+      row.opened = await ev('__TAURI_INTERNALS__.invoke("project_state").then(s => s.project.scene.objects.length)');
+    }
     await until(`/available|compatibility/i.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "") && !/Preparing|Loading|Starting/.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "")`, 90000);
     await delay(3000);
     row.status = await ev(`document.querySelector("[data-viewport-backend]")?.textContent`);
@@ -118,13 +140,18 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
     row.presentation = await ev('performance.getEntriesByType("mark").filter(e => e.name.startsWith("forge3d:display:")).map(e => [e.name.slice(16),e.startTime,e.detail?.revision])');
     row.gpu = await ev(`__m`); row.gaps = await ev(`__gaps`); row.pickMarks = await ev(`performance.getEntriesByName("forge3d:display:pick").length`);
     row.compatibilityFrames = await ev('performance.getEntriesByName("forge3d:viewport:frame:compatibility").length');
+    row.warmup = await warmup();
     checkDenseRenderer(row);
     const phases = Object.values(row.phases);
     row.summary = { rebuilds: phases.reduce((s, p) => s + p.rebuilds, 0), frustumOnly: phases.reduce((s, p) => s + p.frustumOnly, 0), crossings: phases.reduce((s, p) => s + p.crossings, 0),
       over500: phases.reduce((s, p) => s + p.over500 + p.rafGapsOver500, 0), picks: `${row.picks.filter(p => p.ok).length}/${row.picks.length}` };
     console.log(id, row.opened, JSON.stringify(row.summary), JSON.stringify(row.phases));
   } catch (error) { row.error = String(error.stack ?? error).slice(0, 1500); console.log(id, "ERROR", row.error.slice(0, 300)); }
-  finally { await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1)); await app.close(); }
+  finally {
+    row.warmup ??= await warmup().catch(() => null);
+    await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1));
+    await app.close();
+  }
 }
 
 if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3 * usable.length || row.picks.some(p => !p.ok) || row.summary.over500 || row.summary.frustumOnly || !row.phases.fly.frames)) process.exitCode = 1;

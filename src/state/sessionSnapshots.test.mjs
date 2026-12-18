@@ -405,16 +405,33 @@ test("replacement holds outgoing draws, resuming once only if the session surviv
   const wake = () => wakes++;
   assert.equal(snapshots.deferFrame(a.sessionId, wake), false);
   snapshots.beginReplacement();
+  snapshots.holdReplacementFrames();
   assert.equal(snapshots.deferFrame(a.sessionId, wake), true);
   assert.equal(snapshots.deferFrame(a.sessionId, wake), true);
   snapshots.endReplacement(); // prompt cancelled or open failed
   assert.equal(wakes, 1);
   assert.equal(snapshots.deferFrame(a.sessionId, wake), false);
   snapshots.beginReplacement();
+  snapshots.holdReplacementFrames();
   assert.equal(snapshots.deferFrame(a.sessionId, wake), true);
   snapshots.replace(b);
   snapshots.endReplacement();
   assert.equal(wakes, 1);
   assert.equal(snapshots.deferFrame(a.sessionId, wake), true, "old React tree cannot submit");
   assert.equal(snapshots.deferFrame(b.sessionId, wake), false);
+});
+
+test("a pending edit blocks another transition but still draws until prompt or busy", async () => {
+  const { snapshots } = start();
+  const edit = Promise.withResolvers();
+  snapshots.orderHistory(a.sessionId, () => edit.promise);
+  snapshots.beginReplacement();
+  const current = snapshots.projectAfterHistory(a.sessionId);
+  assert.throws(() => snapshots.beginReplacement(), /already pending/);
+  assert.equal(snapshots.deferFrame(a.sessionId, () => {}), false);
+  edit.resolve();
+  await current;
+  snapshots.holdReplacementFrames();
+  assert.equal(snapshots.deferFrame(a.sessionId, () => {}), true);
+  snapshots.endReplacement();
 });

@@ -31,6 +31,7 @@ interface Prepared {
 }
 
 // The compiled pipelines only need to outlive the runtime's own requests.
+const abortCompiles = new WeakMap<GPUDevice, () => Promise<unknown>>();
 const pipelinesOf = new WeakMap<GPUDevice, unknown[]>();
 // Object pipelines still compiling on a handed-over device.
 const objectCompiles = new WeakMap<GPUDevice, Promise<void>>();
@@ -113,15 +114,15 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     ...renders.filter(({ pick }) => pick).map(({ entry }) => render(entry)),
     ...computes.filter(({ pick }) => pick).map(({ entry }) => computed(entry)),
   ].map(job => {
-    let start = () => {};
-    const result = new Promise<void>(go => { start = go; }).then(() => compile(job));
+    let start!: (run: boolean) => void;
+    const result = new Promise<boolean>(go => { start = go; }).then(run => run ? compile(job) : undefined);
     return { start, result };
   });
   const queue = [...deferred];
   for (let lane = 0; lane < Math.min(objectLanes, queue.length); lane++) {
     void (async () => {
       for (let task; (task = queue.shift());) {
-        task.start();
+        task.start(true);
         await task.result.catch(() => {});
       }
     })();
@@ -159,13 +160,21 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     ...renders.filter(({ entry, pick }) => !pick && !objectPipeline(entry)).map(({ entry }) => ({ entry, job: render(entry) })),
     ...computes.filter(({ pick }) => !pick).map(({ entry }) => ({ entry, job: computed(entry) })),
   ].sort((a, b) => priority(b.entry) - priority(a.entry));
-  const terrain = run(jobs.map(({ job }) => job), terrainLanes).then(async () => {
+  const terrainQueue = jobs.map(({ job }) => job);
+  const terrain = run(terrainQueue, terrainLanes).then(async () => {
     const error = await invalid;
     if (error) throw Error(error.message);
     return pipelines;
   });
-  // A discarded or lost device stops its group deadlines.
-  return { terrain, objects, picks, stop: () => timers.forEach(clearTimeout) };
+  // Handover already waited for terrain. Resolve unstarted tasks without
+  // submitting them and drain the remaining lanes independently of deadlines.
+  const abort = () => {
+    timers.forEach(clearTimeout);
+    terrainQueue.length = 0;
+    for (const task of queue.splice(0)) task.start(false);
+    return Promise.allSettled(deferred.map(task => task.result));
+  };
+  return { terrain, objects, picks, abort };
 }
 
 /** Object pipelines still compiling on this device, or undefined once they are done. */
@@ -193,9 +202,9 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
   let device: GPUDevice | undefined, abandoned = false;
   let named: (value: string | undefined) => void = () => {};
   const adapter = new Promise<string | undefined>(resolve => { named = resolve; });
-  let stopDeadlines = () => {};
+  let abortWarmup = () => {};
   const discard = () => {
-    stopDeadlines();
+    abortWarmup();
     abandoned = true;
     if (prepared?.discard === discard) prepared = undefined;
     device?.destroy();
@@ -221,9 +230,10 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         lost = true;
         if (prepared?.discard === discard) prepared = undefined;
       });
-      const { terrain, objects, picks, stop } = compilePipelines(created, recorded);
-      stopDeadlines = stop;
-      void created.lost.then(stop);
+      const { terrain, objects, picks, abort } = compilePipelines(created, recorded);
+      abortWarmup = abort;
+      abortCompiles.set(created, abort);
+      void created.lost.then(abort);
       const pending = objects.then(() => {
         if (objectCompiles.get(created) === pending) objectCompiles.delete(created);
         performance.mark("forge3d:warmup:objects-ready");
@@ -256,10 +266,10 @@ let claimed = false;
 /** Keeps one device ready for this preference. Undefined releases it. */
 export function keepDeviceReady(power: GPUPowerPreference | undefined, load = loadManifest) {
   // A runtime that took the spare refills it when it retires (refillPreparedDevice).
-  // Until then, the same request must not prepare a second device beside the scene's.
-  if (power && power === wanted && claimed) return;
+  // Remember tier changes during handover and drain. Only retirement can
+  // release the claim and start the latest requested spare.
   wanted = power;
-  claimed = false;
+  if (claimed) return;
   if (power) prepareDevice(power, load);
   else dropPreparedDevice();
 }
@@ -307,6 +317,7 @@ export async function withPreparedDevice<T>(power: GPUPowerPreference, create: (
   try {
     const result = await create();
     adopted = used;
+    if (adopted) performance.mark("forge3d:warmup:adopted");
     return result;
   } finally {
     restore();
@@ -327,8 +338,8 @@ export function launcherWarmup(session: Promise<[number, unknown]>): typeof keep
 // Destroying a device during asynchronous compilation can stall WebView2's
 // compositor until the driver finishes. Keep the creation slot while draining,
 // but bound the delay to the next viewport even if a pipeline never settles.
-export async function retireDevice(device: GPUDevice | undefined, limitMs = 3000) {
-  const pending = pendingPickPipelines(device);
+export async function retireDevice(device: GPUDevice | undefined, limitMs = 400) {
+  const pending = device && abortCompiles.get(device)?.();
   if (device && pending) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, limitMs); });

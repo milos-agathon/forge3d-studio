@@ -365,7 +365,7 @@ test("postfx and expensive terrain variants lead the four terrain lanes", async 
   } finally {
     gate.resolve();
     await jobs.terrain;
-    jobs.stop();
+    await jobs.abort();
   }
   assert.equal(order[4], "forge3d-web-terrain-pipeline");
   assert.ok(order.includes("wgpu::util::TextureBlitter::pipeline"));
@@ -431,3 +431,46 @@ for (const stuck of [false, true]) {
     } finally { held.resolve(); }
   });
 }
+
+for (const switchTier of [false, true]) {
+  test("retirement cancels queued picks and prevents a concurrent spare, tier switch=" + switchTier, async () => {
+    const held = Promise.withResolvers();
+    FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+      if (entry.label === "scatter-pipeline") await held.promise;
+      return compileRender.call(this, entry);
+    };
+    warm.keepDeviceReady("low-power", load);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    const picks = warm.pendingPickPipelines(device);
+    assert.ok(picks);
+    const retired = warm.retireDevice(device);
+    try {
+      if (switchTier) warm.keepDeviceReady("high-performance", load);
+      else warm.keepDeviceReady(undefined);
+      await settle();
+      assert.deepEqual([...live], [device]);
+    } finally { held.resolve(); }
+    await retired;
+    await picks;
+    if (switchTier) {
+      assert.equal((await warm.withPreparedDevice("high-performance", runtime())).from, "warm");
+    } else assert.equal(compiled(), terrainCount + 4, "queued picks must never start");
+  });
+}
+
+test("a stuck compile cannot hold the next runtime for seconds", async () => {
+  const held = Promise.withResolvers();
+  FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+    if (entry.label === "scatter-pipeline") await held.promise;
+    return compileRender.call(this, entry);
+  };
+  warm.keepDeviceReady("low-power", load);
+  const device = await warm.withPreparedDevice("low-power", runtime());
+  warm.keepDeviceReady(undefined);
+  const start = performance.now();
+  try {
+    await warm.retireDevice(device);
+    assert.ok(performance.now() - start < 600);
+    assert.ok(!live.has(device));
+  } finally { held.resolve(); }
+});
