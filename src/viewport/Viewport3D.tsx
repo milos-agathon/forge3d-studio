@@ -257,7 +257,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     recordingCameraId,
     setCameraView,
   } = useSession();
-  const { budget } = useSession();
+  const { budget, deferFrame } = useSession();
   const budgetRef = useRef(budget);
   const recordingRef = useRef(recordingCameraId);
   useLayoutEffect(() => {
@@ -1225,7 +1225,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     };
 
     const drawFrame = () => {
-      if (document.hidden) return;
+      if (document.hidden || deferFrame(stateRef.current?.sessionId, scheduleFrame)) return;
       // A display scale change can leave the CSS box unchanged.
       const dpr = window.devicePixelRatio;
       const layoutChanged = (resizePending || dpr !== observedDpr) && resize(dpr);

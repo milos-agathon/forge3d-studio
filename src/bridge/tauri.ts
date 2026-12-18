@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialSession } from "./initialSession";
 import { commandTiming, timingEnabled } from "../state/commandTiming";
 
 import type { StudioBridge } from "./index";
@@ -44,7 +45,7 @@ export const tauriBridge: StudioBridge = {
   capabilityTable: () => invoke<CapabilityTable | null>("capability_table"),
 
   state: () => invoke<SessionState | null>("project_state"),
-  initialSession: () => invoke<[number, SessionState | null]>("initial_session"),
+  initialSession,
   sessionSnapshot: () => invoke("project_state", { withSessionId: true }),
 
   newProject: (name, preset, guard, terrainResolution) =>

@@ -398,3 +398,23 @@ test("older same-session edits return their results without publishing their sna
   assert.equal(invalidations, 1);
   assert.equal(published.at(-1), b);
 });
+
+test("replacement holds outgoing draws, resuming once only if the session survives", () => {
+  const { snapshots } = start();
+  let wakes = 0;
+  const wake = () => wakes++;
+  assert.equal(snapshots.deferFrame(a.sessionId, wake), false);
+  snapshots.beginReplacement();
+  assert.equal(snapshots.deferFrame(a.sessionId, wake), true);
+  assert.equal(snapshots.deferFrame(a.sessionId, wake), true);
+  snapshots.endReplacement(); // prompt cancelled or open failed
+  assert.equal(wakes, 1);
+  assert.equal(snapshots.deferFrame(a.sessionId, wake), false);
+  snapshots.beginReplacement();
+  assert.equal(snapshots.deferFrame(a.sessionId, wake), true);
+  snapshots.replace(b);
+  snapshots.endReplacement();
+  assert.equal(wakes, 1);
+  assert.equal(snapshots.deferFrame(a.sessionId, wake), true, "old React tree cannot submit");
+  assert.equal(snapshots.deferFrame(b.sessionId, wake), false);
+});

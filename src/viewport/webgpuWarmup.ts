@@ -315,3 +315,26 @@ export async function withPreparedDevice<T>(power: GPUPowerPreference, create: (
     if (!used) spare.discard();
   }
 }
+
+/** Decide once per document. A restored project compiles on demand. */
+export function launcherWarmup(session: Promise<[number, unknown]>): typeof keepDeviceReady {
+  const launcher = session.then(([, snapshot]) => snapshot === null, () => false);
+  return (power, load) => {
+    void launcher.then(enabled => { if (enabled) keepDeviceReady(power, load); });
+  };
+}
+
+// Destroying a device during asynchronous compilation can stall WebView2's
+// compositor until the driver finishes. Keep the creation slot while draining,
+// but bound the delay to the next viewport even if a pipeline never settles.
+export async function retireDevice(device: GPUDevice | undefined, limitMs = 3000) {
+  const pending = pendingPickPipelines(device);
+  if (device && pending) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, limitMs); });
+    try { await Promise.race([pending, device.lost, timeout]); }
+    finally { clearTimeout(timer); }
+  }
+  device?.destroy();
+  refillPreparedDevice();
+}

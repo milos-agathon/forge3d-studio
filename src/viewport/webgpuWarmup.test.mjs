@@ -384,3 +384,50 @@ test("an early runtime request cannot intercept the warm-up's own device request
   assert.equal((await opening).from, "warm");
   assert.deepEqual(log.filter(x => x.startsWith("device:")), ["device:warm"]);
 });
+
+for (const power of ["low-power", "high-performance"]) {
+  test("a restored session skips bootstrap and idle warm-up on " + power, async () => {
+    const session = Promise.withResolvers();
+    const request = warm.launcherWarmup(session.promise);
+    request(power, load);
+    await settle();
+    assert.equal(compiled(), 0, "wait for the native snapshot");
+    session.resolve([7, { sessionId: 7 }]);
+    await settle();
+    request(power, load);
+    await settle();
+    warm.refillPreparedDevice();
+    assert.equal((await warm.withPreparedDevice(power, runtime())).from, "runtime");
+    assert.equal(compiled(), 0);
+  });
+}
+test("a launcher with a previous generation still prepares a device", async () => {
+  const request = warm.launcherWarmup(Promise.resolve([7, null]));
+  request("low-power", load);
+  await settle();
+  request("low-power", load);
+  assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "warm");
+  assert.equal(compiled(), total);
+});
+
+for (const stuck of [false, true]) {
+  test("retirement lets pending compiles drain before destroy, bounded, stuck=" + stuck, async () => {
+    const held = Promise.withResolvers();
+    FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
+      if (entry.label === "fs_surface") await held.promise;
+      return compileRender.call(this, entry);
+    };
+    warm.keepDeviceReady("low-power", withPicks);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    await warm.pendingObjectPipelines(device);
+    warm.keepDeviceReady(undefined);
+    const retired = warm.retireDevice(device, stuck ? 15 : 1000);
+    try {
+      await settle();
+      assert.ok(live.has(device), "destroy must not block presentation on a pending pipeline");
+      if (!stuck) held.resolve();
+      await retired;
+      assert.equal(live.has(device), false);
+    } finally { held.resolve(); }
+  });
+}

@@ -1,7 +1,7 @@
 import { UnsavedDialog, type Decision } from "../components/UnsavedDialog";
 import { commandTiming } from "./commandTiming";
 import {
-  initialPreviewGrid, initialTier, previewProfile, resolveBudget, savePreviewGrid, saveTier, type PerformanceTier,
+  engineProbeDelay, initialPreviewGrid, initialTier, previewProfile, resolveBudget, savePreviewGrid, saveTier, type PerformanceTier,
 } from "./performanceProfile";
 import {
   useCallback,
@@ -144,7 +144,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
   const terrainResolution = previewProfile(tier, requestedResolution).localGrid;
   const [prompt, setPrompt] = useState<{name: string; action: string; respond(decision: Decision): void} | null>(null);
-  const replacing = useRef(false);
   const [presets, setPresets] = useState<ScenePreset[]>([]);
   const [starterTransfer, setStarterTransfer] = useState<SessionApi["starterTransfer"]>(null);
   const downloading = useRef<string | null>(null);
@@ -338,8 +337,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (engineChecked.current) return;
     const check = () => { engineChecked.current = true; void refreshEngine(); };
-    if (!budget.eco) { check(); return; }
-    const timer = window.setTimeout(check, hasProject ? 30_000 : 5_000);
+    const delay = engineProbeDelay(budget.eco, hasProject);
+    if (!delay) { check(); return; }
+    const timer = window.setTimeout(check, delay);
     return () => window.clearTimeout(timer);
   }, [budget.eco, hasProject, refreshEngine]);
 
@@ -372,8 +372,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // Serialize replacement prompts, then recheck identity under the Rust session lock.
   const transition = useCallback(async (action: "new" | "open" | "close" | "restore", value?: string | null) => {
-    if (replacing.current) throw new Error("A project transition is already pending");
-    replacing.current = true;
+    snapshots.beginReplacement();
     try {
       const expectedSession = snapshots.generation;
       const current = await snapshots.projectAfterHistory(expectedSession);
@@ -413,7 +412,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (action === "restore") await listed;
       return "project" in reply ? reply : null;
     } finally {
-      replacing.current = false;
+      snapshots.endReplacement();
       setBusy(false);
     }
   }, [snapshots, replaceProject, refreshRecovery, terrainResolution]);
@@ -1624,7 +1623,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
 
       async requestNewProject() {
-        if (replacing.current) return;
+        if (snapshots.replacing) return;
         if (presets.length === 0) {
           void refreshStarters().catch(() => flash("Could not inspect starter data."));
         }
@@ -1966,6 +1965,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     starterAvailability: async () => (await (starterLookup.current ?? refreshStarters())) ?? [],
     newProjectOpen,
     awaitingReplacementDecision: !!prompt,
+    deferFrame: (session, resume) => snapshots.deferFrame(session, resume),
     info,
     state,
     projectGeneration,

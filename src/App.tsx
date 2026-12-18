@@ -15,7 +15,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
 import { Viewport3D } from "./viewport/Viewport3D";
 import type { RendererPreference } from "./viewport/forge3dWebMapping";
-import { keepDeviceReady } from "./viewport/webgpuWarmup";
+import { keepLauncherDeviceReady } from "./bridge/initialSession";
 import { CloseIcon } from "./components/icons";
 import { useSession } from "./state/session-context";
 import { terrainCompatibilityMessages } from "./state/terrainCompatibility";
@@ -50,9 +50,9 @@ export default function App() {
     } catch { /* Session preference still applies. */ }
   }, []);
   useEffect(() => {
-    if (rendererPreference === "compatibility") { keepDeviceReady(undefined); return; }
+    if (rendererPreference === "compatibility") { keepLauncherDeviceReady(undefined); return; }
     // The controls paint first. Device creation blocks the GPU process briefly.
-    const idle = requestIdleCallback(() => keepDeviceReady(budget.power), { timeout: 1000 });
+    const idle = requestIdleCallback(() => keepLauncherDeviceReady(budget.power), { timeout: 1000 });
     return () => cancelIdleCallback(idle);
   }, [rendererPreference, budget.power]);
   const [rendererStatus, setRendererStatus] = useState("");

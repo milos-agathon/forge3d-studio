@@ -62,6 +62,30 @@ export class SessionSnapshots {
     return sessionId !== undefined && sessionId === this.sessionId;
   }
 
+  private replacement?: { session: number; resume?: () => void };
+
+  get replacing() { return !!this.replacement; }
+
+  beginReplacement() {
+    if (this.replacing) throw new Error("A project transition is already pending");
+    this.replacement = { session: this.sessionId };
+  }
+
+  // Submitting the outgoing terrain can stall the compositor while the
+  // replacement dialog or the next project's controls need to paint.
+  deferFrame(session: number | undefined, resume: () => void) {
+    if (!this.owns(session)) return true;
+    if (this.replacement?.session !== session) return false;
+    this.replacement.resume = resume;
+    return true;
+  }
+
+  endReplacement() {
+    const pending = this.replacement;
+    this.replacement = undefined;
+    if (pending && this.owns(pending.session)) pending.resume?.();
+  }
+
   get generation(): number {
     return this.sessionId;
   }

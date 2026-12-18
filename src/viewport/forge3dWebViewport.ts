@@ -8,7 +8,7 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, refillPreparedDevice, withPreparedDevice } from "./webgpuWarmup";
+import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, retireDevice, withPreparedDevice } from "./webgpuWarmup";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
 import { warmMarkerPass, buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
@@ -882,11 +882,7 @@ export class ForgeTerrainViewport {
           // W12 requests a device for this canvas per creation. Drain the
           // last read before releasing it, including on a failed finalizer.
           try { context?.unconfigure(); }
-          finally {
-            device?.destroy();
-            // Only now, so that there is never a second device beside a scene's.
-            refillPreparedDevice();
-          }
+          finally { await retireDevice(device); }
         }
       }
     };
