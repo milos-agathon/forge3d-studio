@@ -7,7 +7,7 @@ import { buildPolygonMesh, placePolygons } from "./polygonMesh.ts";
 import { compileVectorPacket } from "../../node_modules/@forge3d/web/dist/vector-geometry.js";
 import { prepareFill, orderFills, addMapFills } from "./mapPolygons.ts";
 import { Color, Frustum, Matrix4, Vector3, WebGPUCoordinateSystem } from "three";
-import { buildObjects, orderedObjectDraws, updateFaces, submitObjectBatches, objectMaskBatches, helperVectors } from "./viewportObjects.ts";
+import { buildObjects, orderedObjectDraws, updateFaces, submitObjectBatches, helperVectors } from "./viewportObjects.ts";
 import { TerrainDataset } from "@forge3d/web";
 import { queryTerrainDataset } from "./forge3dWebMapping.ts";
 import { worldPosition } from "./cartography.ts";
@@ -386,7 +386,7 @@ function submittedCube(pose, placement, parent) {
   return {...record, ...record.draws[0], batch:scene.batches[0]};
 }
 
-test("dense display and UUID masks keep scene order across alternating material runs", () => {
+test("dense display and pick ranges keep scene order across alternating material runs", () => {
   const objects = Array.from({length:257},(_,i) => ({
     id:String(i), translation:[i,0,0], scale:[1,1,1], rotationDeg:[0,0,0],
     kind:{...meshObject.kind, material:{...meshObject.kind.material,
@@ -409,11 +409,10 @@ test("dense display and UUID masks keep scene order across alternating material 
   }
   assert.equal(scene.batches.length,1);
   assertOrder(scene.batches[0],records);
-  const masks = objectMaskBatches(forge,scene,id => id==="128");
-  assert.deepEqual(masks.map(b => b.materialIndex),[0,1,0]);
-  assertOrder(masks[0],records.slice(0,128));
-  assertOrder(masks[1],[records[128]]);
-  assertOrder(masks[2],records.slice(129));
+  assert.deepEqual(scene.pickOwners, records);
+  let end = 0;
+  assert.deepEqual(scene.pickRanges, [records.map((record,i) =>
+    [end += record.surface.geometry.attributes.position.count, i + 2])]);
 });
 
 function sampleAtlasChannel(texture, u, v, channel) {

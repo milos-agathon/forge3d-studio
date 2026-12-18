@@ -62,6 +62,7 @@ test("refresh accepts reordered descriptors and remapped dependencies, retaining
 });
 
 for (const [name, change, reason] of [
+  ["changed pick lane", f => { f.picks[0] = "render:0"; }, /pick/i],
   ["missing picks", f => { f.picks = []; }, /pick/i],
   ["unassigned async work", f => f.asyncRender.push("render:0"), /Async pipeline/],
   ["changed render state", f => { f.render[0].multisample.count = 8; }, /render/],

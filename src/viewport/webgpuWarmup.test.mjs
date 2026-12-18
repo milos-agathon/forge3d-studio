@@ -32,8 +32,8 @@ const runtime = (descriptor = recorded.device, described = adapterInfo) => async
 const load = async () => recorded;
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 const total = recorded.render.length + recorded.compute.length;
-// The terrain waits for every pipeline except the four object pipelines and the pick pipelines.
-const terrainCount = total - 4 - recorded.picks.length;
+// The terrain waits for every pipeline except the five object pipelines and the pick pipelines.
+const terrainCount = total - 5 - recorded.picks.length;
 const compiled = () => log.filter(x => x === "render" || x === "compute").length;
 
 beforeEach(async () => {
@@ -56,7 +56,7 @@ test("the record belongs to the vendored runtime", () => {
   const tarball = readFileSync(new URL(dependencies["@forge3d/web"].replace("file:", ""), root));
   assert.equal(recorded.runtime, createHash("sha256").update(tarball).digest("hex"));
   for (const { code, label } of recorded.modules) assert.ok(!code.includes("\r"), label);
-  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [29, 13, 7]);
+  assert.deepEqual([recorded.render.length, recorded.compute.length, recorded.picks.length], [29, 13, 5]);
 });
 
 test("a runtime receives the prepared device once", async () => {
@@ -169,7 +169,7 @@ test("the device is handed over before the object pipelines finish", async () =>
     warm.keepDeviceReady("low-power", load);
     const device = await warm.withPreparedDevice("low-power", runtime());
     assert.equal(device.from, "warm");
-    // Every pipeline the terrain needs is compiled. The four object pipelines are still compiling.
+    // Every pipeline the terrain needs is compiled. The five object pipelines are still compiling.
     assert.equal(compiled(), terrainCount);
     const pending = warm.pendingObjectPipelines(device);
     assert.ok(pending instanceof Promise);

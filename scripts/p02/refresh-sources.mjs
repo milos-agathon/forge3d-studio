@@ -6,6 +6,19 @@ export function refreshCapture(previous, found) {
   const updated = refreshSources(previous, found);
   refreshTerrainResolve(previous, found);
   checkDescriptors(previous, found);
+  const picks = record => record.picks.map(id => {
+    const [, kind, index] = /^(render|compute):(\d+)$/.exec(id) ?? [];
+    const entry = record[kind]?.[index];
+    if (!entry) throw Error("Invalid pick reference " + id);
+    return resolveDescriptor(record, entry);
+  });
+  const remaining = picks(found);
+  for (const descriptor of picks(previous)) {
+    const i = remaining.findIndex(p => isDeepStrictEqual(p, descriptor));
+    if (i < 0) throw Error("Missing pick lane assignment " + descriptor.label);
+    remaining.splice(i, 1);
+  }
+  if (remaining.length) throw Error("Unexpected pick lane assignment");
   return updated;
 }
 

@@ -42,8 +42,7 @@ function capture(t) {
   device.createRenderPipelineAsync({ label: "scatter-pipeline" });
   device.createRenderPipelineAsync({ label: "wgpu::util::TextureBlitter::pipeline", vertex: { module },
     fragment: { module, targets: [{ format: "rgba16float" }] } });
-  found.phase = "pick";
-  device.createRenderPipelineAsync({ label: "pick", vertex: { entryPoint: "pick" } });
+  device.createRenderPipelineAsync({ label: "pick-objects", vertex: { entryPoint: "pick" } });
   found.phase = "open";
   return { device, found };
 }
@@ -60,6 +59,13 @@ test("full capture rejects unassigned async work outside the object and pick lan
   checkFullCapture(found);
   device.createRenderPipelineAsync({ label: "unexpected", vertex: { entryPoint: "unknown" } });
   assert.throws(() => checkFullCapture(found), /unexpected/);
+});
+
+test("full capture rejects a new pipeline first requested by a click", t => {
+  const { device, found } = capture(t);
+  found.phase = "pick";
+  device.createRenderPipelineAsync({ label: "pick-terrain", vertex: { entryPoint: "late" } });
+  assert.throws(() => checkFullCapture(found), /first-use/);
 });
 
 test("the terrain resolve exemption requires the half-float blitter", t => {

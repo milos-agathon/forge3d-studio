@@ -56,7 +56,7 @@ export function surfacePositionAtDepth(camera: Camera, size: Size, pixel: Pixel,
     const difference = Math.abs(projected.depth - depth);
     if (difference > error) return;
     if (difference > tolerance) {
-      // The depth marker can first clear a sample away from the pixel centre.
+      // The nearest MSAA sample can lie away from the pixel centre.
       // Accept a centre intersection only if that face can reach the measured depth.
       const range = pixelDepthRange(projectFace(camera, size, [a, b, c]), pixel[0] + .5, pixel[1] + .5);
       if (!range || depth < range.min - tolerance || depth > range.max + tolerance) return;
@@ -430,42 +430,6 @@ function terrainRasterEdge(camera: Camera, size: Size, grid: TerrainDataset, ray
     if (!best || edge.distanceSq < best.distanceSq || (edge.distanceSq === best.distanceSq && edge.depth < best.depth)) best = edge;
   }, margin);
   return best;
-}
-
-// Hints choose tests; only the renderer moves a search bound. If the
-// true depth lies outside the predicted footprint, bisection still finds it.
-export async function measurePixelDepth(depths: PixelDepthHints, markerInFront: (depth: number) => Promise<boolean>) {
-  const steps = 2 ** 24;
-  let lo = 0, hi = steps;
-  async function probe(code: number) {
-    if (code <= lo) return true;
-    if (code >= hi) return false;
-    const front = await markerInFront(code / steps);
-    if (front) lo = code;
-    else hi = code;
-    return front;
-  }
-  const codes = [...new Set(depths.hints.map(z => Math.round(z * steps)))].sort((a,b) => a-b);
-  if (codes.length) {
-    let first = 0, last = codes.length - 1;
-    while (first < last) {
-      const mid = Math.floor((first + last) / 2);
-      if (await probe(Math.floor((codes[mid] + codes[mid + 1]) / 2))) first = mid + 1;
-      else last = mid;
-    }
-    const hint = codes[first], front = await probe(hint);
-    for (const delta of [1, 4, 16]) {
-      if (await probe(hint + (front ? delta : -delta)) !== front) break;
-    }
-  }
-  if (hi - lo > 16 && depths.minimum <= depths.maximum) {
-    // Use the extrema only on the slow path. Test their ordering against
-    // the real sample before narrowing the interval.
-    await probe(Math.floor(depths.minimum * steps) - 8);
-    await probe(Math.ceil(depths.maximum * steps) + 8);
-  }
-  while (hi - lo > 1) await probe(Math.floor((lo + hi) / 2));
-  return (lo + hi) / (2 * steps);
 }
 
 export function pickSurfaces(camera: Camera, size: Size, pixel: Pixel,

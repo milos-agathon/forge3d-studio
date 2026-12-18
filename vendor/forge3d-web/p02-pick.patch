@@ -1,0 +1,1240 @@
+diff --git a/crates/forge3d-web/src-ts/codec-catalog.ts b/crates/forge3d-web/src-ts/codec-catalog.ts
+index d0d2b62a..deed4f23 100644
+--- a/crates/forge3d-web/src-ts/codec-catalog.ts
++++ b/crates/forge3d-web/src-ts/codec-catalog.ts
+@@ -5,7 +5,7 @@ export const CODEC_CATALOG: readonly CodecDescriptor[] = [
+     "id": "geotiff",
+     "format": "tiff",
+     "owner": "W08",
+-    "revision": "6140d5d0fc9f85b57003ad73ed6c8c25c39dd48cce41d77b3294869b5807bf11",
++    "revision": "0f72bce59fb9efa26dd3b8ed86daabf69ca164169df5c240a77c8363290eeb67",
+     "dependencies": [
+       {
+         "id": "geotiff",
+@@ -18,7 +18,7 @@ export const CODEC_CATALOG: readonly CodecDescriptor[] = [
+     "id": "laz-perf",
+     "format": "laz",
+     "owner": "W16",
+-    "revision": "c1e57cceda4ce0b01c0a928e026797a586563b7b6fc07197193787e63183cd39",
++    "revision": "7c3565d5f0a665db4297544937c9fff81c3f690938587ef227682d65d6cc9c92",
+     "dependencies": [
+       {
+         "id": "laz-perf",
+@@ -31,7 +31,7 @@ export const CODEC_CATALOG: readonly CodecDescriptor[] = [
+     "id": "ktx2-basis",
+     "format": "ktx2",
+     "owner": "W04",
+-    "revision": "7c0ae07725b57ba461532a182e9e2c7405d9b67576469bdb2166c4c3e5227e81",
++    "revision": "383a5627062a6a856142c3eeed9941075aea81dc0c4b98439795aa8690359fb2",
+     "dependencies": [
+       {
+         "id": "ktx-parse",
+@@ -49,14 +49,14 @@ export const CODEC_CATALOG: readonly CodecDescriptor[] = [
+     "id": "radiance-rgbe",
+     "format": "hdr",
+     "owner": "W04/W15",
+-    "revision": "3e9d53125257665f1d35e858135a5f8c9d19b8b80b6f569b639b00f02dd2d616",
++    "revision": "21bdff5748ab0a2d4062355908f1f9cbc468873cc03f5aa6fab75d5158cdb904",
+     "dependencies": []
+   },
+   {
+     "id": "exr-wasm",
+     "format": "exr",
+     "owner": "W06",
+-    "revision": "61dabc59e0f5610e7891a816ba328fdcc8aba67d0a932c2bde3853d4a7205674",
++    "revision": "b427ed343e20a3a372f3166f2b56bd6f8e974d6224845eaf147c25cf5ba4ff4a",
+     "dependencies": [
+       {
+         "id": "exr",
+@@ -69,15 +69,15 @@ export const CODEC_CATALOG: readonly CodecDescriptor[] = [
+     "id": "gltf2",
+     "format": "glb",
+     "owner": "W15",
+-    "revision": "3e9d53125257665f1d35e858135a5f8c9d19b8b80b6f569b639b00f02dd2d616",
++    "revision": "21bdff5748ab0a2d4062355908f1f9cbc468873cc03f5aa6fab75d5158cdb904",
+     "dependencies": []
+   },
+   {
+     "id": "mapbox-glyph-pbf",
+     "format": "glyph-pbf",
+     "owner": "W13/W19",
+-    "revision": "3e9d53125257665f1d35e858135a5f8c9d19b8b80b6f569b639b00f02dd2d616",
++    "revision": "21bdff5748ab0a2d4062355908f1f9cbc468873cc03f5aa6fab75d5158cdb904",
+     "dependencies": []
+   }
+ ];
+-export const DENOISER_REVISION = 'd9537e2f38a61d7389790bc27f0e202ac847949a4a7ef2275b76352e6345ae30';
++export const DENOISER_REVISION = '9ecb884a78d23993695e797c3aabc19eecf22d0286e2eff1e6a6a4c1bbc9a2d8';
+diff --git a/crates/forge3d-web/src-ts/index.ts b/crates/forge3d-web/src-ts/index.ts
+index 4dd12c36..f0d7a7be 100644
+--- a/crates/forge3d-web/src-ts/index.ts
++++ b/crates/forge3d-web/src-ts/index.ts
+@@ -2840,7 +2840,10 @@ interface WasmRuntime {
+   readPostFxIntermediate?(name: string): Promise<PostFxFrame>;
+   setScene?(scene: SceneSnapshot): void;
+   prepareObjectPipelines?(): ObjectPipelinePreparation;
+-  setScatterBatches?(batches: ScatterBatchSnapshot[]): void;
++  enableObjectPicking?(): void;
++  releasePickTarget?(): void;
++  pickPixel?(x: number, y: number): Promise<Uint32Array>;
++  setScatterBatches?(batches: ScatterBatchSnapshot[], owners?: number[][][]): void;
+   setLightingProbes?(probes: TerrainProbeSnapshot | null): void;
+   setTimeSeconds?(seconds: number): void;
+   getScatterStats?(): ScatterFrameStats;
+@@ -2951,6 +2954,8 @@ export class Forge3DRuntime {
+   #width: number;
+   #height: number;
+   readonly #operations: RuntimeOperations;
++  #submittedFrame: object | undefined;
++  #picking = false;
+   #deviceLossError: Forge3DError | undefined;
+   #vectorState: { input: VectorLayers | VectorSnapshot; terrain: TerrainHeightmapInput | undefined; geometryRevision: number; highlightRevision: number } | undefined;
+   #geospatialTerrain: TerrainDataset | TerrainHeightmapInput | undefined;
+@@ -2994,6 +2999,12 @@ export class Forge3DRuntime {
+         ? normalized
+         : new Forge3DError("DEVICE_LOST", normalized.message, normalized.details);
+       this.#deviceLossError = deviceLoss;
++      this.#submittedFrame = undefined;
++      if (this.#picking && !this.#operations.disposed) {
++        void this.#operations.waitForCapture().then(() => {
++          if (!this.#operations.disposed) this.#inner.releasePickTarget?.();
++        }).catch(() => {});
++      }
+       if (this.#deviceLostHandler !== undefined) {
+         this.#deviceLostHandler(deviceLoss);
+       } else if (!this.#operations.disposed && this.#pendingDeviceLoss === undefined) {
+@@ -3178,9 +3189,10 @@ export class Forge3DRuntime {
+       return false;
+     }
+     try {
+-      return (
+-        this.#inner.render as unknown as () => boolean
+-      )();
++      this.#submittedFrame = undefined;
++      const submitted = (this.#inner.render as unknown as () => boolean)();
++      if (submitted && this.#picking) this.#submittedFrame = Object.freeze({});
++      return submitted;
+     } catch (error) {
+       throw Forge3DError.from(error);
+     }
+@@ -3217,6 +3229,54 @@ export class Forge3DRuntime {
+     }
+   }
+ 
++  /** Opt in before preparing the first display. Targets are allocated on demand. */
++  enableObjectPicking(): void {
++    this.#assertNotDisposed();
++    if (!this.#inner.enableObjectPicking) throw new Forge3DError("UNSUPPORTED_FEATURE", "Object picking unavailable");
++    this.#runOrQueue(() => {
++      this.#inner.enableObjectPicking!();
++      this.#picking = true;
++    });
++  }
++
++  get submittedFrame(): object | undefined { return this.#submittedFrame; }
++
++  async pickPixel(frame: object, x: number, y: number): Promise<{ kind: "terrain" | "object"; id: number; depth: number } | null> {
++    const check = () => {
++      this.#assertNotDisposed();
++      this.#operations.assertDisplay();
++      if (this.#deviceLossError) throw this.#deviceLossError;
++      if (!frame || frame !== this.#submittedFrame) {
++        throw new Forge3DError("INVALID_INPUT", "Stale pick frame", { reason: "stale_frame" });
++      }
++    };
++    check();
++    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= this.width || y >= this.height) {
++      throw new Forge3DError("INVALID_INPUT", "Pick pixel outside the submitted canvas");
++    }
++    const samples = await this.#exclusiveReadback(async () => {
++      check();
++      return this.#inner.pickPixel!(x, y);
++    });
++    check();
++    const depths = new Float32Array(samples.buffer, samples.byteOffset + 16, 4);
++    const owners = new Map<number, { id: number; depth: number; coverage: number }>();
++    for (let i = 0; i < 4; i++) {
++      const id = samples[i]!;
++      if (!id) continue;
++      const hit = owners.get(id) ?? { id, depth: 1, coverage: 0 };
++      hit.depth = Math.min(hit.depth, depths[i]!);
++      hit.coverage++;
++      owners.set(id, hit);
++    }
++    const ordered = [...owners.values()].sort((a,b) => a.depth - b.depth || a.id - b.id);
++    if (!ordered.length) return null;
++    const limit = ordered[0]!.depth + 8 / 0xffffff;
++    const {id, depth} = ordered.reduce((best, hit) =>
++      hit.depth <= limit && hit.coverage > best.coverage ? hit : best);
++    return { kind: id === 1 ? "terrain" : "object", id, depth };
++  }
++
+   async readRgba(): Promise<Uint8Array> {
+     this.#assertNotDisposed();this.#operations.assertDisplay();
+     const read=this.#inner.readRgba;
+@@ -3379,11 +3439,12 @@ export class Forge3DRuntime {
+       );
+     return this.#inner.getEnvironmentMemoryReport();
+   }
+-  setScatterBatches(batches: readonly (TerrainScatterBatch | ScatterBatchInput | ScatterBatchSnapshot)[]): void {
++  setScatterBatches(batches: readonly (TerrainScatterBatch | ScatterBatchInput | ScatterBatchSnapshot)[], owners?: readonly (readonly (readonly [number, number])[])[]): void {
+     this.#assertNotDisposed();
+     if (!this.#inner.setScatterBatches) throw new Forge3DError("UNSUPPORTED_FEATURE", "Runtime does not support terrain scatter");
+     const snapshot = normalizeScatterBatches(batches);
+-    this.#runOrQueue(() => this.#inner.setScatterBatches!(snapshot));
++    const ranges = owners?.map(batch => batch.map(([end, id]) => [end, id]));
++    this.#runOrQueue(() => this.#inner.setScatterBatches!(snapshot, ranges));
+   }
+ 
+   setLightingProbes(probes: TerrainLightingProbes | TerrainProbeSnapshot | null): void {
+@@ -3880,6 +3941,7 @@ export class Forge3DRuntime {
+         ? {}
+         : { previousCamera: normalizeCameraInput(options.previousCamera) }),
+     });
++    this.#submittedFrame = undefined;
+     this.#operations.beginOffline(()=>begin.call(this.#inner,native));
+   }
+ 
+@@ -4031,11 +4093,12 @@ export class Forge3DRuntime {
+     this.#pendingDeviceLoss = undefined;
+     this.#detachDeviceLostRegistration?.();
+     this.#detachDeviceLostRegistration = undefined;
++    this.#submittedFrame = undefined;
+     this.#operations.dispose();
+   }
+   #captureInFlight():boolean{return this.#operations.capturing;}
+   #assertNotDisposed():void{this.#operations.assertLive();}
+-  #runOrQueue(operation:()=>void):void{this.#operations.mutate(operation);}
++  #runOrQueue(operation:()=>void):void{this.#submittedFrame = undefined; this.#operations.mutate(operation);}
+ 
+ }
+ 
+diff --git a/crates/forge3d-web/src/runtime/init.rs b/crates/forge3d-web/src/runtime/init.rs
+index 43871710..a2974abd 100644
+--- a/crates/forge3d-web/src/runtime/init.rs
++++ b/crates/forge3d-web/src/runtime/init.rs
+@@ -230,6 +230,8 @@ pub(super) async fn create_runtime_with_context(
+         vectors: None,
+         scatter: None,
+         object_pipelines: Default::default(),
++        picking: false,
++        pick_target: None,
+         coverage: Default::default(),
+         time_seconds: 0.0,
+         probe_count: 0,
+diff --git a/crates/forge3d-web/src/runtime/mod.rs b/crates/forge3d-web/src/runtime/mod.rs
+index 1433f3bb..80089a7c 100644
+--- a/crates/forge3d-web/src/runtime/mod.rs
++++ b/crates/forge3d-web/src/runtime/mod.rs
+@@ -73,6 +73,8 @@ pub struct Forge3DRuntime {
+     vectors: Option<vector::Resources>,
+     scatter: Option<scatter::ScatterResources>,
+     object_pipelines: scatter::cache::Cache,
++    picking: bool,
++    pick_target: Option<scatter::pick::Target>,
+     coverage: std::cell::RefCell<Option<frame::coverage::CoverageTargets>>,
+     time_seconds: f32,
+     probe_count: u32,
+@@ -216,6 +218,7 @@ impl Forge3DRuntime {
+         if let Some(context) = self.context.as_ref() {
+             ibl::retire_brdf_lut(&context.device);
+         }
++        self.pick_target = None;
+         self.surface_state = None;
+         self.context = None;
+         self.gpu_runtime = None;
+@@ -263,6 +266,26 @@ impl Forge3DRuntime {
+         screenshot_runtime(self).await.map_err(to_js_error)
+     }
+ 
++    #[wasm_bindgen(js_name = enableObjectPicking)]
++    pub fn enable_object_picking(&mut self) -> Result<(), JsValue> {
++        self.guard_mutation()?;
++        self.picking = true;
++        Ok(())
++    }
++
++    #[wasm_bindgen(js_name = releasePickTarget)]
++    pub fn release_pick_target(&mut self) {
++        self.pick_target = None;
++        self.memory.release(scatter::pick::KEY);
++    }
++
++    #[wasm_bindgen(js_name = pickPixel)]
++    pub async fn pick_pixel(&mut self, x:u32, y:u32) -> Result<js_sys::Uint32Array,JsValue> {
++        self.guard_mutation()?;
++        let samples = scatter::pick::read(self,x,y).await.map_err(to_js_error)?;
++        Ok(js_sys::Uint32Array::from(samples.as_slice()))
++    }
++
+     #[wasm_bindgen(js_name = readRgba)]
+     pub async fn read_rgba(&mut self) -> Result<js_sys::Uint8Array, JsValue> {
+         self.guard_mutation()?;
+@@ -370,9 +393,9 @@ impl Forge3DRuntime {
+     }
+ 
+     #[wasm_bindgen(js_name = setScatterBatches)]
+-    pub fn set_scatter_batches(&mut self, batches: JsValue) -> Result<(), JsValue> {
++    pub fn set_scatter_batches(&mut self, batches: JsValue, ranges: JsValue) -> Result<(), JsValue> {
+         self.guard_mutation()?;
+-        scatter::set(self, batches).map_err(to_js_error)?;
++        scatter::set(self, batches, ranges).map_err(to_js_error)?;
+         render_change::applied(self, render_change::Change::Scene);
+         Ok(())
+     }
+@@ -1132,6 +1155,8 @@ mod tests {
+             environment: None,
+             scatter: None,
+             object_pipelines: Default::default(),
++            picking: false,
++            pick_target: None,
+             coverage: Default::default(),
+             time_seconds: 0.0,
+             probe_count: 0,
+diff --git a/crates/forge3d-web/src/runtime/scatter/allocation.rs b/crates/forge3d-web/src/runtime/scatter/allocation.rs
+index 5c18bc7f..d83c8576 100644
+--- a/crates/forge3d-web/src/runtime/scatter/allocation.rs
++++ b/crates/forge3d-web/src/runtime/scatter/allocation.rs
+@@ -3,6 +3,7 @@ use super::*;
+ pub(crate) fn build(
+     runtime: &Forge3DRuntime,
+     inputs: Vec<ScatterBatch>,
++    owners: &[Vec<(u32,u32)>],
+     scene_ids: &[u32],
+     materials: &MaterialState,
+     memory: &mut crate::runtime::memory::MemoryLedger,
+@@ -131,7 +132,8 @@ pub(crate) fn build(
+     let batches = inputs
+         .into_iter()
+         .zip(capture_starts)
+-        .map(|(input, start)| {
++        .enumerate()
++        .map(|(index,(input, start))| {
+             let levels = input
+                 .levels
+                 .iter()
+@@ -144,6 +146,7 @@ pub(crate) fn build(
+                         &fallback_pages,
+                         &fallback_uvs,
+                         &l.mesh,
++                        owners.get(index).map_or(&[],Vec::as_slice),
+                         input.color,
+                         input.material_index,
+                         input.transforms.len() / 16,
+@@ -162,6 +165,7 @@ pub(crate) fn build(
+                         &fallback_pages,
+                         &fallback_uvs,
+                         &c.mesh,
++                        &[],
+                         input.color,
+                         input.material_index,
+                         1,
+diff --git a/crates/forge3d-web/src/runtime/scatter/cache.rs b/crates/forge3d-web/src/runtime/scatter/cache.rs
+index 5d582095..d2703722 100644
+--- a/crates/forge3d-web/src/runtime/scatter/cache.rs
++++ b/crates/forge3d-web/src/runtime/scatter/cache.rs
+@@ -20,6 +20,9 @@ pub(super) enum Key {
+         linear: bool,
+         optical: Option<u32>,
+     },
++    Pick(ShaderFeatures,u32),
++    Ground(ShaderFeatures,u32),
++    Resolve(u32),
+     Shadow(ShaderFeatures, i32, u32, u32),
+     Mip(Format),
+     Blit(Format),
+@@ -298,6 +301,17 @@ fn plan(r: &Forge3DRuntime) -> Result<Vec<Key>, WebError> {
+             keys.push(key)
+         }
+     };
++    if r.picking && (r.terrain.is_some() || r.scatter.is_some()) {
++        let n = pick::samples(r);
++        add(Key::Resolve(n));
++        if let Some(terrain) = &r.terrain {
++            let features = crate::runtime::shader_variants::runtime_terrain_lighting_features(r)?;
++            add(Key::Ground(terrain.specialize(features), n));
++        }
++        if r.scatter.is_some() {
++            add(Key::Pick(crate::runtime::shader_variants::runtime_lighting_features(r)?,n));
++        }
++    }
+     let fmt = r.surface_state.as_ref().map(|s| s.config.format);
+     let Some(s) = &r.scatter else {
+         if r.postfx.is_some()
+@@ -424,6 +438,11 @@ fn plan(r: &Forge3DRuntime) -> Result<Vec<Key>, WebError> {
+ fn factory(r: &Forge3DRuntime, k: Key) -> Box<dyn FnOnce() -> Job> {
+     let device = r.context.as_ref().unwrap().device.clone();
+     match k {
++        Key::Resolve(n) => return Box::new(move || pick::resolve_job(&device,n)),
++        Key::Ground(f,n) => {
++            let layout = r.terrain_pipeline_cache.as_ref().unwrap().layout_for(f).clone();
++            return Box::new(move || pick::ground_job(&device,&layout,f,n));
++        }
+         Key::Blit(fmt) => return Box::new(move || blit(&device, fmt)),
+         Key::Mip(fmt) => return Box::new(move || transmission::mip_pipeline(&device, fmt)),
+         _ => {}
+@@ -465,6 +484,7 @@ fn factory(r: &Forge3DRuntime, k: Key) -> Box<dyn FnOnce() -> Job> {
+             })
+         };
+         match k {
++            Key::Pick(f,n) => pick::object_job(&device,layouts,f,n),
+             Key::Shadow(f, constant, slope, clamp) => pipeline::create_shadow(
+                 &device,
+                 layouts,
+diff --git a/crates/forge3d-web/src/runtime/scatter/draw.rs b/crates/forge3d-web/src/runtime/scatter/draw.rs
+index 82779eda..c8a2751c 100644
+--- a/crates/forge3d-web/src/runtime/scatter/draw.rs
++++ b/crates/forge3d-web/src/runtime/scatter/draw.rs
+@@ -125,11 +125,12 @@ pub(super) fn draw(
+     pages: &wgpu::TextureView,
+     fallback_uvs: &wgpu::Buffer,
+     mesh: &ScatterMesh,
++    owners: &[(u32,u32)],
+     color: [f32; 4],
+     material_index: u32,
+     capacity: usize,
+ ) -> Draw {
+-    let vertices: Vec<LitVertex> = mesh
++    let mut vertices: Vec<LitVertex> = mesh
+         .positions
+         .chunks_exact(3)
+         .zip(mesh.normals.chunks_exact(3))
+@@ -158,6 +159,13 @@ pub(super) fn draw(
+             previous_position: p.try_into().unwrap(),
+         })
+         .collect();
++    let mut first = 0;
++    for &(end, owner) in owners {
++        for v in &mut vertices[first..end as usize] {
++            v.object_id = owner;
++        }
++        first = end as usize;
++    }
+     let vertex = context
+         .device
+         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+diff --git a/crates/forge3d-web/src/runtime/scatter/mod.rs b/crates/forge3d-web/src/runtime/scatter/mod.rs
+index 10a1ddee..f633b067 100644
+--- a/crates/forge3d-web/src/runtime/scatter/mod.rs
++++ b/crates/forge3d-web/src/runtime/scatter/mod.rs
+@@ -4,6 +4,7 @@ pub(super) mod cache;
+ use cache::Key;
+ mod draw;
+ mod pipeline;
++pub(super) mod pick;
+ mod prepare;
+ mod shader;
+ mod transmission;
+@@ -143,8 +144,13 @@ pub(super) fn parse(value: wasm_bindgen::JsValue) -> Result<Vec<ScatterBatch>, W
+ pub(super) fn set(
+     runtime: &mut Forge3DRuntime,
+     value: wasm_bindgen::JsValue,
++    ranges: wasm_bindgen::JsValue,
+ ) -> Result<(), WebError> {
+     let inputs = parse(value)?;
++    let owners:Vec<Vec<(u32,u32)>> = if ranges.is_undefined() { vec![] } else {
++        serde_wasm_bindgen::from_value(ranges).map_err(|e| invalid(e.to_string()))?
++    };
++    pick::validate_ranges(&inputs, &owners)?;
+     let materials = &runtime
+         .lighting
+         .as_ref()
+@@ -170,6 +176,7 @@ pub(super) fn set(
+     let resources = build(
+         runtime,
+         inputs,
++        &owners,
+         &runtime
+             .scene
+             .as_ref()
+diff --git a/crates/forge3d-web/src/runtime/scatter/pipeline.rs b/crates/forge3d-web/src/runtime/scatter/pipeline.rs
+index bb4187e5..a54efdfc 100644
+--- a/crates/forge3d-web/src/runtime/scatter/pipeline.rs
++++ b/crates/forge3d-web/src/runtime/scatter/pipeline.rs
+@@ -2,7 +2,7 @@ use crate::runtime::{offline::CapturePass, shadows::SHADOW_DEPTH_FORMAT, terrain
+ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4,2=>Float32x3,3=>Float32x2,4=>Uint32,5=>Float32x4,6=>Uint32,12=>Float32x3];
+ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
+     wgpu::vertex_attr_array![7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4,11=>Float32x4];
+-const VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
++pub(super) const VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
+     wgpu::VertexBufferLayout {
+         array_stride: std::mem::size_of::<super::LitVertex>() as u64,
+         step_mode: wgpu::VertexStepMode::Vertex,
+diff --git a/crates/forge3d-web/src/runtime/scatter/shader.rs b/crates/forge3d-web/src/runtime/scatter/shader.rs
+index bea330fe..c6879364 100644
+--- a/crates/forge3d-web/src/runtime/scatter/shader.rs
++++ b/crates/forge3d-web/src/runtime/scatter/shader.rs
+@@ -4,11 +4,22 @@ pub(super) fn shader(features: ShaderFeatures) -> String {
+     output_shader(features, false, 0.0)
+ }
+ pub(super) fn output_shader(features: ShaderFeatures, linear_background: bool, optical_exposure: f32) -> String {
++    composed_shader(features,linear_background,optical_exposure,false)
++}
++pub(super) fn pick_shader(features:ShaderFeatures)->String {
++    let source = composed_shader(features.with_capture(),false,0.,true);
++    format!("{source}\n{PICK}")
++}
++fn composed_shader(features:ShaderFeatures, linear_background:bool, optical_exposure:f32, pick:bool)->String {
+     let input = "@builtin(vertex_index) vertex_index: u32,\n@location(7) instance_row0: vec4<f32>,\n@location(8) instance_row1: vec4<f32>,\n@location(9) instance_row2: vec4<f32>,\n@location(10) instance_row3: vec4<f32>,\n@location(11) instance_meta: vec4<f32>,\n";
+-    let source = compose_world(WORLD_SHADER, input).expect("valid scatter composition points");
++    let source = compose_world_id(WORLD_SHADER, input, pick).expect("valid scatter composition points");
+     specialize(&format!("{source}\nconst scatter_linear_background = {linear_background};\nconst scatter_optical_exposure: f32 = {optical_exposure};\n{HELPERS}"), features.with_scatter_surface())
+ }
++#[cfg(test)]
+ fn compose_world(template: &str, input: &str) -> Result<String, String> {
++    compose_world_id(template,input,false)
++}
++fn compose_world_id(template: &str, input: &str, pick:bool) -> Result<String, String> {
+     crate::runtime::shader_composition::compose(template, &[
+         ("instance-input", input),
+         ("vertex-position", VERTEX),
+@@ -16,12 +27,20 @@ fn compose_world(template: &str, input: &str) -> Result<String, String> {
+         ("vertex-tangent", "output.tangent = scatter_tangent;"),
+         ("vertex-world", "output.position_v = vec4f(scatter_position, input.uv.y);"),
+         ("vertex-previous", "output.previous_position = scatter_previous_position;"),
+-        ("vertex-id", "output.ids.y = u32(input.instance_meta.x);"),
++        ("vertex-id", if pick { "output.ids.y = select(u32(input.instance_meta.x), input.object_id, input.object_id != 0u);" } else { "output.ids.y = u32(input.instance_meta.x);" }),
+         ("face-normal", FACE_NORMAL),
+         ("shade", "return scatter_shade(lit, alpha, input.position_v.xyz, forge3d_safe_direction(normal), input.ids.x, front, input.texture_uv3.zw);"),
+         ("surface-coverage", &format!("{FACE_NORMAL}\nlet authored = ((forge3d_material(input.ids.x).flags >> 5u) & 3u) != 0u;\nlet alpha = input.color.a * forge3d_material_alpha(input.ids.x, world_uv(input));\nlet visibility = scatter_shade(vec3<f32>(1.0), select(1.0, alpha, authored), input.position_v.xyz, forge3d_safe_direction(normal), input.ids.x, front, input.texture_uv3.zw);\nvar output: CaptureSurfaceOutput;")),
+     ])
+ }
++const PICK:&str = r#"
++@fragment
++fn fs_pick(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4f {
++    _ = scatter_shade(vec3f(1.), world_alpha(input), input.position_v.xyz,
++        forge3d_safe_direction(input.normal_u.xyz), input.ids.x, front, input.texture_uv3.zw);
++    return unpack4x8unorm(input.ids.y);
++}
++"#;
+ const FACE_NORMAL: &str = r#"
+     let sidedness = (forge3d_material(input.ids.x).flags >> 7u) & 3u;
+     let face_direction = select(-1.0, 1.0, front || sidedness != 2u);
+diff --git a/crates/forge3d-web/src/runtime/scene/mod.rs b/crates/forge3d-web/src/runtime/scene/mod.rs
+index 18be7f8e..79a97c9f 100644
+--- a/crates/forge3d-web/src/runtime/scene/mod.rs
++++ b/crates/forge3d-web/src/runtime/scene/mod.rs
+@@ -266,6 +266,7 @@ fn prepare_scene(
+     let scatter = super::scatter::build(
+         runtime,
+         parsed.scatter.clone(),
++        &[],
+         &parsed
+             .nodes
+             .iter()
+diff --git a/crates/forge3d-web/src/runtime/terrain.rs b/crates/forge3d-web/src/runtime/terrain.rs
+index ba702160..469233bf 100644
+--- a/crates/forge3d-web/src/runtime/terrain.rs
++++ b/crates/forge3d-web/src/runtime/terrain.rs
+@@ -804,6 +804,7 @@ pub(super) fn resize_runtime(runtime: &mut Forge3DRuntime, size: JsValue) -> Res
+         _ => None,
+     };
+     let mut resized_memory = runtime.memory.clone();
++    resized_memory.release(super::scatter::pick::KEY);
+     let environment_bytes = runtime
+         .environment
+         .as_ref()
+@@ -870,6 +871,7 @@ pub(super) fn resize_runtime(runtime: &mut Forge3DRuntime, size: JsValue) -> Res
+         .map_err(map_core_error)?;
+     runtime.width = width;
+     runtime.height = height;
++    runtime.pick_target = None;
+     runtime.memory = resized_memory;
+     runtime.environment = resized_environment;
+     let retired_postfx = std::mem::replace(&mut runtime.postfx, resized_postfx);
+@@ -1363,15 +1365,8 @@ impl TerrainPipelineCache {
+         self.sampled_variant(device, features, surface_format, 1, false)
+     }
+ 
+-    pub(super) fn sampled_variant(
+-        &self,
+-        device: &wgpu::Device,
+-        features: ShaderFeatures,
+-        surface_format: wgpu::TextureFormat,
+-        samples: u32,
+-        linear: bool,
+-    ) -> TerrainPipelineVariant {
+-        let pipeline_layout = if features.masked_reflection() || features.aerial() {
++    pub(super) fn layout_for(&self, features: ShaderFeatures) -> &wgpu::PipelineLayout {
++        if features.masked_reflection() || features.aerial() {
+             &self.masked_layouts[ProfileKey::from_features(features).index()]
+         } else {
+             match (features.probes(), features.samples_scene_textures()) {
+@@ -1380,7 +1375,18 @@ impl TerrainPipelineCache {
+                 (true, false) => &self.probe_pipeline_layout,
+                 (true, true) => &self.probe_textured_pipeline_layout,
+             }
+-        };
++        }
++    }
++
++    pub(super) fn sampled_variant(
++        &self,
++        device: &wgpu::Device,
++        features: ShaderFeatures,
++        surface_format: wgpu::TextureFormat,
++        samples: u32,
++        linear: bool,
++    ) -> TerrainPipelineVariant {
++        let pipeline_layout = self.layout_for(features);
+         self.variants.borrow_mut()
+             .entry((features.bits(), surface_format, samples, linear))
+             .or_insert_with(|| {
+diff --git a/crates/forge3d-web/tests/api/index.d.ts.snapshot b/crates/forge3d-web/tests/api/index.d.ts.snapshot
+index 50e7909a..74708388 100644
+--- a/crates/forge3d-web/tests/api/index.d.ts.snapshot
++++ b/crates/forge3d-web/tests/api/index.d.ts.snapshot
+@@ -2972,7 +2972,15 @@ export declare class Forge3DRuntime {
+   getScatterStats(): ScatterFrameStats;
+   getScatterMemoryReport(): ScatterMemoryReport;
+   getProbeMemoryReport(): TerrainProbeMemoryReport;
+-  setScatterBatches(batches: readonly (TerrainScatterBatch | ScatterBatchInput | ScatterBatchSnapshot)[]): void;
++  /** Opt in before preparing display pipelines. Each successful render produces a new token. */
++  enableObjectPicking(): void;
++  readonly submittedFrame: object | undefined;
++  /** Physical top-left pixel. Null means background. Terrain is 1. Scatter defaults to
++   * 0x100000 + flattened instance index. Depth is WebGPU device depth. */
++  pickPixel(frame: object, x: number, y: number): Promise<{ kind: "terrain" | "object"; id: number; depth: number } | null>;
++  /** Optional per-batch [exclusive vertex end, owner ID] ranges cover one mesh with
++   * one transform. Use IDs 2..0xfffff, or an empty list for automatic instance IDs. */
++  setScatterBatches(batches: readonly (TerrainScatterBatch | ScatterBatchInput | ScatterBatchSnapshot)[], owners?: readonly (readonly (readonly [number, number])[])[]): void;
+   setLightingProbes(probes: TerrainLightingProbes | TerrainProbeSnapshot | null): void;
+ 
+   static create(
+diff --git a/crates/forge3d-web/types/index.d.ts b/crates/forge3d-web/types/index.d.ts
+index 50e7909a..74708388 100644
+--- a/crates/forge3d-web/types/index.d.ts
++++ b/crates/forge3d-web/types/index.d.ts
+@@ -2972,7 +2972,15 @@ export declare class Forge3DRuntime {
+   getScatterStats(): ScatterFrameStats;
+   getScatterMemoryReport(): ScatterMemoryReport;
+   getProbeMemoryReport(): TerrainProbeMemoryReport;
+-  setScatterBatches(batches: readonly (TerrainScatterBatch | ScatterBatchInput | ScatterBatchSnapshot)[]): void;
++  /** Opt in before preparing display pipelines. Each successful render produces a new token. */
++  enableObjectPicking(): void;
++  readonly submittedFrame: object | undefined;
++  /** Physical top-left pixel. Null means background. Terrain is 1. Scatter defaults to
++   * 0x100000 + flattened instance index. Depth is WebGPU device depth. */
++  pickPixel(frame: object, x: number, y: number): Promise<{ kind: "terrain" | "object"; id: number; depth: number } | null>;
++  /** Optional per-batch [exclusive vertex end, owner ID] ranges cover one mesh with
++   * one transform. Use IDs 2..0xfffff, or an empty list for automatic instance IDs. */
++  setScatterBatches(batches: readonly (TerrainScatterBatch | ScatterBatchInput | ScatterBatchSnapshot)[], owners?: readonly (readonly (readonly [number, number])[])[]): void;
+   setLightingProbes(probes: TerrainLightingProbes | TerrainProbeSnapshot | null): void;
+ 
+   static create(
+diff --git a/crates/forge3d-web/src/runtime/scatter/pick.rs b/crates/forge3d-web/src/runtime/scatter/pick.rs
+new file mode 100644
+index 00000000..9661ee1c
+--- /dev/null
++++ b/crates/forge3d-web/src/runtime/scatter/pick.rs
+@@ -0,0 +1,465 @@
++//! Replay the submitted terrain and scatter buffers. No scene mutations, shading
++//! readback, history advancement or presentation. IDs 0/1 mean clear/ground.
++// R32Uint is not multisampleable on WebView2. Four unblended UNORM
++// channels round-trip every byte, with no hardware color resolve.
++use super::*;
++use crate::runtime::{shader_variants::specialize, terrain, texture_readback::map_readback_buffer};
++use wgpu::{TextureFormat as Format, TextureUsages as Usage};
++
++pub(in crate::runtime) const KEY: &str = "pick:target";
++
++pub(super) fn validate_ranges(
++    inputs: &[ScatterBatch],
++    owners: &[Vec<(u32, u32)>],
++) -> Result<(), WebError> {
++    if owners.is_empty() {
++        return Ok(());
++    }
++    if inputs.len() != owners.len() {
++        return Err(invalid("Expected one owner list per batch"));
++    }
++    for (batch, ranges) in inputs.iter().zip(owners) {
++        if ranges.is_empty() {
++            continue;
++        }
++        let mut start = 0;
++        for &(end, id) in ranges {
++            if end <= start || !(2..crate::runtime::capture_identity::SCATTER_BASE).contains(&id) {
++                return Err(invalid("Invalid pick vertex range or owner"));
++            }
++            start = end;
++        }
++        if batch.levels.len() != 1
++            || !batch.clusters.is_empty()
++            || batch.transforms.len() != 16
++            || batch.levels[0].mesh.positions.len() / 3 != start as usize
++        {
++            return Err(invalid("Pick ranges must cover one uninstanced mesh"));
++        }
++    }
++    Ok(())
++}
++
++pub(super) fn samples(r: &Forge3DRuntime) -> u32 {
++    if r.environment.is_some() || r.scene.is_some() {
++        return 1;
++    }
++    let authored = r.scatter.as_ref().map_or_else(
++        || {
++            r.terrain
++                .as_ref()
++                .is_some_and(|t| t.material.multisample_coverage)
++                && r.postfx.is_some()
++                && r.clear_color == [0.; 4]
++        },
++        |s| {
++            s.batches.iter().any(|b| {
++                scatter_material(&b.input, &r.lighting.as_ref().unwrap().material_state)
++                    .is_some_and(|m| m.raster.alpha != MaterialAlpha::Legacy)
++            })
++        },
++    );
++    if authored {
++        4
++    } else {
++        1
++    }
++}
++
++fn job(
++    device: &wgpu::Device,
++    label: &str,
++    layout: &wgpu::PipelineLayout,
++    source: String,
++    buffers: &[wgpu::VertexBufferLayout],
++    samples: u32,
++    resolve: bool,
++) -> cache::Job {
++    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++        label: Some(label),
++        source: wgpu::ShaderSource::Wgsl(source.into()),
++    });
++    cache::compile(
++        device,
++        &wgpu::RenderPipelineDescriptor {
++            label: Some(label),
++            layout: Some(layout),
++            vertex: wgpu::VertexState {
++                module: &module,
++                entry_point: Some("vs_main"),
++                buffers,
++                compilation_options: Default::default(),
++            },
++            fragment: Some(wgpu::FragmentState {
++                module: &module,
++                entry_point: Some("fs_pick"),
++                compilation_options: Default::default(),
++                targets: &[Some(wgpu::ColorTargetState {
++                    format: if resolve {
++                        Format::Rgba32Uint
++                    } else {
++                        Format::Rgba8Unorm
++                    },
++                    blend: None,
++                    write_mask: wgpu::ColorWrites::ALL,
++                })],
++            }),
++            depth_stencil: (!resolve).then_some(wgpu::DepthStencilState {
++                format: terrain::DEPTH_FORMAT,
++                depth_write_enabled: Some(true),
++                depth_compare: Some(wgpu::CompareFunction::LessEqual),
++                stencil: Default::default(),
++                bias: Default::default(),
++            }),
++            primitive: Default::default(),
++            multisample: wgpu::MultisampleState {
++                count: samples,
++                ..Default::default()
++            },
++            multiview_mask: None,
++            cache: None,
++        },
++    )
++}
++pub(super) fn object_job(
++    device: &wgpu::Device,
++    layouts: [&wgpu::BindGroupLayout; 4],
++    features: ShaderFeatures,
++    n: u32,
++) -> cache::Job {
++    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++        label: Some("pick-objects-layout"),
++        bind_group_layouts: &layouts.map(Some),
++        immediate_size: 0,
++    });
++    job(
++        device,
++        "pick-objects",
++        &layout,
++        shader::pick_shader(features),
++        &pipeline::VERTEX_BUFFERS,
++        n,
++        false,
++    )
++}
++fn ground_source(f: ShaderFeatures) -> String {
++    let source = format!(
++        "{}\n{}",
++        terrain::TERRAIN_SHADER,
++        r#"
++@fragment fn fs_pick(input: VertexOutput) -> @location(0) vec4f {
++    var covered = is_valid_height(input.height);
++    // #if terrain_clipmap
++    covered = covered && all(input.uv >= vec2f(0.)) && all(input.uv <= vec2f(1.));
++    // #endif
++    // #if terrain_screen
++    if params.render_mode == 1u { covered = terrain_radiance_sample(input).covered; }
++    // #endif
++    if !covered { discard; }
++    return unpack4x8unorm(1u);
++}"#
++    );
++    specialize(&source, f)
++}
++pub(super) fn ground_job(
++    device: &wgpu::Device,
++    layout: &wgpu::PipelineLayout,
++    f: ShaderFeatures,
++    n: u32,
++) -> cache::Job {
++    job(
++        device,
++        "pick-terrain",
++        layout,
++        ground_source(f),
++        &[wgpu::VertexBufferLayout {
++            array_stride: std::mem::size_of::<terrain::TerrainVertex>() as u64,
++            step_mode: wgpu::VertexStepMode::Vertex,
++            attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
++        }],
++        n,
++        false,
++    )
++}
++
++// A two-texel resolve carries all four integer IDs and the exact depth bits.
++// firstInstance encodes the pixel, so no per-click uniform upload is needed.
++fn resolve_source(n: u32) -> String {
++    let ms = if n == 4 { "multisampled_" } else { "" };
++    format!(
++        r#"
++@group(0) @binding(0) var ids: texture_{ms}2d<f32>;
++@group(0) @binding(1) var depths: texture_depth_{ms}2d;
++struct Out {{ @builtin(position) pos:vec4f, @location(0) @interpolate(flat) pixel:u32 }}
++@vertex fn vs_main(@builtin(vertex_index) v:u32,@builtin(instance_index) p:u32)-> Out {{
++    return Out(vec4f(f32((v<<1u)&2u)*2.-1., f32(v&2u)*2.-1.,0.,1.),p);
++}}
++@fragment fn fs_pick(input:Out)->@location(0) vec4u {{
++    let w=textureDimensions(ids).x;
++    let xy=vec2i(i32(input.pixel%w),i32(input.pixel/w));
++    var result=vec4u(0);
++    for(var i=0;i<{n};i++){{
++        result[i]=select(pack4x8unorm(textureLoad(ids,xy,i)),bitcast<u32>(textureLoad(depths,xy,i)),input.pos.x>1.);
++    }}
++    return result;
++}}"#
++    )
++}
++pub(super) fn resolve_job(device: &wgpu::Device, n: u32) -> cache::Job {
++    let entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
++        binding,
++        visibility: wgpu::ShaderStages::FRAGMENT,
++        ty: wgpu::BindingType::Texture {
++            sample_type,
++            view_dimension: wgpu::TextureViewDimension::D2,
++            multisampled: n == 4,
++        },
++        count: None,
++    };
++    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++        label: Some("pick-samples"),
++        entries: &[
++            entry(0, wgpu::TextureSampleType::Float { filterable: false }),
++            entry(1, wgpu::TextureSampleType::Depth),
++        ],
++    });
++    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++        label: Some("pick-resolve-layout"),
++        bind_group_layouts: &[Some(&group)],
++        immediate_size: 0,
++    });
++    job(
++        device,
++        "pick-resolve",
++        &layout,
++        resolve_source(n),
++        &[],
++        1,
++        true,
++    )
++}
++
++pub(in crate::runtime) struct Target {
++    ids: wgpu::TextureView,
++    depth: wgpu::TextureView,
++    result: wgpu::TextureView,
++    group: wgpu::BindGroup,
++    buffer: wgpu::Buffer,
++}
++impl Target {
++    fn new(
++        device: &wgpu::Device,
++        width: u32,
++        height: u32,
++        n: u32,
++        resolve: &wgpu::RenderPipeline,
++    ) -> Self {
++        let view = |label, format, width, height, sample_count, usage| {
++            device
++                .create_texture(&wgpu::TextureDescriptor {
++                    label: Some(label),
++                    size: wgpu::Extent3d {
++                        width,
++                        height,
++                        depth_or_array_layers: 1,
++                    },
++                    mip_level_count: 1,
++                    sample_count,
++                    dimension: wgpu::TextureDimension::D2,
++                    format,
++                    usage: Usage::RENDER_ATTACHMENT | usage,
++                    view_formats: &[],
++                })
++                .create_view(&Default::default())
++        };
++        let ids = view(
++            "pick-ids",
++            Format::Rgba8Unorm,
++            width,
++            height,
++            n,
++            Usage::TEXTURE_BINDING,
++        );
++        let depth = view(
++            "pick-depth",
++            terrain::DEPTH_FORMAT,
++            width,
++            height,
++            n,
++            Usage::TEXTURE_BINDING,
++        );
++        let result = view("pick-result", Format::Rgba32Uint, 2, 1, 1, Usage::COPY_SRC);
++        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("pick-samples"),
++            layout: &resolve.get_bind_group_layout(0),
++            entries: &[
++                wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: wgpu::BindingResource::TextureView(&ids),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 1,
++                    resource: wgpu::BindingResource::TextureView(&depth),
++                },
++            ],
++        });
++        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("pick-pixel"),
++            size: 32,
++            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        Self {
++            ids,
++            depth,
++            result,
++            group,
++            buffer,
++        }
++    }
++}
++fn attachment(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
++    Some(wgpu::RenderPassColorAttachment {
++        view,
++        depth_slice: None,
++        resolve_target: None,
++        ops: wgpu::Operations {
++            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
++            store: wgpu::StoreOp::Store,
++        },
++    })
++}
++pub(in crate::runtime) async fn read(
++    r: &mut Forge3DRuntime,
++    x: u32,
++    y: u32,
++) -> Result<Vec<u32>, WebError> {
++    if !r.picking || x >= r.width || y >= r.height {
++        return Err(invalid("Invalid pick request"));
++    }
++    if r.scatter.is_none() && r.terrain.is_none() {
++        return Ok(vec![0; 8]);
++    }
++    let n = samples(r);
++    let lookup = |key| {
++        r.object_pipelines
++            .pipeline(key)
++            .ok_or_else(|| invalid("Pick pipeline unavailable"))
++    };
++    let resolve = lookup(Key::Resolve(n))?;
++    let ctx = r.context.as_ref().unwrap();
++    if r.pick_target
++        .as_ref()
++        .is_none_or(|t| t.ids.texture().sample_count() != n)
++    {
++        r.memory.replace(
++            KEY,
++            MemoryCategory::Textures,
++            u64::from(r.width) * u64::from(r.height) * u64::from(n) * 8 + 64,
++        )?;
++        r.pick_target = None;
++        r.pick_target = Some(Target::new(&ctx.device, r.width, r.height, n, &resolve));
++    }
++    let target = r.pick_target.as_ref().unwrap();
++    let mut encoder = ctx.device.create_command_encoder(&Default::default());
++    {
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("pick-surfaces"),
++            color_attachments: &[attachment(&target.ids)],
++            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
++                view: &target.depth,
++                depth_ops: Some(wgpu::Operations {
++                    load: wgpu::LoadOp::Clear(1.),
++                    store: wgpu::StoreOp::Store,
++                }),
++                stencil_ops: None,
++            }),
++            ..Default::default()
++        });
++        pass.set_scissor_rect(x, y, 1, 1);
++        let textures = r.textures.as_ref().unwrap();
++        pass.set_bind_group(1, &r.lighting.as_ref().unwrap().bind_group, &[]);
++        pass.set_bind_group(3, &r.ibl.as_ref().unwrap().bind_group, &[]);
++        if let Some(t) = &r.terrain {
++            let (camera, maps) = t.profile_bind_groups(textures.bind_group_for(0));
++            let masked = r
++                .environment
++                .as_ref()
++                .and_then(|e| e.reflection.material_group(r));
++            pass.set_pipeline(&lookup(Key::Ground(t.features, n))?);
++            pass.set_bind_group(0, camera, &[]);
++            pass.set_bind_group(2, masked.as_ref().unwrap_or(maps), &[]);
++            pass.set_vertex_buffer(0, t.vertex_buffer.slice(..));
++            pass.set_index_buffer(t.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
++            if t.render_mode == 1 {
++                pass.draw(0..3, 0..1)
++            } else {
++                pass.draw_indexed(0..t.index_count, 0, 0..1)
++            }
++        }
++        if let Some(s) = &r.scatter {
++            pass.set_pipeline(&lookup(Key::Pick(s.features, n))?);
++            for b in &s.batches {
++                pass.set_bind_group(
++                    2,
++                    textures.scatter_bind_group_for(b.input.material_index),
++                    &[],
++                );
++                for draw in b.levels.iter().chain(&b.clusters).filter(|d| d.count != 0) {
++                    pass.set_bind_group(0, &draw.group, &[]);
++                    draw.encode(&mut pass);
++                }
++            }
++        }
++    }
++    {
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("pick-resolve"),
++            color_attachments: &[attachment(&target.result)],
++            ..Default::default()
++        });
++        pass.set_pipeline(&resolve);
++        pass.set_bind_group(0, &target.group, &[]);
++        let i = y * r.width + x;
++        pass.draw(0..3, i..i + 1);
++    }
++    encoder.copy_texture_to_buffer(
++        target.result.texture().as_image_copy(),
++        wgpu::TexelCopyBufferInfo {
++            buffer: &target.buffer,
++            layout: Default::default(),
++        },
++        target.result.texture().size(),
++    );
++    ctx.queue.submit([encoder.finish()]);
++    let bytes = map_readback_buffer(ctx, &target.buffer, 32).await?;
++    Ok(bytes
++        .chunks_exact(4)
++        .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
++        .collect())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn pick_shaders_validate() {
++        let f = ShaderFeatures::from_bits(0);
++        for source in [
++            resolve_source(1),
++            resolve_source(4),
++            ground_source(f),
++            shader::pick_shader(f),
++            shader::pick_shader(ShaderFeatures::ALL),
++        ] {
++            let m = naga::front::wgsl::parse_str(&source)
++                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
++            naga::valid::Validator::new(
++                naga::valid::ValidationFlags::all(),
++                naga::valid::Capabilities::all(),
++            )
++            .validate(&m)
++            .unwrap();
++        }
++    }
++}
+diff --git a/crates/forge3d-web/tests/browser/object-picking.mjs b/crates/forge3d-web/tests/browser/object-picking.mjs
+new file mode 100644
+index 00000000..e38e17e4
+--- /dev/null
++++ b/crates/forge3d-web/tests/browser/object-picking.mjs
+@@ -0,0 +1,81 @@
++// Run with the installed browser facade, including its wasm-bindgen bridge.
++export async function testObjectPicking(api) {
++  const canvas = document.createElement("canvas");
++  const web = await api.Forge3DRuntime.create(canvas, {
++    width: 128, height: 128, devicePixelRatio: 1, clearColor: [0,0,0,0],
++  });
++  const errors = [], results = [];
++  const device = canvas.getContext("webgpu").getConfiguration().device;
++  device.addEventListener("uncapturederror", event => errors.push(event.error.message));
++  const assert = (ok, name) => { if (!ok) throw Error(name + " " + JSON.stringify(errors)); };
++  const display = async () => {
++    for (let i=0; i<5; i++) {
++      await web.prepareObjectPipelines().ready;
++      if (web.render()) return;
++    }
++    throw Error("No submitted frame");
++  };
++  const check = async (name, expected, x=64, y=64) => {
++    const hit = await web.pickPixel(web.submittedFrame,x,y);
++    results.push({name,hit});
++    assert((hit?.id ?? 0) === expected && (!hit || hit.depth > 0 && hit.depth < 1), name + " " + JSON.stringify(hit));
++  };
++  const quad = (height, materialIndex, uv=.25) => new api.MeshLayer({
++    positions: Float32Array.of(-1,height,1, 1,height,1, 1,height,-1, -1,height,-1),
++    normals: Float32Array.of(0,1,0,0,1,0,0,1,0,0,1,0),
++    uvs: new Float32Array(8).fill(uv), indices: Uint32Array.of(0,1,2,0,2,3),
++  }, {materialIndex}).toBatch();
++  try {
++    web.enableObjectPicking();
++    const camera = {position:[0,8,0],target:[0,0,0],up:[0,0,-1],fovYDegrees:60,near:.1,far:100};
++    web.setCamera(camera);
++    const m = new api.MaterialCollection();
++    const set = (id, opts) => m.set(id,{id,doubleSided:true,...opts});
++    set("solid",{alphaMode:"opaque"});
++    set("transparent",{alphaMode:"blend",baseColor:[1,0,0,.2]});
++    set("invisible",{alphaMode:"blend",baseColor:[1,0,0,0]});
++    set("glass",{alphaMode:"opaque",transmissionFactor:.85,metallic:0});
++    set("leaf",{alphaMode:"mask",alphaCutoff:.5,textures:{baseColor:{
++      width:2,height:2,format:"rgba8unorm-srgb",colorSpace:"srgb",
++      data:Uint8Array.of(255,255,255,0,255,255,255,255,255,255,255,0,255,255,255,255)
++    }}});
++    web.setMaterials(m.snapshot());
++    web.setScatterBatches([quad(1,0)]);
++    await display();
++    const base=web.getMemoryReport().currentBytes;
++    await check("single sample instance",0x100000);
++    assert(web.getMemoryReport().currentBytes === base+128*128*8+64,"single allocation");
++    await check("background",0,4,4);
++    web.setTerrain({width:5,height:5,heights:new Float32Array(25),domain:[0,1],spacing:[1,1],exaggeration:1});
++    const layers=new api.VectorLayers();
++    layers.add({name:"decoration",features:[{id:99,kind:"point",position:[0,3,0]}],
++      style:{color:[1,0,0,1],pointSize:20}});
++    web.setVectorLayers(layers);
++    for(const [name,slot,uv,expected] of [
++      ["opaque",1,.25,42], ["blended foreground",2,.25,42], ["zero alpha",3,.25,17],
++      ["transmissive",4,.25,42], ["masked hole",5,.25,17], ["masked solid",5,.75,42]
++    ]) {
++      web.setScatterBatches([quad(2,slot,uv),quad(1,1)],[[[4,42]],[[4,17]]]);
++      await display();
++      await check(name,expected);
++    }
++    web.setScatterBatches([quad(1,1),quad(1,1)],[[[4,42]],[[4,17]]]);
++    await display();
++    await check("equal depth follows last draw",17);
++    const stale=web.submittedFrame;
++    web.setScatterBatches([quad(-1,1)],[[[4,42]]]);
++    await display();
++    await check("terrain occludes object and ignores decoration",1);
++    assert(await web.pickPixel(stale,64,64).then(()=>false,e=>e.details?.reason==="stale_frame"),"stale");
++    web.setScatterBatches([]);
++    await display();
++    await check("hidden owners absent",1);
++    web.resize({width:96,height:96,devicePixelRatio:1});
++    await display();
++    const resized=web.getMemoryReport().currentBytes;
++    await check("resized terrain",1,48,48);
++    assert(web.getMemoryReport().currentBytes===resized+96*96*8+64,"resize releases target");
++    assert(!errors.length,"GPU validation");
++    return results;
++  } finally { web.dispose(); }
++}
+diff --git a/crates/forge3d-web/tests/unit/pick-pixel.test.ts b/crates/forge3d-web/tests/unit/pick-pixel.test.ts
+new file mode 100644
+index 00000000..a2ae669a
+--- /dev/null
++++ b/crates/forge3d-web/tests/unit/pick-pixel.test.ts
+@@ -0,0 +1,52 @@
++import { expect, it, vi } from "vitest";
++import { Forge3DRuntime } from "../../src-ts/index.js";
++
++function fixture(ids: number[], depths: number[]) {
++  const values = new Uint32Array(8);
++  values.set(ids);
++  new Float32Array(values.buffer, 16).set(depths);
++  const native = {
++    width: 10, height: 10, clearColor: () => [0,0,0,1],
++    getCapabilities: () => ({ deviceState: "ready" }), enableObjectPicking() {},
++    render: vi.fn(() => true), resize() {}, dispose() {},
++    pickPixel: vi.fn(async () => values)
++  };
++  const runtime = Reflect.construct(Forge3DRuntime, [native]) as Forge3DRuntime;
++  runtime.enableObjectPicking();
++  runtime.render();
++  return { runtime, native, token: runtime.submittedFrame! };
++}
++
++it.each([
++  [[0,0,0,0], [1,1,1,1], undefined],
++  [[1,1,42,1], [.8,.8,.2,.8], 42],
++  [[1,1,42,1], [.2000003,.2000003,.2,.2000003], 1],
++  [[1,1,42,1], [.2000006,.2000006,.2,.2000006], 42],
++  [[17,42,42,17], [.5,.4,.4,.5], 42],
++  [[42,17,17,42], [.4,.4,.4,.4], 17]
++] as const)("resolves coverage and the 24-bit tie window %j %j", async (ids, depths, expected) => {
++  const { runtime, native, token } = fixture([...ids], [...depths]);
++  expect((await runtime.pickPixel(token,4,5))?.id).toBe(expected);
++  expect(native.pickPixel).toHaveBeenCalledExactlyOnceWith(4,5);
++});
++
++it("rejects foreign, superseded, declined and out-of-bounds requests without GPU work", async () => {
++  const { runtime, native, token } = fixture([],[]);
++  await expect(runtime.pickPixel(fixture([],[]).token,0,0)).rejects.toThrow(/Stale/);
++  await expect(runtime.pickPixel(token,10,0)).rejects.toThrow(/outside/);
++  runtime.render();
++  await expect(runtime.pickPixel(token,0,0)).rejects.toThrow(/Stale/);
++  const newer = runtime.submittedFrame!;
++  native.render.mockReturnValue(false);
++  runtime.render();
++  await expect(runtime.pickPixel(newer,0,0)).rejects.toThrow(/Stale/);
++  expect(native.pickPixel).not.toHaveBeenCalled();
++});
++
++it("invalidates both active and waiting reads on a queued resize", async () => {
++  const { runtime, native, token } = fixture([1],[.5]);
++  const reads = [runtime.pickPixel(token,1,2),runtime.pickPixel(token,2,3)];
++  runtime.resize({width:8,height:8,devicePixelRatio:1});
++  await Promise.all(reads.map(read=>expect(read).rejects.toThrow(/Stale/)));
++  expect(native.pickPixel).toHaveBeenCalledOnce();
++});

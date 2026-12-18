@@ -3,18 +3,12 @@ import { readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
-import { Box3, BoxGeometry, Vector3 } from "three";
+import { Box3, Vector3 } from "three";
 import { deferredLimitMs } from "./webgpuWarmup.ts";
 
 // Load the viewport's extensionless imports and TS parameter properties in Node.
-// Keep the desktop bridge out and give each fake device an independent, stuck
-// pick compile. The warm-up group's own timeout mustn't rescue the read.
 const hooks = registerHooks({
   resolve(name, context, next) {
-    if (name === "./webgpuWarmup" || name === "./webgpuWarmup.ts") {
-      const real = new URL("./webgpuWarmup.ts", import.meta.url);
-      return next(`data:text/javascript,export * from "${real}"; export const pendingPickPipelines = device => device.pending;`, context);
-    }
     if (name.startsWith(".") && !/\.\w+$/.test(name) && !name.includes("?")) name += ".ts";
     return next(name, context);
   },
@@ -30,66 +24,33 @@ const hooks = registerHooks({
 const { ForgeTerrainViewport, ViewportReadback } = await import("./forge3dWebViewport.ts");
 hooks.deregister();
 
-function stuckPick(t) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let now = 0, current = true, reads = 0;
-  t.mock.method(performance, "now", () => now);
-  const loss = Promise.withResolvers();
-  const device = { lost: loss.promise, pending: new Promise(() => {}) };
-  const runtime = {
-    getCapabilities: () => ({ deviceState: "ready" }),
-    prepareObjectPipelines: () => ({ pending: 0, ready: Promise.resolve(), generation: 1 }),
-    setLighting() {}, setMaterials() {}, setScatterBatches() {},
-    async readRgba() { reads++; return Uint8Array.of(255, 0, 0, 255); },
-  };
-  const owner = new ViewportReadback(runtime, null, null, null, null, device, () => {});
-  const module = {
-    LightCollection: class { setExposure() {} snapshot() {} },
-    MaterialCollection: class { set() {} snapshot() {} },
-  };
-  const pick = owner.readObjectMask(module, "mesh", { scene: { drawn: [] } }, {}, {}, () => current);
-  // Observe rejection immediately, even when the device is lost between polls.
-  const result = pick.catch(error => error);
-  const idle = owner.idle;
-  return {
-    owner, idle, result, reads: () => reads,
-    retire() { current = false; },
-    lose: loss.resolve,
-    async advance(ms) {
-      now += ms;
-      t.mock.timers.tick(ms);
-      await flush();
-    },
-  };
-}
-
-for (const event of ["retire", "lose"]) {
-  test(`a stuck mask pick releases idle on ${event === "retire" ? "owner retirement" : "device loss"}`, async t => {
-    const p = stuckPick(t);
+for (const event of ["success","retire","lose","error"]) {
+  test("one pixel read under the submitted owner · " + event, async () => {
+    const job = Promise.withResolvers(), loss = Promise.withResolvers(), token = {};
+    let current = true, calls = 0;
+    const owner = new ViewportReadback({
+      getCapabilities: () => ({ deviceState: "ready" }),
+      pickPixel(frame,x,y) {
+        calls++;
+        assert.equal(frame, token);
+        assert.deepEqual([x,y], [7,11]);
+        return job.promise;
+      }
+    }, null, null, null, null, { lost: loss.promise, queue: { onSubmittedWorkDone() {} } }, () => {});
+    const result = owner.pickPixel(token, [7,11], () => current);
     await flush();
-    assert.ok(p.idle && p.owner.idle === p.idle);
-    p[event]();
+    assert.ok(owner.idle);
+    assert.equal(calls, 1);
+    if (event === "retire") current = false;
+    if (event === "lose") loss.resolve();
+    if (event === "error") job.reject(Error("map failed"));
+    else job.resolve({id: 42});
+    if (event === "success") assert.deepEqual(await result, {id: 42});
+    else await assert.rejects(result, event === "error" ? /map failed/ : {name:"AbortError"});
     await flush();
-    await p.advance(100);
-    assert.equal(p.owner.idle, undefined);
-    await p.idle;
-    assert.equal((await p.result).name, "AbortError");
-    assert.equal(p.reads(), 0);
+    assert.equal(owner.idle, undefined);
   });
 }
-
-test("a live pick proceeds at the deferred limit even if compilation never settles", async t => {
-  const p = stuckPick(t);
-  await flush();
-  await p.advance(deferredLimitMs - 100);
-  assert.ok(p.owner.idle);
-  assert.equal(p.reads(), 0);
-  await p.advance(100);
-  assert.equal(p.owner.idle, undefined);
-  await p.idle;
-  assert.deepEqual(await p.result, Uint8Array.of(255));
-  assert.equal(p.reads(), 1);
-});
 
 function redraw(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -223,59 +184,6 @@ test("Fit waits for a loading glTF and resumes on success or failure", () => {
   assert.deepEqual(fit({ started: performance.now() - 31_000 }), bounds);
 });
 
-function coldMask() {
-  const calls = [], job = Promise.withResolvers();
-  let current = true, cold = true, marker = false, reads = 0;
-  const display = { batches: ["original"], materials: "original", drawn: [] };
-  const runtime = {
-    getCapabilities: () => ({ deviceState: "ready" }),
-    setLighting(value) { calls.push("light " + value); },
-    setMaterials(value) { calls.push("material " + value); },
-    setScatterBatches(value) { marker = value !== display.batches; calls.push(marker ? "marker" : "display"); },
-    prepareObjectPipelines() {
-      return marker && cold ? { generation: 1, pending: 1, ready: job.promise }
-        : { generation: 2, pending: 0, ready: Promise.resolve() };
-    },
-    async readRgba() { reads++; return Uint8Array.of(255, 0, 0, 255); },
-  };
-  const owner = new ViewportReadback(runtime, null, () => {}, null, null, { lost: new Promise(() => {}) });
-  const module = {
-    LightCollection: class { setExposure() {} snapshot() { return "dark"; } },
-    MaterialCollection: class { set() {} snapshot() { return "marker"; } },
-  };
-  const result = owner.readObjectMask(module, "mesh", { scene: display }, "original", {}, () => current);
-  return { owner, calls, result, reads: () => reads, cancel() { current = false; },
-    finish() { cold = false; job.resolve(); }, fail: job.reject };
-}
-
-test("cold pick restores display before waiting outside the read fence, then retries once", async () => {
-  const p = coldMask();
-  await flush();
-  assert.equal(p.owner.idle, undefined);
-  assert.equal(p.reads(), 0);
-  assert.deepEqual(p.calls.slice(-3), ["light original", "material original", "display"]);
-  p.finish();
-  assert.deepEqual(await p.result, Uint8Array.of(255));
-  assert.equal(p.reads(), 1);
-});
-
-test("a superseded marker never reads a newer submission", async () => {
-  const p = coldMask();
-  await flush();
-  p.cancel();
-  p.finish();
-  await assert.rejects(p.result, { name: "AbortError" });
-  assert.equal(p.reads(), 0);
-});
-
-test("a rejected marker cannot become a background hit", async () => {
-  const p = coldMask();
-  await flush();
-  p.fail(new Error("compile failed"));
-  await assert.rejects(p.result, /compile failed/);
-  assert.equal(p.reads(), 0);
-});
-
 test("held generations invalidate exactly once for the current scene", async t => {
   const h = redraw(t);
   const a = Promise.withResolvers(), b = Promise.withResolvers();
@@ -333,61 +241,6 @@ test("objects wait for the first successful terrain submission and its GPU fence
   assert.equal(hold(true), undefined);
   assert.deepEqual(h.invalidations, [h.owner]);
 });
-for (const failure of ["none", "prepare", "restore", "async"]) {
-  test("marker warm-up leaves vectors and presentation alone · " + failure, async t => {
-    const warn = t.mock.method(console, "warn", () => {});
-    const scene = { drawn: [{ object: { id: "mesh" }, surface: { geometry: new BoxGeometry() }, scatter: {} }],
-      batches: ["original"], materials: "original" };
-    const module = {
-      LightCollection: class { setExposure() {} snapshot() { return "dark"; } },
-      MaterialCollection: class { set() {} snapshot() { return "mask"; } },
-      MeshLayer: class { toBatch() { return { snapshot: () => "mask" }; } dispose() {} },
-    };
-    let invalidated = 0, vectors = 0, presents = 0, prepared = 0, batches;
-    const runtime = {
-      getCapabilities: () => ({ deviceState: "ready" }),
-      setLighting() {}, setMaterials() {},
-      setScatterBatches(value) {
-        if (failure === "restore" && value === scene.batches) throw Error("restore");
-        batches = value;
-      },
-      prepareObjectPipelines() {
-        prepared++;
-        if (failure === "prepare") throw Error("prepare");
-        if (failure === "async" && batches !== scene.batches) {
-          return { pending: prepared === 1 ? 1 : 0, failed: prepared > 1, ready: Promise.reject(Error("compile")) };
-        }
-        return { pending: 0, ready: Promise.resolve() };
-      },
-    };
-    const { viewport } = submitted();
-    const displayed = viewport.submitted;
-    const owner = new ViewportReadback(runtime, null, () => {
-      invalidated++;
-      viewport.hide();
-    }, () => presents++, () => vectors++, { lost: new Promise(() => {}) });
-    viewport.readback = displayed.owner = owner;
-    runtime.readRgba = t.mock.fn();
-    owner.warmMarkers(module, { scene }, { snapshot: () => "light" }, () => true);
-    if (failure === "async") {
-      const current = () => viewport.submissionCurrent(displayed);
-      const pending = owner.readObjectMask(module, "mesh", { scene }, "light", {}, current);
-      await assert.rejects(pending, /compile/);
-      assert.equal(runtime.readRgba.mock.callCount(), 0);
-      assert.ok(!viewport.canvas.hidden);
-      assert.ok(prepared >= 2);
-      assert.ok(current());
-    }
-    await flush();
-    assert.ok(prepared >= 1);
-    assert.equal(vectors, 0);
-    assert.equal(presents, 0);
-    assert.equal(invalidated > 0, failure === "prepare" || failure === "restore");
-    assert.equal(warn.mock.callCount() > 0, failure !== "none");
-    if (failure === "none") assert.equal(batches, scene.batches);
-  });
-}
-
 for (const kind of ["objects", "terrain"]) {
   function wait(h, job, view) {
     h.viewport.onStatus = () => {};

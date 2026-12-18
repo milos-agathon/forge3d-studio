@@ -12,7 +12,7 @@ import { embeddedGltf } from "./gltfDocument.ts";
 import { clearAssetCaches as clearScenes, inspectGltf, loadAssetScene as leaseScene } from "./assets.ts";
 import { importedPrimitives } from "./gltfPrimitives.ts";
 import { surfacePositionAtDepth } from "./viewportPicking.ts";
-import { buildObjects, objectMaskPass, submitObjectBatches, updateFaces, updateRasterPrimitives } from "./viewportObjects.ts";
+import { buildObjects, submitObjectBatches, updateFaces, updateRasterPrimitives } from "./viewportObjects.ts";
 import { rasterizedPrimitive } from "./viewportRasterPrimitives.ts";
 
 const bytes = options => Uint8Array.from(gltfFixture(options)).buffer;
@@ -529,10 +529,9 @@ test("display and UUID-coverage batches size their material tables independently
     submitObjectBatches(forge, scene, scene.records.get(object.id).draws, [0,0,-1]);
     assert.equal(scene.batches.length, 255);
     assert.equal(scene.materials.materials.length, 256);
-    const mask = objectMaskPass(forge, scene, () => true);
-    assert.equal(mask.batches.length, 255);
-    assert.equal(mask.materials.materials.length, 257);
-    assert.equal(mask.materials.materials.at(-1).material.coverageColor, "red");
+    assert.equal(scene.pickOwners.length, 1);
+    assert.equal(scene.pickRanges.length, 255);
+    assert.ok(scene.pickRanges.every(batch => batch.length === 1 && batch[0][1] === 2));
   } finally {
     clearAssetCaches();
   }

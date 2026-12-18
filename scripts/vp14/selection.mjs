@@ -101,34 +101,23 @@ async function selectionRenderException() {
   } finally { proto.setVectorLayers=set;proto.render=render; if (web && !web.disposed) host.refreshSelection(oldIds); }
 }
 
-async function restoreAfterMask() {
-  const module = await import("/forge3d-web/index.js");
+async function pickWithoutUploads() {
+  const { Forge3DRuntime } = await import("/forge3d-web/index.js");
   const host = forge3dViewportDiagnostics().terrainViewport;
-  const { submitted, display } = host, read = host.diagnosticRuntime, lights = host.lights.snapshot();
-  const original = { setVectorLayers: display.vectors, setScatterBatches: submitted.scene.batches,
-    setMaterials: submitted.scene.materials, setLighting: lights };
-  const proto = module.Forge3DRuntime.prototype;
-  const setters = Object.fromEntries(Object.keys(original).map(name => [name, proto[name]]));
-  const restored = new Set();
-  const digest = async () => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await read.readRgba())));
-  const before = await digest();
-  let rejected = false;
+  const { submitted } = host, read = host.diagnosticRuntime;
+  const proto = Forge3DRuntime.prototype, calls = [];
+  const setters = ["setVectorLayers","setScatterBatches","setMaterials","setLighting","render","readRgba"];
+  const originals = Object.fromEntries(setters.map(name => [name, proto[name]]));
   try {
-    for (const [name, set] of Object.entries(setters)) {
-      proto[name] = function (input) {
-        if (!host.owns(this)) return set.call(this, input);
-        if (name === "setVectorLayers" && input === display.vectors && !rejected) {
-          rejected = true;
-          throw Object.assign(Error("transient vector restore control"), { code: "RESOURCE_LIMIT_EXCEEDED" });
-        }
-        const result = set.call(this, input);
-        if (input === original[name]) restored.add(name);
-        return result;
+    for (const [name, fn] of Object.entries(originals)) {
+      proto[name] = function (...args) {
+        if (host.owns(this)) calls.push(name);
+        return fn.apply(this,args);
       };
     }
-    await read.readObjectMask(module, submitted.ground.id, submitted, lights, display);
-    return { before, after: await digest(), rejected, restored: [...restored].sort() };
-  } finally { Object.assign(proto, setters); }
+    await read.pickPixel(submitted.gpuFrame,[1,1],()=>host.submitted === submitted);
+    return calls;
+  } finally { Object.assign(proto, originals); }
 }
 
 async function readAtDisplayBudget() {
@@ -141,12 +130,14 @@ async function readAtDisplayBudget() {
       width, height, memoryBudgetBytes: budget, devicePixelRatio: 1, clearColor: [0, 0, 0, 0], alphaMode: "premultiplied",
     });
     try {
+      web.enableObjectPicking();
       web.setTerrain(submitted.terrain.upload.dataset.toTerrainInput());
       web.setCamera(submitted.camera.toInput());
       web.setLighting(lights);
       web.setMaterials(scene.materials);
       web.setScatterBatches(scene.batches);
       web.setVectorLayers(display.vectors);
+      await web.prepareObjectPipelines().ready;
       if (!web.render()) throw Error("Could not present the budget fixture");
       const before = web.getMemoryReport().currentBytes;
       const read = new host.diagnosticRuntime.constructor(web, module.encodePng);
@@ -155,9 +146,11 @@ async function readAtDisplayBudget() {
       // The tight control reserves exactly the displayed scene plus one byte.
       const comparePixels = budget === 1024 ** 3;
       const beforePixels = comparePixels ? await digest() : undefined;
-      await read.readPixelDepth(module, { ...submitted, width, height }, [1, 1],
-        { minimum: .95, maximum: 1, hints: [1] }, display, lights);
-      return { budget, before, after: web.getMemoryReport().currentBytes, presented: web.render(),
+      const rejected = await read.pickPixel(web.submittedFrame,[1,1],()=>true).then(()=>false, error=>{
+        if (error.code !== "RESOURCE_LIMIT_EXCEEDED") throw error;
+        return true;
+      });
+      return { budget, before, rejected, after: web.getMemoryReport().currentBytes, presented: web.render(),
         beforePixels, afterPixels: comparePixels ? await digest() : undefined };
     } finally { web.dispose(); }
   }
@@ -175,12 +168,14 @@ async function interruptNativeRead() {
   async function open() {
     const canvas = document.createElement("canvas");
     const web = await module.Forge3DRuntime.create(canvas,{width,height,devicePixelRatio:1});
+    web.enableObjectPicking();
     web.setTerrain(submitted.terrain.upload.dataset.toTerrainInput());
     web.setCamera(submitted.camera.toInput());
     web.setLighting(lights);
     web.setMaterials(submitted.scene.materials);
     web.setScatterBatches(submitted.scene.batches);
     web.setVectorLayers(display.vectors);
+    await web.prepareObjectPipelines().ready;
     if (!web.render()) throw Error("Could not present device-loss control");
     return {web, device:canvas.getContext("webgpu").getConfiguration().device};
   }
@@ -217,7 +212,7 @@ async function interruptNativeRead() {
         };
       }
       const read = new host.diagnosticRuntime.constructor(web,module.encodePng,undefined,undefined,undefined,device);
-      const outcome = await read.readObjectMask(module,submitted.ground.id,{...submitted,width,height},lights,display)
+      const outcome = await read.pickPixel(web.submittedFrame,[1,1],()=>true)
         .then(()=>"completed",error=>String(error));
       const lost = action==="destroy" ? (await device.lost).reason : undefined;
       await read.idle;
@@ -287,13 +282,12 @@ export async function checkSelectionAdmission(cdp, cubeId, terrainId) {
   assert.equal(exception.changedPickIdsVsPrior, 0);
   assert.ok(exception.changedPickIdsVsSuccessfulRetry > 0);
   assert.deepEqual(exception.afterRetry, [terrainId]);
-  evidence.maskRestore = await cdp.evaluate(`(${restoreAfterMask})()`);
-  assert.equal(evidence.maskRestore.rejected, true);
-  assert.deepEqual(evidence.maskRestore.restored, ["setLighting", "setMaterials", "setScatterBatches", "setVectorLayers"]);
-  assert.deepEqual(evidence.maskRestore.after, evidence.maskRestore.before);
+  evidence.pickUploads = await cdp.evaluate('('+pickWithoutUploads+')()');
+  assert.deepEqual(evidence.pickUploads, []);
   evidence.depthBudget = await cdp.evaluate(`(${readAtDisplayBudget})()`);
   for (const probe of Object.values(evidence.depthBudget)) {
-    assert.equal(probe.after, probe.before);
+    assert.equal(probe.rejected, probe === evidence.depthBudget.constrained);
+    assert.ok(probe.rejected ? probe.after === probe.before : probe.after > probe.before);
     assert.equal(probe.presented, true);
     assert.deepEqual(probe.afterPixels, probe.beforePixels);
   }

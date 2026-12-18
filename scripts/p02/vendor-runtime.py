@@ -1,6 +1,7 @@
-"""Build the Studio archive from a clean offline forge3d-web build.
+"""Build the Studio archive from an offline forge3d-web build.
 
-python scripts/p02/vendor-runtime.py <runtime checkout>
+python scripts/p02/vendor-runtime.py <runtime checkout> [--pick-patch]
+Use --pick-patch to record uncommitted crate sources against the base commit.
 """
 import sys
 import difflib
@@ -29,10 +30,21 @@ package = root / "crates/forge3d-web"
 def git(*args):
     return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
-assert not git("status", "--porcelain"), "Build from a clean runtime checkout"
+with_patch = sys.argv[2:] == ["--pick-patch"]
+if with_patch:
+    assert not git("status", "--porcelain", "--", ".", ":(exclude)crates"), "Unexpected changes outside crates"
+    patch_bytes = subprocess.check_output([
+        "node", "--input-type=module", "-e",
+        "import {runtimePatch} from './scripts/vp13/runtime-patch.mjs'; process.stdout.write(runtimePatch(process.argv[1]))",
+        str(root)], cwd=STUDIO)
+    assert patch_bytes
+    (VENDOR / "p02-pick.patch").write_bytes(patch_bytes)
+else:
+    assert not git("status", "--porcelain"), "Build from a clean runtime checkout"
 commit = git("rev-parse", "HEAD")
 tree = git("rev-parse", "HEAD^{tree}")
-ARCHIVE = f"forge3d-web-{commit[:8]}-p2async-studio.tgz"
+suffix = "p2pick" if with_patch else "p2async"
+ARCHIVE = f"forge3d-web-{commit[:8]}-{suffix}-studio.tgz"
 provenance = json.loads((VENDOR / "provenance.json").read_text(encoding="utf-8"))
 members = {p.relative_to(package).as_posix(): p.read_bytes()
            for pattern in provenance["archiveIncludes"] for p in package.glob(pattern) if p.is_file()}
@@ -64,6 +76,8 @@ provenance.update(commit=commit, tree=tree, package=ARCHIVE, sha256=sha256(archi
 provenance["artifacts"] = {name: sha256(members[name]) for name in provenance["artifacts"]}
 for key in ["pullRequest", "patch", "patchSha256", "javascriptPatch"]:
     provenance.pop(key, None)
+if with_patch:
+    provenance.update(patch="p02-pick.patch", patchSha256=sha256(patch_bytes))
 for name in ["vp26-runtime.patch", "p04-vector-rows.patch"]:
     provenance["portedPatches"][name] = sha256((VENDOR / name).read_bytes())
 provenance["wgpu"] = dict(version="29.0.3", patch="wgpu-29.0.3-async.patch", patchSha256=sha256(patch))

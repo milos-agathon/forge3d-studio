@@ -8,10 +8,10 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, retireDevice, withPreparedDevice } from "./webgpuWarmup";
+import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, retireDevice, withPreparedDevice } from "./webgpuWarmup";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
-import { warmMarkerPass, buildObjects, orderedObjectDraws, submitObjectBatches, objectMaskPass, helperVectors, updateFaces, updateRasterPrimitives, type DisplayedDraw } from "./viewportObjects";
+import { buildObjects, orderedObjectDraws, submitObjectBatches, helperVectors, updateFaces, updateRasterPrimitives } from "./viewportObjects";
 import { base64ToArrayBuffer, loadAssetScene, type ReadMesh } from "./assets";
 import { assetSource, sameProject, type AssetSource, type ProjectScope } from "./assetIdentity";
 import { bridge } from "../bridge/env";
@@ -22,10 +22,10 @@ import { MapPresentation, uploadCompactMap, type MapScratch } from "./mapPresent
 import { MODELLING_GRID_DIVISIONS, MODELLING_GRID_SIZE, nearMapEdges, terrainMapFrame } from "./mapGrid";
 import { terrainGridArtwork, ViewportGrid, type GridDraw, type TerrainGridArtwork } from "./viewportGrid";
 import * as THREE from "three";
-import type { Camera, CameraInput, Forge3DRuntime, LightCollection, LightingSnapshot, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage, SunVisibilityOptions } from "@forge3d/web";
+import type { Camera, CameraInput, Forge3DRuntime, LightCollection, TerrainDataset, TerrainMaterialImage, IblSnapshot, RgbeImage, SunVisibilityOptions } from "@forge3d/web";
 import { cameraInput, framebufferProjection, studioToRuntime, imageryMipLevel, queryTerrainDataset, runtimeToStudio, terrainInput, terrainOverlays, terrainTransform,
   type RendererPreference, type TerrainTransform } from "./forge3dWebMapping";
-import { depthTieWindow, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, strokeNearPixel, terrainOccludes, terrainRayMetres, projectMeshFaces, type PickSurfaces, type Pixel, type StudioHit, type PixelDepthHints } from "./viewportPicking";
+import { surfacePositionAtDepth, strokeNearPixel, terrainOccludes, terrainRayMetres, type PickSurfaces, type Pixel, type StudioHit } from "./viewportPicking";
 import { hillshadePixels } from "./hillshade";
 import type { DrapeMipRequest } from "./drapeMip.worker";
 import { cameraTarget, modellingGridVisible, terrainRequestObject, validateTerrainPreview, viewportTerrainBackend,
@@ -117,9 +117,7 @@ interface SubmittedFrame {
   placement: typeof emptyTransform;
   ground?: PickSurfaces["terrain"];
   scene: ReturnType<typeof buildObjects>;
-  projected: Map<DisplayedDraw, ReturnType<typeof projectMeshFaces>>;
-  masks: Map<string, Promise<Uint8Array>>;
-  pixelDepths?: Map<string, Promise<number>>;
+  gpuFrame: object;
   visibleIds: string[];
   /** Objects waiting for their pipelines are left out of this frame (P01). */
   objectsHeld?: boolean;
@@ -182,11 +180,6 @@ export { queryTerrainDataset };
 
 // Display mutations on the pinned facade are synchronous only outside a capture.
 // All Studio GPU reads go through this handle, including development diagnostics.
-class PendingMarker extends Error {
-  readonly ready: Promise<void>;
-  constructor(ready: Promise<void>) { super("Preparing pick pipelines"); this.ready = ready; }
-}
-
 // The timer belongs to the waiter. A retired owner never depends on a
 // browser compilation promise settling before it can finish teardown.
 function waitForPreparation(ready: Promise<void>, current: () => boolean, end: number, renew = false) {
@@ -260,24 +253,6 @@ export class ViewportReadback {
     return result;
   }
 
-  // A warm-up device may still be compiling the object and pick pipelines
-  // (P01, P02). A mask or depth-marker pass drawn before they finish makes the
-  // runtime compile them on the GPU process's main thread, which stalls every
-  // frame for seconds. Wait inside the tracked read: draws hold the displayed frame meanwhile.
-  // The wait ends early when the owner retires or the device is lost, so that a
-  // compile which never settles cannot hold this read and the owner's teardown.
-  private async objectPipelines(current?: () => boolean) {
-    const pending = pendingPickPipelines(this.device);
-    if (!pending) return;
-    try {
-      await waitForPreparation(pending, () => this.live && current?.() !== false, performance.now() + deferredLimitMs);
-    } catch (error) {
-      // Fixed warm-up is advisory. Exact marker readiness is required below.
-      this.checkCurrent(current);
-    }
-    this.checkCurrent(current);
-  }
-
   private async readGpu<T>(result: Promise<T>) {
     try { return await result; }
     catch (error) {
@@ -317,27 +292,6 @@ export class ViewportReadback {
     if (errors.length) {
       this.invalidateUploads?.();
       throw errors[0];
-    }
-  }
-
-  private restoreScene(submitted: SubmittedFrame, lights: LightingSnapshot, display: DisplayVectors, current: () => boolean) {
-    if (!this.live) return;
-    if (!current()) {
-      this.invalidateUploads();
-      return;
-    }
-    const web = this.#web;
-    this.restore([
-      () => web.setLighting(lights),
-      () => web.setMaterials(submitted.scene.materials),
-      () => web.setScatterBatches(submitted.scene.batches),
-      // Release the mask and depth marker allocations before readmitting the
-      // framebuffer-sized vector pass under the original scene's budget.
-      () => { if (display.vectors) this.setVectors(display.vectors); },
-    ]);
-    if (this.live) {
-      this.requirePrepared();
-      if (this.map || this.overlay || this.grid || display.vectors) this.presentDisplay();
     }
   }
 
@@ -394,118 +348,8 @@ export class ViewportReadback {
     }, current);
   }
 
-  private requirePrepared() {
-    const preparation = this.#web.prepareObjectPipelines();
-    if (preparation.failed || preparation.pending) throw new PendingMarker(preparation.ready);
-  }
-
-  private async markerRead<T>(operation: () => Promise<T>, current: () => boolean) {
-    const end = performance.now() + deferredLimitMs;
-    for (;;) {
-      try { return await this.track(operation, current); }
-      catch (error) {
-        if (!(error instanceof PendingMarker)) throw error;
-        // The operation's finally block has restored display state. Release
-        // the tracked read before waiting, so a newer draw can cancel us.
-        await waitForPreparation(error.ready, () => this.live && current(), end);
-        this.checkCurrent(current);
-      }
-    }
-  }
-
-  warmMarkers(module: WebModule, submitted: SubmittedFrame, lights: LightCollection, current: () => boolean) {
-    try {
-      if (!current() || this.idle || !submitted.scene.drawn.length) return;
-      const web = this.#web;
-      const original = lights.snapshot();
-      const dark = new module.LightCollection();
-      dark.setExposure(0);
-      const mask = warmMarkerPass(module, submitted.scene);
-      // No read or presentation here. Leave the admitted vector pass alone.
-      web.setLighting(dark.snapshot());
-      web.setMaterials(mask.materials);
-      web.setScatterBatches(mask.batches);
-      void web.prepareObjectPipelines().ready.catch(error => { if (current()) console.warn("Marker preparation failed", error); });
-      web.setLighting(original);
-      web.setMaterials(submitted.scene.materials);
-      web.setScatterBatches(submitted.scene.batches);
-    } catch (error) {
-      console.warn("Marker preparation failed", error);
-      this.invalidateUploads();
-    }
-  }
-
-  readObjectMask(module: WebModule, id: string, submitted: SubmittedFrame, lights: LightingSnapshot,
-    display: ReturnType<typeof helperVectors>, current: () => boolean) {
-    return this.markerRead(async () => {
-      await this.objectPipelines(current);
-      const web = this.#web;
-      const dark = new module.LightCollection();
-      dark.setExposure(0);
-      const ground = id === submitted.ground?.id;
-      try {
-        if (display.vectors) this.setVectors(null);
-        web.setLighting(dark.snapshot());
-        const maskPass = objectMaskPass(module, submitted.scene, objectId => objectId === id, ground);
-        web.setMaterials(maskPass.materials);
-        web.setScatterBatches(maskPass.batches);
-        this.requirePrepared();
-        const rgba = await this.readGpu(web.readRgba()), mask = new Uint8Array(rgba.length / 4);
-        for (let i = 0; i < mask.length; i++) {
-          const p = i * 4;
-          const red = Math.max(0, rgba[p] - rgba[p + 1]);
-          mask[i] = red;
-        }
-        return mask;
-      } finally {
-        this.restoreScene(submitted, lights, display, current);
-      }
-    }, current);
-  }
-
-  // Compare a constant-depth marker against the original submitted draws.
-  // Preserving their geometry, transforms and order includes the face the
-  // GPU actually rasterized, even if the centre ray hits a different face.
-  readPixelDepth(module: WebModule, submitted: SubmittedFrame, pixel: Pixel, depths: PixelDepthHints,
-    display: ReturnType<typeof helperVectors>, lights: LightingSnapshot, current: () => boolean, owner?: string) {
-    return this.markerRead(async () => {
-      await this.objectPipelines(current);
-      const web = this.#web, { camera } = submitted;
-      const dark = new module.LightCollection();
-      dark.setExposure(0);
-      const ground = owner !== undefined && owner === submitted.ground?.id;
-      const maskPass = objectMaskPass(module, submitted.scene, id => id === owner, ground);
-      const materialIndex = ground ? 2 : owner ? 0 : 1;
-      const { batches } = maskPass;
-      const [x, y] = pixel;
-      const offset = 4 * (y * submitted.width + x);
-      try {
-        web.setLighting(dark.snapshot());
-        if (display.vectors) this.setVectors(null);
-        web.setMaterials(maskPass.materials);
-        // The marker spans the entire sample. Its plane moves by one 24-bit
-        // depth increment in the last comparison and never reaches the canvas.
-        return await measurePixelDepth(depths, async depth => {
-          this.checkCurrent(current);
-          const positions = new Float32Array([[x-4,y-4], [x-4,y+12], [x+12,y-4]]
-            .flatMap(([sx,sy]) => camera.screenToWorld(sx, sy, depth, submitted)));
-          const triangle = new module.MeshLayer({ positions,
-            indices: new Uint32Array([0,1,2,0,2,1]), normals: new Float32Array([0,1,0,0,1,0,0,1,0]),
-          }, { name: "pick-depth", materialIndex, color: [1, 1, 1, 1] });
-          try {
-            web.setScatterBatches([...batches, triangle.toBatch()]);
-            this.requirePrepared();
-            const rgba = await this.readGpu(web.readRgba());
-            const red = rgba[offset] - rgba[offset + 1];
-            // The black marker must hide every sample of the picked object.
-            // The last visible red sample identifies its nearest depth.
-            return owner ? red <= 0 : red > 0;
-          } finally { triangle.dispose(); }
-        });
-      } finally {
-        this.restoreScene(submitted, lights, display, current);
-      }
-    }, current);
+  pickPixel(frame: object, pixel: Pixel, current: () => boolean) {
+    return this.track(() => this.readGpu(this.#web.pickPixel(frame, pixel[0], pixel[1])), current);
   }
 
   private async pixels() {
@@ -566,7 +410,6 @@ export class ForgeTerrainViewport {
   private preparing?: { owner: ViewportReadback; revision: string; generation: number; ready: Promise<void> };
   private firstTerrain?: TerrainFence;
   private terrainWait?: { owner: ViewportReadback; revision: string; generation: number };
-  private warmedMarkers?: string;
   // Objects inside the view frustum on the last traced frame (P02 rebuild census).
   private inFrustum?: Set<string>;
   private lastEye?: THREE.Vector3Tuple;
@@ -718,7 +561,7 @@ export class ForgeTerrainViewport {
     // An outgoing runtime's objects-ready callback must not redraw its replacement.
     this.firstTerrain = undefined;
     this.awaitedObjectPipelines = this.objectsInstalled = undefined;
-    this.preparing = this.terrainWait = this.warmedMarkers = undefined;
+    this.preparing = this.terrainWait = undefined;
     this.surfaceRetries = 0;
     if (readback) readback.overlay = readback.map = readback.grid = undefined;
     // A thrown JS GPU call can leave a borrowed WASM object that rejects
@@ -830,6 +673,7 @@ export class ForgeTerrainViewport {
       const device = context?.getConfiguration()?.device;
       try {
         if (!current()) return;
+        web.enableObjectPicking();
         const caps = web.getCapabilities();
         this.lights = new module.LightCollection();
         this.maxDimension = caps.maxTextureDimension2D;
@@ -1374,7 +1218,7 @@ export class ForgeTerrainViewport {
               this.boxKey = undefined;
             }
             web.setMaterials(scene.materials);
-            web.setScatterBatches(scene.batches);
+            web.setScatterBatches(scene.batches, scene.pickRanges);
           },
           // scene.drawn already holds the staged list. Rebuild it next draw.
           abandon: () => { this.objectsKey = undefined; },
@@ -1521,9 +1365,11 @@ export class ForgeTerrainViewport {
       this.mapStrokes?.some(layer => layer.lines.some(line => line.colour[3] < 1));
   }
 
-  private renderSubmitted({ camera, terrain, grid, source, placement, backdrop }: SubmittedFrame, display?: DisplayVectors) {
+  private renderSubmitted(submitted: SubmittedFrame, display?: DisplayVectors) {
+    const { camera, terrain, grid, source, placement, backdrop } = submitted;
     const exposure = source.settings.exposure;
     if (!this.render(camera, terrain, grid, exposure, placement.translation, display)) return false;
+    submitted.gpuFrame = this.#web!.submittedFrame!;
     if (backdrop) this.hdri?.backdrop?.draw(backdrop.camera, backdrop.intensity, exposure);
     return true;
   }
@@ -2017,7 +1863,7 @@ export class ForgeTerrainViewport {
       this.runtimePresented = true;
       this.submitted = { owner, mapRevision: this.mapRevision, sequence: ++this.submissions, projectId: frame.projectId,
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,
-        placement: transform, scene: this.objects!, projected: new Map(), masks: new Map(),
+        placement: transform, scene: this.objects!, gpuFrame: web.submittedFrame!,
         visibleIds: [...this.objects!.records.keys(), ...(ground ? [ground.id] : [])],
         ground, terrain: presentedTerrain, grid, backdrop, objectsHeld, importsPending, importsInstalled: imports.size };
       this.canvas.hidden = false;
@@ -2025,11 +1871,6 @@ export class ForgeTerrainViewport {
       this.incompleteSurface = false;
       this.surfaceRetries = 0;
       this.recovery = undefined;
-      if (!objectsHeld && !importsPending && this.objects!.drawn.length && this.warmedMarkers !== revision) {
-        const submitted = this.submitted;
-        this.warmedMarkers = revision;
-        owner.warmMarkers(this.module!, submitted, this.lights!, () => this.submissionCurrent(submitted));
-      }
       if (presentedTerrain && drape && draped) drape.presented = draped;
       this.presentedAppearance = { skyIntensity: appliedSky, iblEnvironmentRevision: appliedSky ? source?.assetRevision : undefined,
         backgroundIntensity, backgroundEnvironmentRevision: backgroundIntensity ? source?.assetRevision : undefined,
@@ -2224,96 +2065,23 @@ export class ForgeTerrainViewport {
       }
       return { hit, visibleIds, revision: sequence };
     };
-    const candidates: { hit: StudioHit; hints?: PixelDepthHints; selective?: boolean }[] = [];
-    const collect = (surfaces: PickSurfaces, faces: ReturnType<typeof projectMeshFaces>, selective = false) => {
-      const pick = pickSurfaces(camera, submitted, pixel, placement, surfaces, sequence, faces);
-      if ("hit" in pick) {
-        if (pick.hit) candidates.push({ hit: pick.hit, selective });
-      } else {
-        if (pick.mesh) candidates.push({ hit: pick.mesh, hints: pick.meshDepths, selective });
-        if (pick.terrain) candidates.push({ hit: pick.terrain, hints: pick.terrainDepths });
-      }
-    };
-    if (submitted.ground) collect({ terrain: submitted.ground }, []);
-    for (const draw of scene.drawn) {
-      const { surface } = draw;
-      let faces = submitted.projected.get(draw);
-      if (!faces) {
-        faces = projectMeshFaces(camera, submitted, surface.geometry);
-        submitted.projected.set(draw,faces);
-      }
-      const mode = draw.scatter.material.alphaMode;
-      collect({ mesh: surface }, faces, mode === "mask" || mode === "blend");
-    }
-    candidates.sort((a,b) => a.hit.distance - b.hit.distance);
-    const depthOf = (hit: StudioHit) => camera.worldToScreen(studioToRuntime(hit.worldPosition,placement),submitted)!.depth;
-    const selective = candidates.some(c => c.selective);
-    const ambiguous = selective || candidates.some(c => c.hints) || (candidates.length > 1 &&
-      Math.abs(depthOf(candidates[0].hit) - depthOf(candidates[1].hit)) <= depthTieWindow(24));
-    const authoredOwners = new Set(scene.drawn.filter(draw => draw.imported).map(draw => draw.object.id));
-    const compareOwners = ambiguous && candidates.some(c => authoredOwners.has(c.hit.id)) &&
-      new Set(candidates.map(c => c.hit.id)).size > 1;
-    const index = pixel[1] * submitted.width + pixel[0];
-    const display = this.display!, readback = submitted.owner, lights = this.lights!.snapshot();
+    const display = this.display!, readback = submitted.owner;
     let nearest: StudioHit | null = null;
-    const visible: { hit: StudioHit; depth: number; coverage: number; measured?: number }[] = [];
-    const visited = new Set<string>();
     try {
-      for (const { hit, hints } of candidates) {
-        if (!current()) return;
-        if (visited.has(hit.id)) continue;
-        visited.add(hit.id);
-        let coverage = 255;
-        if (ambiguous) {
-          let mask = submitted.masks.get(hit.id);
-          if (!mask) {
-            mask = readback.readObjectMask(this.module!, hit.id, submitted, lights, display, current);
-            submitted.masks.set(hit.id, mask);
-          }
-          coverage = (await mask)[index];
-          if (!current()) return;
-          if (!coverage) continue;
-        }
-        const mesh = hit.kind !== "terrain";
-        const selectiveOwner = mesh && candidates.some(entry => entry.selective && entry.hit.id === hit.id);
-        let measured: number | undefined;
-        if (hints || selectiveOwner || compareOwners) {
-          const owner = compareOwners || (mesh && authoredOwners.has(hit.id)) ? hit.id : undefined;
-          const key = `${index}:${owner ?? ""}`;
-          const depths = submitted.pixelDepths ??= new Map();
-          let depth = depths.get(key);
-          if (!depth) {
-            const predictions = candidates.flatMap(entry => [depthOf(entry.hit), ...entry.hints?.hints ?? []]);
-            depth = readback.readPixelDepth(this.module!, submitted, pixel,
-              hints ?? { minimum: Math.min(...predictions), maximum: Math.max(...predictions), hints: predictions },
-              display, lights, current, owner);
-            depths.set(key, depth);
-          }
-          measured = await depth;
-          if (!current()) return;
-        }
-        // The CPU intersections seed the probes. Several faces can share one
-        // UUID, so only the nearest contributing depth can order visible owners.
-        visible.push({ hit, depth: measured ?? depthOf(hit), coverage, measured });
-        if (!compareOwners) break;
-      }
-      if (visible.length) {
-        const minimum = visible.reduce((depth, face) => Math.min(depth, face.depth), Infinity);
-        const tied = visible.filter(face => face.depth <= minimum + depthTieWindow(24));
-        const { hit, measured } = tied.reduce((best, face) => face.coverage > best.coverage ? face : best);
-        nearest = hit;
-        if (measured !== undefined) {
-          let precise: THREE.Vector3Tuple | undefined;
-          if (authoredOwners.size) {
-            const surface = hit.kind === "terrain" && submitted.ground
-              ? { terrain: submitted.ground.grid }
-              : { meshes: scene.drawn.filter(draw => draw.object.id === hit.id).map(draw => draw.surface.geometry) };
-            precise = surfacePositionAtDepth(camera, submitted, pixel, surface, measured);
-          }
-          const pos = precise ?? camera.screenToWorld(pixel[0]+.5, pixel[1]+.5, measured, submitted);
-          nearest = { ...hit, worldPosition: runtimeToStudio(pos,placement),
-            distance: new THREE.Vector3(...pos).distanceTo(new THREE.Vector3(...camera.position)) * placement.scale };
-        }
+      const sample = await readback.pickPixel(submitted.gpuFrame, pixel, current);
+      if (!current()) return;
+      if (sample) {
+        const draw = sample.kind === "object" ? scene.pickOwners[sample.id - 2] : undefined;
+        const id = sample.kind === "terrain" ? submitted.ground?.id : draw?.object.id;
+        if (!id) throw new Error("Pick owner missing from submitted scene");
+        const surface = draw
+          ? { meshes: draw.imported ? scene.drawn.filter(d => d.object.id === id).map(d => d.surface.geometry) : [draw.surface.geometry] }
+          : { terrain: submitted.ground!.grid };
+        const pos = surfacePositionAtDepth(camera, submitted, pixel, surface, sample.depth)
+          ?? camera.screenToWorld(pixel[0]+.5, pixel[1]+.5, sample.depth, submitted);
+        nearest = { id, kind: draw?.surface.kind ?? "terrain", worldPosition: runtimeToStudio(pos, placement),
+          distance: new THREE.Vector3(...pos).distanceTo(new THREE.Vector3(...camera.position)) * placement.scale,
+          frameRevision: sequence };
       }
       if (!current()) return;
       if ([...scene.records.values()].some(o => o.segments.some(s => strokeNearPixel(camera, submitted, s, pixel)))) {
@@ -2328,8 +2096,6 @@ export class ForgeTerrainViewport {
       }
       return result(nearest);
     } catch (error) {
-      submitted.masks.clear();
-      submitted.pixelDepths?.clear();
       if (current()) console.warn("Could not resolve viewport pick", error);
     }
   }

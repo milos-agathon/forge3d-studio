@@ -36,8 +36,7 @@ try {
   // Scripts for new documents need the Page domain.
   await cdp.send("Page.enable");
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${record})()` });
-  // High records every Eco pipeline, as well as the grid pipelines and the
-  // unlit variants that picks draw. Eco picks found no new ones (P02).
+  // High also exercises the grid and the multisampled terrain preview.
   await cdp.evaluate(`localStorage.setItem("studio.performance.tier", "high"); localStorage.setItem("studio.viewport.renderer", "forge3d-web")`);
   await cdp.send("Page.reload");
   await until("!!window.__pipelines");
@@ -45,8 +44,7 @@ try {
   await until(`!!document.querySelector('.viewport[data-terrain-ready="true"]')`);
   // Capture and highlight pipelines follow the first frame.
   await new Promise(done => setTimeout(done, 20_000));
-  // Picks near a terrain edge draw an object mask and a depth marker. Click a
-  // grid of points so that several picks take that path.
+  // The click grid must not introduce new pipeline descriptors.
   await cdp.evaluate(`window.__pipelines.phase = "pick"`);
   const box = await cdp.evaluate(`(() => { const r = document.querySelector(".viewport canvas.viewport-canvas:not([hidden])").getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`);
   const mouse = (type, x, y, extra = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, ...extra });
@@ -59,7 +57,13 @@ try {
     await new Promise(done => setTimeout(done, 1_500));
   }
   await new Promise(done => setTimeout(done, 10_000));
-  const { devices, phase, ...found } = await cdp.evaluate("window.__pipelines");
+  const { devices, phase, late, ...found } = await cdp.evaluate("window.__pipelines");
+  if (late.length) throw Error("Unexpected first-use pipeline on click " + late);
+  for (const label of ["pick-objects","pick-terrain","pick-resolve"]) {
+    if (!found.render.some((p,i) => p.label === label && found.picks.includes("render:"+i) && found.asyncRender.includes("render:"+i))) {
+      throw Error("Missing async " + label);
+    }
+  }
   if (!refreshSources) checkFullCapture(found);
   if (devices.length !== 1) throw Error(`Expected one device request, found ${devices.length}`);
   const { dependencies } = JSON.parse(await readFile(new URL("package.json", root), "utf8"));

@@ -5,9 +5,8 @@ export function record() {
     return /webgpuPipelines/.test(String(resource?.url ?? resource))
       ? Promise.resolve(new Response("", { status: 404 })) : fetch.call(this, resource, init);
   };
-  // Pipelines first seen after the scene has settled belong to picking. They
-  // are listed under "picks" and compile after the terrain is shown (P02).
-  const found = window.__pipelines = { devices: [], modules: [], groups: [], layouts: [], render: [], compute: [], picks: [], asyncRender: [], phase: "open" };
+  // Pick jobs are prepared before the first click. Any new job on click is a regression.
+  const found = window.__pipelines = { devices: [], modules: [], groups: [], layouts: [], render: [], compute: [], picks: [], late: [], asyncRender: [], phase: "open" };
   const ids = new WeakMap(), seen = new Map();
   const plain = value => {
     if (value === null || typeof value !== "object") return value;
@@ -27,7 +26,8 @@ export function record() {
       if (!seen.has(key)) {
         const id = `${kind}:${found[kind].push(entry) - 1}`;
         seen.set(key, id);
-        if (found.phase === "pick" && (kind === "render" || kind === "compute")) found.picks.push(id);
+        if (kind === "render" && /^pick-(objects|terrain|resolve)$/.test(entry.label)) found.picks.push(id);
+        if (found.phase === "pick" && (kind === "render" || kind === "compute")) found.late.push(id);
       }
       const id = seen.get(key);
       // A synchronous call can have recorded this descriptor first.
@@ -44,6 +44,7 @@ export function record() {
 }
 
 export function checkFullCapture(found) {
+  if (found.late?.length) throw Error("Unexpected first-use pipeline on click " + found.late);
   if (!found.picks.length) throw Error("No pick pipelines were recorded");
   for (const id of found.asyncRender) {
     const entry = found.render[Number(id.split(":")[1])];

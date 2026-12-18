@@ -142,6 +142,8 @@ export function buildObjects(module: WebModule, objects: ViewportObject[], hiera
   }
   const slots = new module.MaterialCollection().snapshot();
   return { records, solid, drawn: [] as DisplayedDraw[], materials: slots,
+    pickOwners: [] as DisplayedDraw[],
+    pickRanges: [] as [number, number][][],
     drawSlots: new Map<DisplayedDraw, number>(),
     batches: [] as import("@forge3d/web").ScatterBatchSnapshot[] };
 }
@@ -281,7 +283,7 @@ export function orderedObjectDraws(scene: ObjectScene, forward: Triple) {
 const white: [number,number,number,number] = [1,1,1,1];
 
 // Concatenate in scene order. Equal-depth fragments must resolve identically
-// in the display, mask and depth passes, including across material changes.
+// in the display and pick passes, including across material changes.
 function joinedBatch(module: WebModule, records: DisplayedDraw[], materialIndex: number,
   palette?: { width:number; height:number; sun:Triple; first:number }, castsShadow = false) {
   const vertices = records.reduce((sum,r) => sum+r.surface!.geometry.attributes.position.count,0);
@@ -413,6 +415,24 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
   const importedMaterials = new Set(draws.filter(draw => draw.imported).map(draw => draw.scatter.material));
   const materials = new module.MaterialCollection(Math.max(256, 1 + Number(!!records.length) + importedMaterials.size));
   scene.batches = [];
+  scene.pickOwners = [];
+  scene.pickRanges = [];
+  // One ID per UUID across material splits, even when the display merges
+  // hundreds of primitives into one scatter instance.
+  const ownerIds = new Map<string, number>();
+  const append = (group: DisplayedDraw[], slot: number, atlas: typeof palette, caster: boolean) => {
+    let end = 0;
+    scene.pickRanges.push(group.map(draw => {
+      let id = ownerIds.get(draw.object.id);
+      if (id === undefined) {
+        id = 1 + scene.pickOwners.push(draw);
+        ownerIds.set(draw.object.id, id);
+      }
+      end += draw.surface.geometry.attributes.position.count;
+      return [end, id];
+    }));
+    scene.batches.push(joinedBatch(module, group, slot, atlas, caster));
+  };
   let palette: Parameters<typeof joinedBatch>[3];
   if (records.length) {
     const columns = THREE.MathUtils.ceilPowerOfTwo(Math.ceil(Math.sqrt(records.length)));
@@ -457,7 +477,7 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
       const caster = castsShadow(records[first]);
       let end = first + 1;
       while (records.length > 256 && end < records.length && castsShadow(records[end]) === caster) end++;
-      scene.batches.push(joinedBatch(module, records.slice(first, end), 1, { ...palette, first }, caster));
+      append(records.slice(first, end), 1, { ...palette, first }, caster);
       first = end;
     }
   } else {
@@ -467,7 +487,7 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
     for (const draw of draws) {
       if (!draw.imported) {
         scene.drawSlots.set(draw, 1);
-        scene.batches.push(joinedBatch(module, [draw], 1, { ...palette!, first: first++ }, castsShadow(draw)));
+        append([draw], 1, { ...palette!, first: first++ }, castsShadow(draw));
         continue;
       }
       const material = draw.scatter.material;
@@ -479,61 +499,10 @@ export function submitObjectBatches(module: WebModule, scene: ObjectScene, draws
         slots.set(material, slot);
       }
       scene.drawSlots.set(draw, slot);
-      scene.batches.push(joinedBatch(module, [draw], slot, undefined, castsShadow(draw)));
+      append([draw], slot, undefined, castsShadow(draw));
     }
   }
   scene.materials = materials.snapshot();
-}
-
-export function objectMaskBatches(module: WebModule, scene: ObjectScene, marked: (id:string)=>boolean, blackSlot = 0) {
-  const records = scene.drawn;
-  const batches = [];
-  for (let first=0; first<records.length;) {
-    const value = marked(records[first].object.id);
-    let end = first+1;
-    while (end<records.length && marked(records[end].object.id) === value) end++;
-    batches.push(joinedBatch(module,records.slice(first,end),value ? 1 : blackSlot));
-    first=end;
-  }
-  return batches;
-}
-
-// Marker colours and marker geometry are data. The material feature union
-// is identical for the depth triangle and every object ownership mask.
-export function warmMarkerPass(module: WebModule, scene: ObjectScene) {
-  return objectMaskPass(module, scene, () => false);
-}
-
-/** Force depth writes and emit a marker only after the display shader's
- * sidedness and sampled-alpha tests. Each alpha-blended surface that
- * contributes is eligible to win against both terrain and other objects. */
-export function objectMaskPass(module: WebModule, scene: ObjectScene, marked: (id:string)=>boolean, ground = false) {
-  const importedMaterials = [new Set<MaterialInput>(), new Set<MaterialInput>()];
-  for (const draw of scene.drawn) {
-    if (draw.imported) importedMaterials[Number(marked(draw.object.id))].add(draw.scatter.material);
-  }
-  const firstImported = ground ? 3 : 2;
-  const materials = new module.MaterialCollection(Math.max(256, firstImported + importedMaterials[0].size + importedMaterials[1].size));
-  materials.set("default", { id: "pick-terrain", baseColor: [0,0,0,1], coverageColor: ground ? "red" : "black" });
-  materials.set("marker", { id: "pick-red", baseColor: [0,0,0,1], coverageColor: "red" });
-  if (ground) materials.set("background", { id: "pick-black", baseColor: [0,0,0,1], coverageColor: "black" });
-  const blackSlot = ground ? 2 : 0;
-  if (!scene.drawn.some(draw => draw.imported)) return { batches: objectMaskBatches(module, scene, marked, blackSlot), materials: materials.snapshot() };
-  const slots = [new Map<MaterialInput, number>(), new Map<MaterialInput, number>()];
-  let next = firstImported;
-  const batches = scene.drawn.map(draw => {
-    const mark = Number(marked(draw.object.id));
-    if (!draw.imported) return joinedBatch(module, [draw], mark ? 1 : blackSlot);
-    const material = draw.scatter.material;
-    let slot = slots[mark].get(material);
-    if (slot === undefined) {
-      slot = next++;
-      materials.set(`pick-${slot}`, { ...material, coverageColor: mark ? "red" : "black" });
-      slots[mark].set(material, slot);
-    }
-    return joinedBatch(module, [draw], slot);
-  });
-  return { batches, materials: materials.snapshot() };
 }
 
 // The vector facade admits coordinates within ±1e12. A distant helper can
