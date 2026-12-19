@@ -88,12 +88,14 @@ test("retiring a pending pick stops waiting without a GPU read", async t => {
   await owner.idle;
 });
 
-function redraw(t) {
+function redraw(t, pickReady) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const invalidations = [];
   const viewport = new ForgeTerrainViewport({}, null, () => invalidations.push(viewport.readback));
   const owner = new ViewportReadback({
     getCapabilities: () => ({ deviceState: "ready" }),
+    preparePickPipelines: () => ({ ready: pickReady }),
+    pickPixel: () => assert.fail("stale click reached the GPU"),
     readTerrainHeights: () => read.promise,
   });
   const pipelines = Promise.withResolvers();
@@ -111,6 +113,19 @@ function redraw(t) {
     async yieldFrame() { t.mock.timers.tick(0); await flush(); },
   };
 }
+
+test("objects redraw and retire a waiting click before pick compilation finishes", async t => {
+  const pick = Promise.withResolvers();
+  const h = redraw(t, pick.promise);
+  const click = h.owner.pickPixel(() => assert.fail("stale token"), [1,1], () => !h.invalidations.length);
+  assert.equal(h.owner.idle, undefined);
+  await h.ready();
+  await h.yieldFrame();
+  assert.deepEqual(h.invalidations, [h.owner]);
+  t.mock.timers.tick(100);
+  await assert.rejects(click, { name: "AbortError" });
+  pick.resolve();
+});
 
 test("objects-ready redraw waits for reads both before and during the yield", async t => {
   const h = redraw(t);

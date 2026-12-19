@@ -8,7 +8,7 @@ import { diffuseEnvironment } from "./polygonEnvironment";
 import { EnvironmentBackdrop } from "./environmentBackdrop";
 import { addMapFills, orderFills, type FillLight, type MapFillLayer } from "./mapPolygons";
 import { sceneSun } from "./lighting";
-import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, retireDevice, withPreparedDevice } from "./webgpuWarmup";
+import { deferredLimitMs, dropPreparedDevice, pendingObjectPipelines, pendingPickPipelines, startTerrainPicks, retireDevice, withPreparedDevice } from "./webgpuWarmup";
 import { frustumCrossings, frustumMembers, frustumOnlyRebuild } from "./batchRebuilds";
 import { declineWaitingDraw, presentStaged, type Staged } from "./frameStaging";
 import { buildObjects, orderedObjectDraws, submitObjectBatches, helperVectors, updateFaces, updateRasterPrimitives } from "./viewportObjects";
@@ -190,7 +190,7 @@ function waitForPreparation(ready: Promise<void>, current: () => boolean, end: n
       if (!current()) return reject(new DOMException("Retired pipeline request", "AbortError"));
       const now = performance.now();
       if (now >= end) {
-        if (now >= deadline) return reject(new Error("Object pipeline preparation timed out"));
+        if (now >= deadline) return reject(new Error(renew ? "Object pipeline preparation timed out" : "Pick pipeline preparation timed out"));
         // Display waits renew without retaining another listener on a stuck job.
         end = Math.min(deadline, now + deferredLimitMs);
       }
@@ -348,13 +348,13 @@ export class ViewportReadback {
     }, current);
   }
 
-  pickPixel(frameOf: () => object, pixel: Pixel, current: () => boolean) {
-    return this.track(async () => {
-      const { ready } = this.#web.preparePickPipelines();
-      await waitForPreparation(ready, () => this.live && current(), performance.now() + deferredLimitMs);
-      this.checkCurrent(current);
-      return this.readGpu(this.#web.pickPixel(frameOf(), pixel[0], pixel[1]));
-    }, current);
+  async pickPixel(frameOf: () => object, pixel: Pixel, current: () => boolean) {
+    // Compilation must leave the display free to redraw and retire this click.
+    this.checkCurrent(current);
+    const { ready } = this.#web.preparePickPipelines();
+    await waitForPreparation(ready, () => this.live && current(), performance.now() + deferredLimitMs);
+    // track checks the owner before obtaining the latest helper presentation token.
+    return this.track(() => this.readGpu(this.#web.pickPixel(frameOf(), pixel[0], pixel[1])), current);
   }
 
   private async pixels() {
@@ -678,7 +678,7 @@ export class ForgeTerrainViewport {
       const device = context?.getConfiguration()?.device;
       try {
         if (!current()) return;
-        web.enableObjectPicking();
+        web.enableObjectPicking(pendingPickPipelines(device));
         const caps = web.getCapabilities();
         this.lights = new module.LightCollection();
         this.maxDimension = caps.maxTextureDimension2D;
@@ -1864,7 +1864,10 @@ export class ForgeTerrainViewport {
       }
       this.acceptSelection(selection, selectionFrame);
       if (presentedTerrain) this.terrainSubmitted();
-      if (!this.runtimePresented) performance.mark("forge3d:load:first-present", { detail: !!presentedTerrain });
+      if (!this.runtimePresented) {
+        performance.mark("forge3d:load:first-present", { detail: !!presentedTerrain });
+        startTerrainPicks(this.canvas.getContext("webgpu")?.getConfiguration()?.device);
+      }
       this.runtimePresented = true;
       this.submitted = { owner, mapRevision: this.mapRevision, sequence: ++this.submissions, projectId: frame.projectId,
         projectGeneration: frame.projectGeneration, width, height, source: frame, camera: frameCamera,

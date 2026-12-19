@@ -37,7 +37,7 @@ async function switchProject() {
   const deadline = performance.now() + 60000;
   const wait = async read => {
     while (performance.now() < deadline) {
-      const value = read();
+      const value = await read();
       if (value) return value;
       await new Promise(requestAnimationFrame);
     }
@@ -53,21 +53,38 @@ async function switchProject() {
   const first = await wait(() => presents()[0]);
   await press("menu.file");
   await press("file.new");
+  const callbacks = [];
+  let callback;
+  const tick = () => {
+    callbacks.push(performance.now());
+    if (performance.now() < deadline) callback = requestAnimationFrame(tick);
+  };
+  callback = requestAnimationFrame(tick);
   const clickedAt = await press("new.preset.bryce");
+  const sessionId = await wait(async () => {
+    const state = await window.__TAURI_INTERNALS__.invoke("project_state");
+    return Number.isInteger(state?.sessionId) && state.sessionId !== first.detail.session && state.sessionId;
+  });
   const label = await wait(() => document.querySelector(".viewport")?.innerText.match(/ELEVATION SOURCE[^\n]*bryce[^\n]*/i)?.[0]);
   // Use the same two paint opportunities as the cancellation suite.
   await new Promise(requestAnimationFrame);
   await new Promise(requestAnimationFrame);
   const shownMs = performance.now() - clickedAt;
   const next = await wait(() => presents().find(e => e.startTime >= clickedAt &&
-    e.detail.session !== first.detail.session && e.detail.terrainGrids?.length));
+    e.detail.session === sessionId && e.detail.terrainGrids?.length));
+  cancelAnimationFrame(callback);
+  // Clip both ends to the switch interval, including a stall before the first
+  // callback or after the last callback. Keep these diagnostics out of the gates.
+  const times = [clickedAt, ...callbacks.filter(t => t > clickedAt && t < next.startTime), next.startTime];
+  const animationGapsMs = times.slice(1).map((t, i) => t - times[i]);
   const frames = presents().filter(e => e.startTime <= next.startTime).map(({ startTime, detail }) =>
     ({ startTime, session: detail.session, backend: detail.backend, terrain: !!detail.terrainGrids?.length }));
   const state = await window.__TAURI_INTERNALS__.invoke("project_state");
   if (state.sessionId !== next.detail.session) throw Error("Presented the wrong replacement session");
   const worstGapMs = Math.max(...frames.slice(1).map((f, i) => f.startTime - frames[i].startTime));
   const retireTimeout = performance.getEntriesByName("forge3d:warmup:retire-timeout").at(-1);
-  return { clickedAt, switchAfterMs: clickedAt - first.startTime, frames, worstGapMs,
+  return { clickedAt, sessionId, animationGapsMs, worstAnimationGapMs: Math.max(...animationGapsMs),
+    switchAfterMs: clickedAt - first.startTime, frames, worstGapMs,
     label, shownMs, terrainMs: next.startTime - clickedAt, runningAtTimeout: retireTimeout?.detail.running ?? 0 };
 }
 

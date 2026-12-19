@@ -17,7 +17,7 @@ export interface PipelineManifest {
   layouts: (Recorded & { bindGroupLayouts: Ref[] })[];
   render: Recorded[];
   compute: Recorded[];
-  /** Pipelines first used by picks, such as `render:19` (P02). Terrain picks follow terrain, object picks follow scatter. */
+  /** Pipelines first used by picks, such as `render:19` (P02). Terrain picks follow the first submission, object picks follow scatter. */
   picks?: string[];
 }
 
@@ -31,7 +31,7 @@ interface Prepared {
 }
 
 // The compiled pipelines only need to outlive the runtime's own requests.
-const deviceCompiles = new WeakMap<GPUDevice, { abort(): Promise<unknown>; running(): number }>();
+const deviceCompiles = new WeakMap<GPUDevice, { abort(): Promise<unknown>; running(): number; firstFrame(): void }>();
 const pipelinesOf = new WeakMap<GPUDevice, unknown[]>();
 // Object pipelines still compiling on a handed-over device.
 const objectCompiles = new WeakMap<GPUDevice, Promise<void>>();
@@ -112,7 +112,7 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   // The object pipelines start at once on lanes of their own, so at most eight
   // compiles run together. Compiling all pipelines at once needed 175 MB more in the
   // GPU process; the P01 runs record the process memory of this schedule.
-  // Reuse terrain lanes after handover. Never include pick promises in
+  // Reuse terrain lanes after the first frame. Never include pick promises in
   // either the terrain or scatter readiness barrier.
   const terrainPick = (entry: Recorded) => entry.label === "pick-terrain" || entry.label === "pick-resolve";
   const terrainPicks = renders.filter(({ entry, pick }) => pick && terrainPick(entry)).map(({ entry }) => render(entry));
@@ -127,27 +127,34 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     ...renders.filter(({ entry, pick }) => pick && !terrainPick(entry)).map(({ entry }) => render(entry)),
     ...computes.filter(({ pick }) => pick).map(({ entry }) => computed(entry)),
   ].map(taskFor);
-  const queue = [...deferred];
-  const lanes = Math.min(objectLanes, queue.length);
-  for (let lane = 0; lane < lanes; lane++) {
-    void (async () => {
-      for (let task; (task = queue.shift());) {
-        task.start(true);
-        await task.result.catch(() => {});
-      }
-    })();
-  }
+  const schedule = (queue: typeof deferred, lanes: number) => {
+    for (let lane = 0; lane < lanes && queue.length; lane++) {
+      void (async () => {
+        for (let task; (task = queue.shift());) {
+          task.start(true);
+          await task.result.catch(() => {});
+        }
+      })();
+    }
+  };
+  const queue = [...deferred], terrainPickQueue = [...afterTerrain];
+  schedule(queue, objectLanes);
+  // A spare can sit on the launcher indefinitely. Reuse the freed terrain
+  // lanes only after the adopted runtime submits.
+  let submit!: (run: boolean) => void;
+  const submitted = new Promise<boolean>(resolve => { submit = resolve; });
+  const firstFrame = () => submit(true);
   const objectCount = renders.filter(({ entry, pick }) => !pick && objectPipeline(entry)).length;
-  // Ready means every attempt in the group finished or failed. A compile that never
-  // settles must not hold the objects or the picks for good: past the limit the
-  // runtime compiles what is left itself.
+  // The object display keeps its timeout fallback. Pick jobs must wait for
+  // actual settlement to avoid duplicate work. Each click has its own deadline.
   const timers: ReturnType<typeof setTimeout>[] = [];
-  const settle = (tasks: typeof deferred, name: string) => {
+  const settle = (tasks: typeof deferred, name: "object" | "pick") => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const all = Promise.allSettled(tasks.map(task => task.result)).then(results => {
       const failed = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
       if (failed.length) console.info(`WebGPU ${name} pipeline warm-up incomplete`, failed);
     });
+    if (name === "pick") return all;
     const late = new Promise<void>(resolve => {
       timer = setTimeout(() => { console.info(`WebGPU ${name} pipeline warm-up timed out`); resolve(); }, deferredLimitMs);
       timers.push(timer);
@@ -155,7 +162,11 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     return Promise.race([all, late]).finally(() => clearTimeout(timer));
   };
   const objects = settle(deferred.slice(0, objectCount), "object");
-  const picks = settle([...deferred, ...afterTerrain], "pick");
+  const picks = submitted.then(run => {
+    if (!run) return;
+    schedule(terrainPickQueue, terrainLanes);
+    return settle([...deferred, ...afterTerrain], "pick");
+  });
   // Cold P01 traces: postfx ~550 ms, terrain variants ~400 ms, expand
   // and highlight ~90 ms. Schedule by cost, preserving ties in record order.
   const priority = ({ label }: Recorded) => {
@@ -176,17 +187,22 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
     if (error) throw Error(error.message);
     return pipelines;
   });
-  void terrain.then(() => afterTerrain.forEach(task => task.start(true)),
-    () => afterTerrain.forEach(task => task.start(false)));
+  void terrain.catch(() => submit(false));
   // Handover already waited for terrain. Resolve unstarted tasks without
   // submitting them and drain the remaining lanes independently of deadlines.
   const abort = () => {
+    submit(false);
     timers.forEach(clearTimeout);
     terrainQueue.length = 0;
-    for (const task of [...queue.splice(0), ...afterTerrain]) task.start(false);
+    for (const task of [...queue.splice(0), ...terrainPickQueue.splice(0)]) task.start(false);
     return Promise.allSettled([...deferred, ...afterTerrain].map(task => task.result));
   };
-  return { terrain, objects, picks, abort, running: () => running };
+  return { terrain, objects, picks, firstFrame, abort, running: () => running };
+}
+
+/** Release recorded terrain picks once, after the first successful submission. */
+export function startTerrainPicks(device: GPUDevice | undefined) {
+  if (device) deviceCompiles.get(device)?.firstFrame();
 }
 
 /** Object pipelines still compiling on this device, or undefined once they are done. */
@@ -242,9 +258,9 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         lost = true;
         if (prepared?.discard === discard) prepared = undefined;
       });
-      const { terrain, objects, picks, abort, running } = compilePipelines(created, recorded);
+      const { terrain, objects, picks, firstFrame, abort, running } = compilePipelines(created, recorded);
       abortWarmup = abort;
-      deviceCompiles.set(created, { abort, running });
+      deviceCompiles.set(created, { abort, running, firstFrame });
       void created.lost.then(abort);
       const pending = objects.then(() => {
         if (objectCompiles.get(created) === pending) objectCompiles.delete(created);

@@ -78,6 +78,10 @@ test("terrain picks start despite held scatter and never gate adoption or object
     warm.keepDeviceReady("low-power", load);
     const device = await warm.withPreparedDevice("low-power", runtime());
     assert.equal(device.from, "warm");
+    assert.deepEqual(started, []);
+    warm.startTerrainPicks(device);
+    warm.startTerrainPicks(device);
+    await settle();
     assert.equal(started.length, earlyPicks);
     scatter.resolve();
     await warm.pendingObjectPipelines(device);
@@ -87,10 +91,40 @@ test("terrain picks start despite held scatter and never gate adoption or object
   } finally { scatter.resolve(); terrainPick.resolve(); }
 });
 
+test("additional terrain picks queue on four lanes alongside four held objects", async () => {
+  const extra = recorded.render.find(p => p.label === "pick-terrain");
+  const device = new FakeDevice({ name: "warm" });
+  const held = Promise.withResolvers();
+  let active = 0, peak = 0, picks = 0;
+  device.createRenderPipelineAsync = async entry => {
+    if (["pick-terrain", "pick-resolve", "scatter-pipeline"].includes(entry.label)) {
+      if (entry.label !== "scatter-pipeline") picks++;
+      peak = Math.max(peak, ++active);
+      await held.promise;
+      active--;
+    }
+    return entry;
+  };
+  const jobs = warm.compilePipelines(device, { ...recorded, render: [...recorded.render, extra],
+    picks: [...recorded.picks, "render:" + recorded.render.length] });
+  try {
+    await jobs.terrain;
+    assert.equal(picks, 0);
+    jobs.firstFrame();
+    await settle();
+    assert.equal(active, 8);
+    assert.equal(picks, 4);
+  } finally { held.resolve(); }
+  await jobs.picks;
+  assert.equal(peak, 8);
+  assert.equal(picks, 5);
+});
+
 test("a runtime receives the prepared device once", async () => {
   warm.keepDeviceReady("low-power", load);
   const first = await warm.withPreparedDevice("low-power", runtime());
   assert.equal(first.from, "warm");
+  warm.startTerrainPicks(first);
   await warm.pendingPickPipelines(first);
   assert.equal(compiled(), total);
   assert.equal(GPUAdapter.prototype.requestDevice, native);
@@ -198,11 +232,12 @@ test("the device is handed over before the object pipelines finish", async () =>
     const device = await warm.withPreparedDevice("low-power", runtime());
     assert.equal(device.from, "warm");
     // Every pipeline the terrain needs is compiled. The five object pipelines are still compiling.
-    assert.equal(compiled(), terrainCount + earlyPicks);
+    assert.equal(compiled(), terrainCount);
     const pending = warm.pendingObjectPipelines(device);
     assert.ok(pending instanceof Promise);
     release();
     await pending;
+    warm.startTerrainPicks(device);
     await warm.pendingPickPipelines(device);
     assert.equal(compiled(), total);
     assert.equal(warm.pendingObjectPipelines(device), undefined);
@@ -250,6 +285,7 @@ test("pick pipelines hold neither the device nor the objects", async () => {
     assert.equal(warm.pendingObjectPipelines(device), undefined);
     const picks = warm.pendingPickPipelines(device);
     assert.ok(picks instanceof Promise);
+    warm.startTerrainPicks(device);
     release();
     await picks;
     assert.equal(warm.pendingPickPipelines(device), undefined);
@@ -267,6 +303,7 @@ test("pick pipelines start after every object pipeline has started", async () =>
   try {
     warm.keepDeviceReady("low-power", withPicks);
     const device = await warm.withPreparedDevice("low-power", runtime());
+    warm.startTerrainPicks(device);
     await warm.pendingPickPipelines(device);
     const lastObject = started.lastIndexOf("scatter-pipeline");
     assert.ok(lastObject >= 0 && started.indexOf("fs_surface") > lastObject);
@@ -282,6 +319,7 @@ test("a failed pick pipeline settles, and the runtime compiles it itself", async
   try {
     warm.keepDeviceReady("low-power", withPicks);
     const device = await warm.withPreparedDevice("low-power", runtime());
+    warm.startTerrainPicks(device);
     await warm.pendingPickPipelines(device);
     assert.equal(warm.pendingPickPipelines(device), undefined);
     assert.equal(warm.pendingObjectPipelines(device), undefined);
@@ -310,6 +348,7 @@ test("a failed object pipeline doesn't release the objects while another still c
   release();
   await objects;
   assert.equal(warm.pendingObjectPipelines(device), undefined);
+  warm.startTerrainPicks(device);
   await warm.pendingPickPipelines(device);
 });
 
@@ -435,7 +474,7 @@ test("a launcher with a previous generation still prepares a device", async () =
   await settle();
   request("low-power", load);
   assert.equal((await warm.withPreparedDevice("low-power", runtime())).from, "warm");
-  assert.equal(compiled(), total);
+  assert.equal(compiled(), total - earlyPicks);
 });
 
 const retireTimeout = "forge3d:warmup:retire-timeout";
@@ -487,7 +526,7 @@ for (const switchTier of [false, true]) {
     await picks;
     if (switchTier) {
       assert.equal((await warm.withPreparedDevice("high-performance", runtime())).from, "warm");
-    } else assert.equal(compiled(), terrainCount + earlyPicks + 4, "queued object picks must never start");
+    } else assert.equal(compiled(), terrainCount + 4, "queued object picks must never start");
   });
 }
 
