@@ -348,8 +348,13 @@ export class ViewportReadback {
     }, current);
   }
 
-  pickPixel(frame: object, pixel: Pixel, current: () => boolean) {
-    return this.track(() => this.readGpu(this.#web.pickPixel(frame, pixel[0], pixel[1])), current);
+  pickPixel(frameOf: () => object, pixel: Pixel, current: () => boolean) {
+    return this.track(async () => {
+      const { ready } = this.#web.preparePickPipelines();
+      await waitForPreparation(ready, () => this.live && current(), performance.now() + deferredLimitMs);
+      this.checkCurrent(current);
+      return this.readGpu(this.#web.pickPixel(frameOf(), pixel[0], pixel[1]));
+    }, current);
   }
 
   private async pixels() {
@@ -2068,7 +2073,7 @@ export class ForgeTerrainViewport {
     const display = this.display!, readback = submitted.owner;
     let nearest: StudioHit | null = null;
     try {
-      const sample = await readback.pickPixel(submitted.gpuFrame, pixel, current);
+      const sample = await readback.pickPixel(() => submitted.gpuFrame, pixel, current);
       if (!current()) return;
       if (sample) {
         const draw = sample.kind === "object" ? scene.pickOwners[sample.id - 2] : undefined;

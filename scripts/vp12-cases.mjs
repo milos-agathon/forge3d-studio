@@ -238,7 +238,7 @@ export async function edgeCases({fixture,pose,ev,wait,click,rgba,button,native,i
     }
     const slots=await ev(S+".materialSlots");assert.equal(slots,2);
     const reads=await ev("vp12Reads");
-    assert.ok(reads.pickPixel, "centre diagonal must take the raster depth path");
+    assert.ok(reads.pickPixel, "centre diagonal must read the GPU pick pixel");
     report.crowds.push({count,slots,samples,reads});
   }
   report.distinct=[];

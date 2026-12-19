@@ -115,7 +115,7 @@ async function pickWithoutUploads() {
         return fn.apply(this,args);
       };
     }
-    await read.pickPixel(submitted.gpuFrame,[1,1],()=>host.submitted === submitted);
+    await read.pickPixel(()=>submitted.gpuFrame,[1,1],()=>host.submitted === submitted);
     return calls;
   } finally { Object.assign(proto, originals); }
 }
@@ -146,7 +146,7 @@ async function readAtDisplayBudget() {
       // The tight control reserves exactly the displayed scene plus one byte.
       const comparePixels = budget === 1024 ** 3;
       const beforePixels = comparePixels ? await digest() : undefined;
-      const rejected = await read.pickPixel(web.submittedFrame,[1,1],()=>true).then(()=>false, error=>{
+      const rejected = await read.pickPixel(()=>web.submittedFrame,[1,1],()=>true).then(()=>false, error=>{
         if (error.code !== "RESOURCE_LIMIT_EXCEEDED") throw error;
         return true;
       });
@@ -212,7 +212,7 @@ async function interruptNativeRead() {
         };
       }
       const read = new host.diagnosticRuntime.constructor(web,module.encodePng,undefined,undefined,undefined,device);
-      const outcome = await read.pickPixel(web.submittedFrame,[1,1],()=>true)
+      const outcome = await read.pickPixel(()=>web.submittedFrame,[1,1],()=>true)
         .then(()=>"completed",error=>String(error));
       const lost = action==="destroy" ? (await device.lost).reason : undefined;
       await read.idle;

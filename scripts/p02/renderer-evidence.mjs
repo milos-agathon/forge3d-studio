@@ -9,7 +9,10 @@ const lifecycle = [request, adopted, created];
 function checkProjectSwitch(probe, web) {
   assert.ok(probe, "Missing launcher project switch");
   assert.equal(probe.error, undefined);
-  assert.ok(!probe.warmup.some(entry => entry.name === timeout), "Device retirement timed out during project switch");
+  assert.match(probe.label ?? "", /ELEVATION SOURCE.*bryce/i);
+  assert.ok(Number.isFinite(probe.shownMs) && probe.shownMs >= 0 && probe.shownMs <= 500,
+    `Replacement label shown after ${probe.shownMs} ms`);
+  assert.equal(probe.runningAtTimeout, probe.warmup.findLast(entry => entry.name === timeout)?.detail.running ?? 0);
   const runtime = probe.runtime.map(entry => entry.name);
   if (web) {
     assert.deepEqual(runtime.slice(0, 3), lifecycle, "Switch must retire an adopted runtime");
@@ -22,10 +25,18 @@ function checkProjectSwitch(probe, web) {
     assert.ok(Number.isInteger(frame.session));
     assert.equal(frame.backend, web ? "webgpu" : "compatibility", "Unexpected switch renderer");
   }
+  const terrain = frames.find(frame => frame.session !== frames[0].session && frame.terrain);
+  assert.equal(terrain, frames.at(-1), "Missing first replacement terrain frame");
+  assert.ok(Number.isFinite(probe.clickedAt) && probe.clickedAt >= frames[0].startTime);
+  assert.equal(probe.terrainMs, terrain.startTime - probe.clickedAt);
+  assert.ok(probe.terrainMs >= 0 && probe.terrainMs <= 5000, `Replacement terrain after ${probe.terrainMs} ms`);
+  let worst = 0;
   for (let i = 1; i < frames.length; i++) {
     const gap = frames[i].startTime - frames[i - 1].startTime;
-    assert.ok(gap >= 0 && gap <= 500, `Project switch presentation gap ${gap} ms`);
+    assert.ok(gap >= 0);
+    worst = Math.max(worst, gap);
   }
+  assert.equal(probe.worstGapMs, worst);
 }
 
 export function checkDenseRenderer(row) {

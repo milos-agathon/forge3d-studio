@@ -82,8 +82,9 @@ const launcher = {
   variant: "launcher", id: "dense-eco-forge3d-web", status: web, compatibilityFrames: 0,
   warmup, runtime: marks(request, adopted, created),
   projectSwitch: {
+    clickedAt: 20, shownMs: 500, terrainMs: 5000, label: "Elevation source Bryce", runningAtTimeout: 0, worstGapMs: 5000,
     warmup, runtime: marks(request, adopted, created, request, adopted, created),
-    frames: [{ session: 1, startTime: 10 }, { session: 1, startTime: 20 }, { session: 2, startTime: 520 }]
+    frames: [{ session: 1, startTime: 10 }, { session: 1, startTime: 20 }, { session: 2, startTime: 5020, terrain: true }]
       .map(frame => ({ ...frame, backend: "webgpu" })),
   },
 };
@@ -95,7 +96,7 @@ test("dense requires actual adoption only for launcher WebGPU", () => {
   checkDenseRenderer({ ...row, warmup });
   assert.throws(() => checkDenseRenderer({ ...row, variant: "reload", warmup }));
   const software = { ...row, id: "dense-high-compatibility", status: compat, runtime: [],
-    projectSwitch: { warmup: [], runtime: [], frames: row.projectSwitch.frames.map(frame => ({ ...frame, backend: "compatibility" })) } };
+    projectSwitch: { ...row.projectSwitch, warmup: [], runtime: [], frames: row.projectSwitch.frames.map(frame => ({ ...frame, backend: "compatibility" })) } };
   checkDenseRenderer({ ...software, warmup: [] });
   assert.throws(() => checkDenseRenderer({ ...software, warmup }));
 });
@@ -118,10 +119,15 @@ test("dense accepts adjacent marks at the same clock tick in recorded order", ()
   checkDenseRenderer({ ...launcher, runtime: launcher.runtime.map(entry => ({ ...entry, startTime: 10 })) });
 });
 
-test("dense rejects retirement timeouts in either document", () => {
+test("dense records a switch timeout independently of the two latency gates", () => {
   assert.throws(() => checkDenseRenderer({ ...launcher, warmup: [...warmup, ...marks(timeout)] }));
   const probe = launcher.projectSwitch;
-  assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, warmup: [...warmup, ...marks(timeout)] } }));
+  checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, runningAtTimeout: 3,
+    warmup: [...warmup, {name: timeout, detail: {running: 3}}] } });
+  for (const change of [{ label: "Swiss" }, { shownMs: 501 }, { shownMs: undefined }, { runningAtTimeout: 1 },
+    { terrainMs: 5001, worstGapMs: 5001, frames: [...probe.frames.slice(0,2), {...probe.frames[2], startTime: 5021}] }]) {
+    assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, ...change } }));
+  }
 });
 
 test("dense checks consecutive presentations through a real project change, including the boundary", () => {
@@ -129,7 +135,7 @@ test("dense checks consecutive presentations through a real project change, incl
   const check = frames => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, frames } });
   check(probe.frames);
   assert.throws(() => check(probe.frames.slice(0, 2)));
-  assert.throws(() => check([probe.frames[0], probe.frames[2]]), /gap 510/);
+  assert.throws(() => check([probe.frames[0], {...probe.frames[2],terrain:false}]), /terrain/);
   assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, runtime: launcher.runtime } }));
   assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: undefined }));
 });

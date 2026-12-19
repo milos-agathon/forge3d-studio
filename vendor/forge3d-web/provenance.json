@@ -1,21 +1,21 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "13c3ad90b2f86b214b4d46347d954be01e35db67",
-  "tree": "da89cf3279ef72af051527be06af02be5eb8b2fc",
-  "package": "forge3d-web-13c3ad90-p2pick-studio.tgz",
+  "commit": "24c4b0c1317a5c99ba9155e110171d95c8e3c196",
+  "tree": "adbc4f78f71faf4217940d400c80c67f89a7b6f0",
+  "package": "forge3d-web-24c4b0c1-p2pick-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
     "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
     "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "6ee7efa4a95937a632130f12fd12376f2f884a61eb39ef78f0a95bb5802def64",
-  "integrity": "sha512-DQgW6Os14vqxKeYxw/7Ua214Ai3BYLQbG0aRJgZfAVkuyhBPg4N3zgVrNpcxnQo9oMmhWlKPUDURF/QubpxaYg==",
+  "sha256": "be2b4fcf7f210c1e8c72f8457550d3b2d52c62cb903ca5d5b0d6d55f198718cf",
+  "integrity": "sha512-tzufZzg9aqbfzh8FF8ytsPTgMY8FMq/6jlISUr4SW9u5ak5hh+5KGXIomkXfi8wOxgwW0V2ASVZNlcPlfTCjmg==",
   "artifacts": {
-    "dist/index.js": "abb61be0d01a7ae2a65bf15f5d1e33e92910627a9911d09da9e3e2d890f3db45",
-    "dist/forge3d_web.js": "eab2b3cfdbd20274379852d452b74fc94d0f6f22fb32493113a0d66308f2c9ee",
-    "dist/forge3d_web_bg.wasm": "8a3728f2941c108a08c614ac0df194c797e7334f0c0cd99a03f8ff071f6ef30f",
-    "types/index.d.ts": "cd0b4545f6e12e1367f14fc36deabb479458840c608617823c04af23343a7a38",
+    "dist/index.js": "dd6903d2e08fa06a731d33211bd45ad5f24e033293bacb92980bbbf236c4442c",
+    "dist/forge3d_web.js": "19e83c294b9f5330cd3e4724ab6d2fd024cbb5a911e27eb560f84238bc55a344",
+    "dist/forge3d_web_bg.wasm": "b8b8760afdbff7edba7718d440d7d09737c6b4c7388825f84ba7223b1834a8f0",
+    "types/index.d.ts": "15c5392a5b8141a9e3f874780ef3feec6938d98aa344afdb2a5310d212bf2726",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
   },
@@ -52,5 +52,5 @@
     "patchSha256": "fcf5d1487ea47e5a3cdd3773c7116b8ad4adc0d4cfcbc9b3981df0301702809d"
   },
   "patch": "p02-pick.patch",
-  "patchSha256": "55116cbd65084156eca06be6daa002916b9a108a5928d9354493583cc591bb76"
+  "patchSha256": "1601ba9771f311ef9a7a18c8437eeb158e34737d36c936bfac8c167786072be7"
 }

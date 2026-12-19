@@ -54,13 +54,21 @@ async function switchProject() {
   await press("menu.file");
   await press("file.new");
   const clickedAt = await press("new.preset.bryce");
-  const next = await wait(() => presents().find(e => e.startTime >= clickedAt && e.detail.session !== first.detail.session));
+  const label = await wait(() => document.querySelector(".viewport")?.innerText.match(/ELEVATION SOURCE[^\n]*bryce[^\n]*/i)?.[0]);
+  // Use the same two paint opportunities as the cancellation suite.
+  await new Promise(requestAnimationFrame);
+  await new Promise(requestAnimationFrame);
+  const shownMs = performance.now() - clickedAt;
+  const next = await wait(() => presents().find(e => e.startTime >= clickedAt &&
+    e.detail.session !== first.detail.session && e.detail.terrainGrids?.length));
   const frames = presents().filter(e => e.startTime <= next.startTime).map(({ startTime, detail }) =>
-    ({ startTime, session: detail.session, backend: detail.backend }));
+    ({ startTime, session: detail.session, backend: detail.backend, terrain: !!detail.terrainGrids?.length }));
   const state = await window.__TAURI_INTERNALS__.invoke("project_state");
   if (state.sessionId !== next.detail.session) throw Error("Presented the wrong replacement session");
   const worstGapMs = Math.max(...frames.slice(1).map((f, i) => f.startTime - frames[i].startTime));
-  return { clickedAt, switchAfterMs: clickedAt - first.startTime, frames, worstGapMs };
+  const retireTimeout = performance.getEntriesByName("forge3d:warmup:retire-timeout").at(-1);
+  return { clickedAt, switchAfterMs: clickedAt - first.startTime, frames, worstGapMs,
+    label, shownMs, terrainMs: next.startTime - clickedAt, runningAtTimeout: retireTimeout?.detail.running ?? 0 };
 }
 
 // Take one ordered snapshot. WebView2's toJSON omits User Timing detail,
@@ -145,7 +153,7 @@ async function runDocument(row, dir, renderer, tier, switching) {
     const pickPass = async pose => {
       // A click on a camera still decelerating can legitimately be cancelled.
       // Keep that wait outside the motion census and outside the click deadline.
-      // Do not wait for marker compilation or retry an unanswered click.
+      // Time the first click, including any wait for pick pipelines. Never retry a miss.
       const settled = await until('(() => { const last = performance.getEntriesByName("forge3d:display:present").at(-1); return last && performance.now()-last.startTime >= 450 && { revision: last.detail.revision, time: last.startTime }; })()', 10000);
       for (const t of usable) {
         const { data: png } = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });

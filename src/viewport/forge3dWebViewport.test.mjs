@@ -30,6 +30,7 @@ for (const event of ["success","retire","lose","error"]) {
     let current = true, calls = 0;
     const owner = new ViewportReadback({
       getCapabilities: () => ({ deviceState: "ready" }),
+      preparePickPipelines: () => ({ready:Promise.resolve()}),
       pickPixel(frame,x,y) {
         calls++;
         assert.equal(frame, token);
@@ -37,7 +38,7 @@ for (const event of ["success","retire","lose","error"]) {
         return job.promise;
       }
     }, null, null, null, null, { lost: loss.promise, queue: { onSubmittedWorkDone() {} } }, () => {});
-    const result = owner.pickPixel(token, [7,11], () => current);
+    const result = owner.pickPixel(() => token, [7,11], () => current);
     await flush();
     assert.ok(owner.idle);
     assert.equal(calls, 1);
@@ -51,6 +52,41 @@ for (const event of ["success","retire","lose","error"]) {
     assert.equal(owner.idle, undefined);
   });
 }
+
+test("a queued click reads the token after a helper re-presents", async () => {
+  const first = Promise.withResolvers();
+  let token = {}, calls = 0;
+  const owner = new ViewportReadback({
+    getCapabilities: () => ({ deviceState: "ready" }),
+    preparePickPipelines: () => ({ ready: Promise.resolve() }),
+    pickPixel(frame) {
+      assert.equal(frame, token);
+      if (++calls === 1) return first.promise.then(() => { token = {}; });
+      return { id: 17 };
+    },
+  });
+  const click = () => owner.pickPixel(() => token, [1,1], () => true);
+  const a = click(), b = click();
+  first.resolve();
+  await a;
+  assert.deepEqual(await b, { id: 17 });
+});
+
+test("retiring a pending pick stops waiting without a GPU read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let current = true;
+  const owner = new ViewportReadback({
+    getCapabilities: () => ({ deviceState: "ready" }),
+    preparePickPipelines: () => ({ ready: new Promise(() => {}) }),
+    pickPixel: () => assert.fail("retired owner"),
+  });
+  const click = owner.pickPixel(() => ({}), [1,1], () => current);
+  await flush();
+  current = false;
+  t.mock.timers.tick(100);
+  await assert.rejects(click, { name: "AbortError" });
+  await owner.idle;
+});
 
 function redraw(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
