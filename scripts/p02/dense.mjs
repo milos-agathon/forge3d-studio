@@ -4,6 +4,7 @@
 // Rebuild census (WebGPU only, frame tracing on): every object-batch rebuild with its causes; frustum-only must be 0.
 // Picks: at 3 camera poses, each pick target (a distinct saturated hue) is found in a compositor capture and
 // clicked at its pixel nearest the hue centroid; the session selection must be exactly that object.
+// Launcher also switches from the first dense presentation to Bryce in an isolated profile.
 // usage: node scripts/p02/dense.mjs --exe <shell> --out <dir> --scene <dense.studio3d> [--only <regex>] [--variant reload|launcher]
 import { checkDenseRenderer } from "./renderer-evidence.mjs";
 import { denseFixture } from "./dense-fixture.mjs";
@@ -30,15 +31,63 @@ for (const t of usable) {
 for (const kind of ["opaque", "alpha-blended", "transmissive"]) {
   if (!usable.some(t => t.material === kind)) throw Error("Missing pick target: " + kind);
 }
-for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["eco", "high"]) {
-  const id = `dense-${tier}-${renderer}`; if (!new RegExp(values.only).test(id)) continue;
-  const dir = join(out, id); await mkdir(join(dir, "profile"), { recursive: true });
+// Run in the document so there is no CDP polling round trip between the first
+// visible surface and File > New. The freshly opened fixture has no edits.
+async function switchProject() {
+  const deadline = performance.now() + 60000;
+  const wait = async read => {
+    while (performance.now() < deadline) {
+      const value = read();
+      if (value) return value;
+      await new Promise(requestAnimationFrame);
+    }
+    throw Error("Project switch timed out at " + read);
+  };
+  const press = async id => {
+    const button = await wait(() => document.querySelector('[data-agent-id="' + id + '"]:enabled'));
+    const time = performance.now();
+    button.click();
+    return time;
+  };
+  const presents = () => performance.getEntriesByName("forge3d:display:present", "mark");
+  const first = await wait(() => presents()[0]);
+  await press("menu.file");
+  await press("file.new");
+  const clickedAt = await press("new.preset.bryce");
+  const next = await wait(() => presents().find(e => e.startTime >= clickedAt && e.detail.session !== first.detail.session));
+  const frames = presents().filter(e => e.startTime <= next.startTime).map(({ startTime, detail }) =>
+    ({ startTime, session: detail.session, backend: detail.backend }));
+  const state = await window.__TAURI_INTERNALS__.invoke("project_state");
+  if (state.sessionId !== next.detail.session) throw Error("Presented the wrong replacement session");
+  const worstGapMs = Math.max(...frames.slice(1).map((f, i) => f.startTime - frames[i].startTime));
+  return { clickedAt, switchAfterMs: clickedAt - first.startTime, frames, worstGapMs };
+}
+
+// Take one ordered snapshot. WebView2's toJSON omits User Timing detail,
+// including the retirement count and pipeline labels.
+function deviceEvidence() {
+  const entries = performance.getEntries();
+  const lifecycle = ["forge3d:load:runtime-request", "forge3d:warmup:adopted", "forge3d:load:runtime-created"];
+  return {
+    origin: performance.timeOrigin,
+    warmup: entries.filter(e => e.name.startsWith("forge3d:warmup:")).map(e => ({ ...e.toJSON(), detail: e.detail })),
+    runtime: entries.filter(e => e.entryType === "mark" && lifecycle.includes(e.name)).map(e => e.toJSON()),
+  };
+}
+
+async function runDocument(row, dir, renderer, tier, switching) {
+  const { id } = row;
+  await mkdir(join(dir, "profile"), { recursive: true });
   const app = await launchStudio({ shell: exe, root: dirname(exe), endpoint: new URL("http://127.0.0.1:0"), dir: join(dir, "user"), webviewProfile: join(dir, "webview"), blocked: true, packaged: true, deviceScaleFactor: null, env: { FORGE3D_STUDIO_PROFILE_DIR: join(dir, "profile") } });
-  const { cdp } = app, ev = e => cdp.evaluate(e), row = { id, variant, picks: [], phases: {} }; all.push(row);
-  const warmup = () => ev('performance.getEntries().filter(e => e.name.startsWith("forge3d:warmup:")).map(e => e.toJSON())');
+  const { cdp } = app, ev = e => cdp.evaluate(e);
   const until = async (e, ms = 60000) => { for (const end = Date.now() + ms; ; await delay(20)) { const v = await ev(e); if (v) return v; if (Date.now() > end) throw Error("timeout " + e.slice(0, 160)); } };
   const mouse = (type, x, y, o = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, ...o });
   const key = (k, type, code, vk) => cdp.send("Input.dispatchKeyEvent", { type, key: k, code, windowsVirtualKeyCode: vk });
+  let origin;
+  const capture = async () => {
+    Object.assign(row, await ev(`(${deviceEvidence.toString()})()`));
+    if (origin !== undefined && origin !== row.origin) throw Error("Reload during launcher run");
+  };
   try {
     await cdp.send("Page.enable"); await until(`!!document.querySelector('[data-agent-id="menu.file"]')`);
     await ev(`localStorage.setItem("studio.performance.tier","${tier}");localStorage.setItem("studio.viewport.renderer","${renderer}")`);
@@ -57,7 +106,7 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
     if (variant === "launcher") {
       const control = name => `document.querySelector('[data-agent-id="${name}"]')`;
       await until(`!!window.__gaps && !!${control("start.command")}`);
-      const origin = await ev("performance.timeOrigin");
+      origin = await ev("performance.timeOrigin");
       await ev(`${control("start.command")}.click()`);
       await until(`document.activeElement === ${control("command-forge-input")}`);
       await cdp.send("Input.insertText", { text: `open "${scene}"` });
@@ -66,6 +115,12 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
       const status = await until(`!${control("command-forge-input")}?.readOnly && ${control("command-result")}?.dataset.status`);
       if (status !== "applied" || origin !== await ev("performance.timeOrigin")) throw Error("Launcher open failed: " + status);
       await ev(`${control("command.close")}.click()`);
+      if (switching) {
+        Object.assign(row, await ev(`(${switchProject.toString()})()`));
+        await capture();
+        console.log(id, "switch", row.switchAfterMs, "ms after first frame, worst gap", row.worstGapMs, "ms");
+        return;
+      }
       row.opened = await ev('__TAURI_INTERNALS__.invoke("project_state").then(s => s.project.scene.objects.length)');
     }
     await until(`/available|compatibility/i.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "") && !/Preparing|Loading|Starting/.test(document.querySelector("[data-viewport-backend]")?.textContent ?? "")`, 90000);
@@ -140,18 +195,32 @@ for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["ec
     row.presentation = await ev('performance.getEntriesByType("mark").filter(e => e.name.startsWith("forge3d:display:")).map(e => [e.name.slice(16),e.startTime,e.detail?.revision])');
     row.gpu = await ev(`__m`); row.gaps = await ev(`__gaps`); row.pickMarks = await ev(`performance.getEntriesByName("forge3d:display:pick").length`);
     row.compatibilityFrames = await ev('performance.getEntriesByName("forge3d:viewport:frame:compatibility").length');
-    row.warmup = await warmup();
-    checkDenseRenderer(row);
+    await capture();
     const phases = Object.values(row.phases);
     row.summary = { rebuilds: phases.reduce((s, p) => s + p.rebuilds, 0), frustumOnly: phases.reduce((s, p) => s + p.frustumOnly, 0), crossings: phases.reduce((s, p) => s + p.crossings, 0),
       over500: phases.reduce((s, p) => s + p.over500 + p.rafGapsOver500, 0), picks: `${row.picks.filter(p => p.ok).length}/${row.picks.length}` };
     console.log(id, row.opened, JSON.stringify(row.summary), JSON.stringify(row.phases));
+    checkDenseRenderer(row);
   } catch (error) { row.error = String(error.stack ?? error).slice(0, 1500); console.log(id, "ERROR", row.error.slice(0, 300)); }
   finally {
-    row.warmup ??= await warmup().catch(() => null);
-    await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1));
+    if (!row.warmup) await capture().catch(() => {});
     await app.close();
   }
+}
+
+for (const renderer of ["forge3d-web", "compatibility"]) for (const tier of ["eco", "high"]) {
+  const id = `dense-${tier}-${renderer}`; if (!new RegExp(values.only).test(id)) continue;
+  const row = { id, variant, picks: [], phases: {} };
+  all.push(row);
+  const dir = join(out, id);
+  // A project switch intentionally creates another runtime. Isolate it from
+  // the single-runtime document used for all 15 picks and motion phases.
+  if (variant === "launcher") {
+    row.projectSwitch = { id };
+    await runDocument(row.projectSwitch, join(dir, "switch"), renderer, tier, true);
+  }
+  await runDocument(row, dir, renderer, tier, false);
+  await writeFile(join(out, "dense.json"), JSON.stringify(all, null, 1));
 }
 
 if (!all.length || all.some(row => row.error || row.opened !== 41 || row.picks.length !== 3 * usable.length || row.picks.some(p => !p.ok) || row.summary.over500 || row.summary.frustumOnly || !row.phases.fly.frames)) process.exitCode = 1;

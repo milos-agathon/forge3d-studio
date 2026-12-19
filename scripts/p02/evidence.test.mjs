@@ -74,14 +74,62 @@ test("the terrain resolve exemption requires the half-float blitter", t => {
   assert.throws(() => checkFullCapture(found), /TextureBlitter/);
 });
 
+const request = "forge3d:load:runtime-request", created = "forge3d:load:runtime-created";
+const adopted = "forge3d:warmup:adopted", timeout = "forge3d:warmup:retire-timeout";
+const marks = (...names) => names.map((name, startTime) => ({ name, startTime }));
+const warmup = marks("forge3d:warmup:start", "forge3d:warmup:device", "forge3d:warmup:ready", adopted);
+const launcher = {
+  variant: "launcher", id: "dense-eco-forge3d-web", status: web, compatibilityFrames: 0,
+  warmup, runtime: marks(request, adopted, created),
+  projectSwitch: {
+    warmup, runtime: marks(request, adopted, created, request, adopted, created),
+    frames: [{ session: 1, startTime: 10 }, { session: 1, startTime: 20 }, { session: 2, startTime: 520 }]
+      .map(frame => ({ ...frame, backend: "webgpu" })),
+  },
+};
+
 test("dense requires actual adoption only for launcher WebGPU", () => {
-  const row = { variant: "launcher", id: "dense-eco-forge3d-web", status: web, compatibilityFrames: 0 };
-  const warmup = ["start", "device", "ready", "adopted"].map(name => ({ name: "forge3d:warmup:" + name }));
+  const row = launcher;
   assert.throws(() => checkDenseRenderer({ ...row, warmup: [] }));
   assert.throws(() => checkDenseRenderer({ ...row, warmup: warmup.slice(0, -1) }));
   checkDenseRenderer({ ...row, warmup });
   assert.throws(() => checkDenseRenderer({ ...row, variant: "reload", warmup }));
-  const software = { ...row, id: "dense-high-compatibility", status: compat };
+  const software = { ...row, id: "dense-high-compatibility", status: compat, runtime: [],
+    projectSwitch: { warmup: [], runtime: [], frames: row.projectSwitch.frames.map(frame => ({ ...frame, backend: "compatibility" })) } };
   checkDenseRenderer({ ...software, warmup: [] });
   assert.throws(() => checkDenseRenderer({ ...software, warmup }));
+});
+
+for (const [reason, sequence] of Object.entries({
+  "missing request": [adopted, created],
+  "missing adoption": [request, created],
+  "missing creation": [request, adopted],
+  "early adoption": [adopted, request, created],
+  "late adoption": [request, created, adopted],
+  "cold replacement": [request, adopted, created, request, created],
+  "duplicate creation": [request, adopted, created, created],
+  "retry": [request, request, adopted, created],
+  "duplicate adoption": [request, adopted, adopted, created],
+})) test("dense rejects " + reason, () => {
+  assert.throws(() => checkDenseRenderer({ ...launcher, runtime: marks(...sequence) }), /exactly one adopted/);
+});
+
+test("dense accepts adjacent marks at the same clock tick in recorded order", () => {
+  checkDenseRenderer({ ...launcher, runtime: launcher.runtime.map(entry => ({ ...entry, startTime: 10 })) });
+});
+
+test("dense rejects retirement timeouts in either document", () => {
+  assert.throws(() => checkDenseRenderer({ ...launcher, warmup: [...warmup, ...marks(timeout)] }));
+  const probe = launcher.projectSwitch;
+  assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, warmup: [...warmup, ...marks(timeout)] } }));
+});
+
+test("dense checks consecutive presentations through a real project change, including the boundary", () => {
+  const probe = launcher.projectSwitch;
+  const check = frames => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, frames } });
+  check(probe.frames);
+  assert.throws(() => check(probe.frames.slice(0, 2)));
+  assert.throws(() => check([probe.frames[0], probe.frames[2]]), /gap 510/);
+  assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, runtime: launcher.runtime } }));
+  assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: undefined }));
 });

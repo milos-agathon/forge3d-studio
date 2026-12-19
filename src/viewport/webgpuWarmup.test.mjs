@@ -410,6 +410,7 @@ test("a launcher with a previous generation still prepares a device", async () =
   assert.equal(compiled(), total);
 });
 
+const retireTimeout = "forge3d:warmup:retire-timeout";
 for (const stuck of [false, true]) {
   test("retirement lets pending compiles drain before destroy, bounded, stuck=" + stuck, async () => {
     const held = Promise.withResolvers();
@@ -421,6 +422,7 @@ for (const stuck of [false, true]) {
     const device = await warm.withPreparedDevice("low-power", runtime());
     await warm.pendingObjectPipelines(device);
     warm.keepDeviceReady(undefined);
+    performance.clearMarks(retireTimeout);
     const retired = warm.retireDevice(device, stuck ? 15 : 1000);
     try {
       await settle();
@@ -428,6 +430,9 @@ for (const stuck of [false, true]) {
       if (!stuck) held.resolve();
       await retired;
       assert.equal(live.has(device), false);
+      const marks = performance.getEntriesByName(retireTimeout);
+      assert.equal(marks.length, stuck ? 1 : 0);
+      if (stuck) assert.equal(marks[0].detail.running, 1);
     } finally { held.resolve(); }
   });
 }
@@ -459,6 +464,7 @@ for (const switchTier of [false, true]) {
 }
 
 test("a stuck compile cannot hold the next runtime for seconds", async () => {
+  performance.clearMarks(retireTimeout);
   const held = Promise.withResolvers();
   FakeDevice.prototype.createRenderPipelineAsync = async function (entry) {
     if (entry.label === "scatter-pipeline") await held.promise;
@@ -470,7 +476,13 @@ test("a stuck compile cannot hold the next runtime for seconds", async () => {
   const start = performance.now();
   try {
     await warm.retireDevice(device);
-    assert.ok(performance.now() - start < 600);
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 600);
+    const marks = performance.getEntriesByName(retireTimeout);
+    assert.equal(marks.length, 1);
+    const { waitedMs, running } = marks[0].detail;
+    assert.ok(waitedMs >= 390 && waitedMs <= elapsed);
+    assert.equal(running, 4, "queued object and pick jobs do not count");
     assert.ok(!live.has(device));
   } finally { held.resolve(); }
 });
