@@ -53,6 +53,29 @@ for (const event of ["success","retire","lose","error"]) {
   });
 }
 
+test("preparation queues behind an active read but its ready promise leaves the queue free", async () => {
+  const read = Promise.withResolvers(), pipeline = Promise.withResolvers();
+  let prepared = false;
+  const owner = new ViewportReadback({
+    getCapabilities: () => ({ deviceState: "ready" }),
+    readTerrainHeights: () => read.promise,
+    preparePickPipelines() { prepared = true; return { ready: pipeline.promise }; },
+    pickPixel: async () => ({ id: 1 }),
+  });
+  const active = owner.readTerrainHeights();
+  await flush();
+  const click = owner.pickPixel(() => ({}), [1,1], () => true);
+  await flush();
+  assert.equal(prepared, false);
+  read.resolve();
+  await active;
+  await flush();
+  assert.equal(prepared, true);
+  assert.equal(owner.idle, undefined);
+  pipeline.resolve();
+  assert.deepEqual(await click, { id: 1 });
+});
+
 test("a queued click reads the token after a helper re-presents", async () => {
   const first = Promise.withResolvers();
   let token = {}, calls = 0;
@@ -118,6 +141,7 @@ test("objects redraw and retire a waiting click before pick compilation finishes
   const pick = Promise.withResolvers();
   const h = redraw(t, pick.promise);
   const click = h.owner.pickPixel(() => assert.fail("stale token"), [1,1], () => !h.invalidations.length);
+  await flush();
   assert.equal(h.owner.idle, undefined);
   await h.ready();
   await h.yieldFrame();

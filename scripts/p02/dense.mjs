@@ -61,15 +61,20 @@ async function switchProject() {
   };
   callback = requestAnimationFrame(tick);
   const clickedAt = await press("new.preset.bryce");
-  const sessionId = await wait(async () => {
-    const state = await window.__TAURI_INTERNALS__.invoke("project_state");
-    return Number.isInteger(state?.sessionId) && state.sessionId !== first.detail.session && state.sessionId;
-  });
-  const label = await wait(() => document.querySelector(".viewport")?.innerText.match(/ELEVATION SOURCE[^\n]*bryce[^\n]*/i)?.[0]);
-  // Use the same two paint opportunities as the cancellation suite.
-  await new Promise(requestAnimationFrame);
-  await new Promise(requestAnimationFrame);
-  const shownMs = performance.now() - clickedAt;
+  const [sessionId, { label, appearedMs, shownMs }] = await Promise.all([
+    wait(async () => {
+      const state = await window.__TAURI_INTERNALS__.invoke("project_state");
+      return Number.isInteger(state?.sessionId) && state.sessionId !== first.detail.session && state.sessionId;
+    }),
+    (async () => {
+      const label = await wait(() => document.querySelector(".viewport")?.innerText.match(/ELEVATION SOURCE[^\n]*bryce[^\n]*/i)?.[0]);
+      const appearedMs = performance.now() - clickedAt;
+      // Preserve the cancellation suite's two paint opportunities independently of IPC.
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      return { label, appearedMs, shownMs: performance.now() - clickedAt };
+    })(),
+  ]);
   const next = await wait(() => presents().find(e => e.startTime >= clickedAt &&
     e.detail.session === sessionId && e.detail.terrainGrids?.length));
   cancelAnimationFrame(callback);
@@ -85,7 +90,7 @@ async function switchProject() {
   const retireTimeout = performance.getEntriesByName("forge3d:warmup:retire-timeout").at(-1);
   return { clickedAt, sessionId, animationGapsMs, worstAnimationGapMs: Math.max(...animationGapsMs),
     switchAfterMs: clickedAt - first.startTime, frames, worstGapMs,
-    label, shownMs, terrainMs: next.startTime - clickedAt, runningAtTimeout: retireTimeout?.detail.running ?? 0 };
+    label, appearedMs, shownMs, terrainMs: next.startTime - clickedAt, runningAtTimeout: retireTimeout?.detail.running ?? 0 };
 }
 
 // Take one ordered snapshot. WebView2's toJSON omits User Timing detail,

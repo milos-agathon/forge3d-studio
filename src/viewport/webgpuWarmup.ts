@@ -35,8 +35,8 @@ const deviceCompiles = new WeakMap<GPUDevice, { abort(): Promise<unknown>; runni
 const pipelinesOf = new WeakMap<GPUDevice, unknown[]>();
 // Object pipelines still compiling on a handed-over device.
 const objectCompiles = new WeakMap<GPUDevice, Promise<void>>();
-// Object and pick pipelines still compiling on a handed-over device.
-const pickCompiles = new WeakMap<GPUDevice, Promise<void>>();
+// Bounded wait for recorded terrain picks on the adopted device.
+const pickCompiles = new WeakMap<GPUDevice, () => Promise<void>>();
 /** Pipelines that only scene objects use. They can finish after the terrain is shown. */
 const objectPipeline = (entry: { label?: string }) => entry.label === "scatter-pipeline";
 const compileLimitMs = 20_000;
@@ -145,28 +145,33 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   const submitted = new Promise<boolean>(resolve => { submit = resolve; });
   const firstFrame = () => submit(true);
   const objectCount = renders.filter(({ entry, pick }) => !pick && objectPipeline(entry)).length;
-  // The object display keeps its timeout fallback. Pick jobs must wait for
-  // actual settlement to avoid duplicate work. Each click has its own deadline.
-  const timers: ReturnType<typeof setTimeout>[] = [];
-  const settle = (tasks: typeof deferred, name: "object" | "pick") => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const all = Promise.allSettled(tasks.map(task => task.result)).then(results => {
+  // Actual completion drives diagnostics. The runtime can compile its own
+  // variants if a speculative request stalls, fails or is abandoned.
+  const settle = (tasks: typeof deferred, name: "object" | "pick") =>
+    Promise.allSettled(tasks.map(task => task.result)).then(results => {
       const failed = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
       if (failed.length) console.info(`WebGPU ${name} pipeline warm-up incomplete`, failed);
     });
-    if (name === "pick") return all;
-    const late = new Promise<void>(resolve => {
+  const releases: (() => void)[] = [];
+  const bounded = (work: Promise<void>, name: string) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const limit = new Promise<void>(resolve => {
       timer = setTimeout(() => { console.info(`WebGPU ${name} pipeline warm-up timed out`); resolve(); }, deferredLimitMs);
-      timers.push(timer);
+      releases.push(() => { clearTimeout(timer); resolve(); });
     });
-    return Promise.race([all, late]).finally(() => clearTimeout(timer));
+    return Promise.race([work, limit]).finally(() => clearTimeout(timer));
   };
-  const objects = settle(deferred.slice(0, objectCount), "object");
-  const picks = submitted.then(run => {
+  const objectReady = settle(deferred.slice(0, objectCount), "object");
+  const objects = bounded(objectReady, "object");
+  const terrainReady = submitted.then(run => {
     if (!run) return;
     schedule(terrainPickQueue, terrainLanes);
-    return settle([...deferred, ...afterTerrain], "pick");
+    return settle(afterTerrain, "pick");
   });
+  // Time spent on the launcher must not consume the runtime's deadline.
+  let barrier: Promise<void> | undefined;
+  const pickBarrier = () => barrier ??= bounded(terrainReady, "pick");
+  const picks = Promise.all([terrainReady, objectReady, settle(deferred.slice(objectCount), "pick")]).then(() => {});
   // Cold P01 traces: postfx ~550 ms, terrain variants ~400 ms, expand
   // and highlight ~90 ms. Schedule by cost, preserving ties in record order.
   const priority = ({ label }: Recorded) => {
@@ -192,12 +197,12 @@ export function compilePipelines(device: GPUDevice, recorded: PipelineManifest) 
   // submitting them and drain the remaining lanes independently of deadlines.
   const abort = () => {
     submit(false);
-    timers.forEach(clearTimeout);
+    releases.forEach(release => release());
     terrainQueue.length = 0;
     for (const task of [...queue.splice(0), ...terrainPickQueue.splice(0)]) task.start(false);
     return Promise.allSettled([...deferred, ...afterTerrain].map(task => task.result));
   };
-  return { terrain, objects, picks, firstFrame, abort, running: () => running };
+  return { terrain, objects, picks, pickBarrier, firstFrame, abort, running: () => running };
 }
 
 /** Release recorded terrain picks once, after the first successful submission. */
@@ -210,9 +215,16 @@ export function pendingObjectPipelines(device: GPUDevice | undefined): Promise<v
   return device ? objectCompiles.get(device) : undefined;
 }
 
-/** Object or pick pipelines still compiling on this device, or undefined once they are all done. */
+/** Wait for recorded terrain picks only, up to the deferred limit. */
 export function pendingPickPipelines(device: GPUDevice | undefined): Promise<void> | undefined {
-  return device ? pickCompiles.get(device) : undefined;
+  if (!device) return;
+  const pending = pickCompiles.get(device);
+  if (!pending) return;
+  const barrier = pending();
+  void barrier.then(() => {
+    if (pickCompiles.get(device) === pending) pickCompiles.delete(device);
+  });
+  return barrier;
 }
 
 // A replaced entry point belongs to whoever replaced it, for example a fault
@@ -258,7 +270,7 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         lost = true;
         if (prepared?.discard === discard) prepared = undefined;
       });
-      const { terrain, objects, picks, firstFrame, abort, running } = compilePipelines(created, recorded);
+      const { terrain, objects, picks, pickBarrier, firstFrame, abort, running } = compilePipelines(created, recorded);
       abortWarmup = abort;
       deviceCompiles.set(created, { abort, running, firstFrame });
       void created.lost.then(abort);
@@ -267,11 +279,8 @@ function prepareDevice(power: GPUPowerPreference, load = loadManifest) {
         performance.mark("forge3d:warmup:objects-ready");
       });
       objectCompiles.set(created, pending);
-      const picking = picks.then(() => {
-        if (pickCompiles.get(created) === picking) pickCompiles.delete(created);
-        performance.mark("forge3d:warmup:picks-ready");
-      });
-      pickCompiles.set(created, picking);
+      void picks.then(() => performance.mark("forge3d:warmup:picks-ready"));
+      pickCompiles.set(created, pickBarrier);
       pipelinesOf.set(created, await terrain);
       performance.mark("forge3d:warmup:ready");
       if (!lost && !abandoned) return created;

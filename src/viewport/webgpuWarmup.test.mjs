@@ -91,6 +91,60 @@ test("terrain picks start despite held scatter and never gate adoption or object
   } finally { scatter.resolve(); terrainPick.resolve(); }
 });
 
+for (const stuck of ["scatter-pipeline", "pick-terrain"]) {
+  test("first terrain click with a never-settling " + stuck, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    const mark = "forge3d:warmup:picks-ready";
+    performance.clearMarks(mark);
+    FakeDevice.prototype.createRenderPipelineAsync = function (entry) {
+      if (entry.label === stuck) return new Promise(() => {});
+      return compileRender.call(this, entry);
+    };
+    warm.keepDeviceReady("low-power", load);
+    const device = await warm.withPreparedDevice("low-power", runtime());
+    assert.equal(device.from, "warm");
+    let started = false;
+    const click = warm.pendingPickPipelines(device).then(() => { started = true; });
+    warm.startTerrainPicks(device);
+    await flush();
+    if (stuck === "pick-terrain") {
+      t.mock.timers.tick(warm.deferredLimitMs - 1);
+      await flush();
+      assert.equal(started, false);
+      t.mock.timers.tick(1);
+      await flush();
+    } else assert.ok(warm.pendingObjectPipelines(device));
+    assert.equal(started, true);
+    await click;
+    assert.equal(performance.getEntriesByName(mark).length, 0);
+  });
+}
+
+test("abort releases the pick barrier before an active terrain compile drains", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  const device = new FakeDevice({ name: "warm" });
+  device.createRenderPipelineAsync = async entry => {
+    if (entry.label === "pick-terrain") {
+      started.resolve();
+      await held.promise;
+    }
+    return compileRender.call(device, entry);
+  };
+  const jobs = warm.compilePipelines(device, recorded);
+  await jobs.terrain;
+  const barrier = jobs.pickBarrier();
+  jobs.firstFrame();
+  await started.promise;
+  const drain = jobs.abort();
+  await barrier;
+  assert.ok(jobs.running() > 0);
+  held.resolve();
+  await drain;
+  assert.equal(jobs.running(), 0);
+});
+
 test("additional terrain picks queue on four lanes alongside four held objects", async () => {
   const extra = recorded.render.find(p => p.label === "pick-terrain");
   const device = new FakeDevice({ name: "warm" });

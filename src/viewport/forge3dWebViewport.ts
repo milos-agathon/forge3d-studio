@@ -350,8 +350,12 @@ export class ViewportReadback {
 
   async pickPixel(frameOf: () => object, pixel: Pixel, current: () => boolean) {
     // Compilation must leave the display free to redraw and retire this click.
-    this.checkCurrent(current);
-    const { ready } = this.#web.preparePickPipelines();
+    const { ready } = await this.track(async () => {
+      const job = this.#web.preparePickPipelines();
+      // The ownership check after the call can retire us before we await ready.
+      void job.ready.catch(() => {});
+      return job;
+    }, current);
     await waitForPreparation(ready, () => this.live && current(), performance.now() + deferredLimitMs);
     // track checks the owner before obtaining the latest helper presentation token.
     return this.track(() => this.readGpu(this.#web.pickPixel(frameOf(), pixel[0], pixel[1])), current);

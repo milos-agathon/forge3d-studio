@@ -1,21 +1,21 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "27c0a113bea897fd42e79f84726023aeab6be680",
-  "tree": "a6c74f1585104ae98ac34a1b1e68de34bfdfa3db",
-  "package": "forge3d-web-27c0a113-p2pick-studio.tgz",
+  "commit": "c45fa7d42c4447894a60946bb7b2b35705a4d3e4",
+  "tree": "1fd3414bb16eaf577a21bb69fc778e27edc46367",
+  "package": "forge3d-web-c45fa7d4-p2pick-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
     "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
     "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "1aeae084edaea3994cf9e1ae4614bd23a25ca6eaf3a18893235a4ab703b3dc86",
-  "integrity": "sha512-jJ+lfG5Kdks+HJTpeJ3C11c+hwl7eh5SKPzDLNDeJM7peWETxWrCvuEkDmpBqDPJphjal/HvYzN2mtgrGlWNrA==",
+  "sha256": "c11f331707607193880061435c5ed5ae4acbaf776256ebfd4f06abf21d625aa2",
+  "integrity": "sha512-/KEATkTB56DUT1zfmoe0LzA4Jvn73C9IrU8VrQiEH4+CDKS9yIX1zwPkRvCLOEEwO2jpJCRlakr7KQLt7lLOyQ==",
   "artifacts": {
-    "dist/index.js": "adc10f66bf8c5e5226cb8a12d742f62155d961cd1cbe1060bd10935465ec2bbf",
+    "dist/index.js": "3d6a7cfc161d957755040f694508f1a373d225209c425cde63e87effa232be62",
     "dist/forge3d_web.js": "729e92a803a6da25638cbeec55577217359c5eba013689974859750d242d18a9",
     "dist/forge3d_web_bg.wasm": "1567ca28f902c8f9eeef34a14241677186a907049ee020ed9f5f33ff6266e5f4",
-    "types/index.d.ts": "234c98b4d9635862c564c919b19d53efc1c6c49b87565b5967ebc752260214d7",
+    "types/index.d.ts": "7a9f6829ab015c90f9ff816e91c384b70d5ee67e5d95af2a4f6dc645e7656195",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
   },
@@ -52,5 +52,5 @@
     "patchSha256": "fcf5d1487ea47e5a3cdd3773c7116b8ad4adc0d4cfcbc9b3981df0301702809d"
   },
   "patch": "p02-pick.patch",
-  "patchSha256": "09db1e42612d2be4badfd0dbc0083e07a5bf113b5b02091c69b5983f1b3896b4"
+  "patchSha256": "e1c5c705868427fa127c5c3c325ad65a886460009a3dfc8f23b8c7f4bbe55094"
 }

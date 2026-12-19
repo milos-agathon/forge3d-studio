@@ -22,7 +22,7 @@
     "package:windows:offline": "node scripts/package-windows.mjs offline"
   },
   "dependencies": {
-    "@forge3d/web": "file:vendor/forge3d-web/forge3d-web-27c0a113-p2pick-studio.tgz",
+    "@forge3d/web": "file:vendor/forge3d-web/forge3d-web-c45fa7d4-p2pick-studio.tgz",
     "@tauri-apps/api": "^2.9.0",
     "@tauri-apps/plugin-dialog": "^2.4.0",
     "react": "^19.2.0",
