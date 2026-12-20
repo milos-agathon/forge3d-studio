@@ -46,6 +46,43 @@ function host(options={}) {
     }};
 }
 
+test("terrain readiness follows the terrain surface, not the visible scene entry or a placeholder frame", async () => {
+  const h = host(), f = frame();
+  f.objects = [{id:"dem", visible:true, kind:{type:"terrain"}}];
+  const placeholder = h.show(f);
+  assert.ok(placeholder.size);
+  assert.equal(placeholder.terrainId, undefined);
+  const loaded = {...f, terrains:new Map([["dem", {zScale:1, preview:{
+    resolution:2, heights:[0,0,1,1], minElevation:0, maxElevation:1, spanXz:[1,1],
+  }}]])};
+  const terrain = h.show(loaded);
+  assert.equal(terrain.terrainId, "dem");
+  const {terrainReadiness} = await import("./presentation.ts");
+  const frames = [], hostElement = {dataset:{}};
+  const signal = terrainReadiness(hostElement, callback => frames.push(callback));
+  signal.present(h.canvas, placeholder.terrainId);
+  assert.equal(frames.length, 0);
+  signal.present(h.canvas, terrain.terrainId);
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  signal.reset(); // replacement before paint, even if the same canvas and id are reused
+  signal.present(h.canvas, terrain.terrainId);
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  frames.shift()();
+  signal.present(h.canvas, terrain.terrainId); // continuous navigation must not starve readiness
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, "true");
+  signal.present(h.canvas, undefined);
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  signal.present(h.canvas, terrain.terrainId);
+  frames.shift()();
+  h.canvas.hidden = true;
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  h.editor.dispose();
+});
+
 test("same-turn display keeps the previous pick plane through putImageData and rejects an uncommitted frame", () => {
   const h=host(), a=frame("A"), b=frame("B");
   h.show(a);

@@ -31,7 +31,7 @@ import type { DrapeMipRequest } from "./drapeMip.worker";
 import { cameraTarget, modellingGridVisible, terrainRequestObject, validateTerrainPreview, viewportTerrainBackend,
   type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
-export type TerrainPresentation = { submitted: false } | { submitted: true; owner: ViewportReadback; width: number; height: number };
+export type TerrainPresentation = { submitted: false } | { submitted: true; owner: ViewportReadback; width: number; height: number; terrainId?: string };
 interface DrapeLevel { image?: TerrainMaterialImage; error?: string }
 interface DrapeSource extends ProjectScope {
   resolution: number;
@@ -1890,7 +1890,7 @@ export class ForgeTerrainViewport {
         drape: presentedTerrain && draped && { width: draped.image.width, height: draped.image.height,
           level: draped.level, settled: draped.level === level } };
       this.report(status, previewError ?? appearanceError ?? view.failedTerrains?.values().next().value);
-      return { submitted: true, owner, width, height };
+      return { submitted: true, owner, width, height, terrainId: ground?.id };
     } catch (error) {
       if (error === skippedFrame) {
         this.boxKey = undefined;

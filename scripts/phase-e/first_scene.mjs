@@ -10,7 +10,7 @@
 // visible once a patch of the canvas, captured from the compositor, shows it.
 // A trusted mouse drag then runs until the same patch changes. --presses adds
 // launches that press 0, 5 and 30 s after the app reports the terrain ready.
-import { checkRenderer } from "../p02/renderer-evidence.mjs";
+import { checkRenderer, terrainReadyInOrder } from "../p02/renderer-evidence.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -253,7 +253,7 @@ function summarize(kinds) {
     const stats = Object.fromEntries(["paintToClickMs", "pageMs", "controlsMs", "visibleMs", "interactiveMs", "responseMs", "earlyReadyMs"].map(field =>
       [field, rows.length ? { p50: rank(rows, field, .5), p95: rank(rows, field, .95), worst: rank(rows, field, 1) } : null]));
     return [kind, { attempted: result[kind].length, lateClicks: result[kind].filter(row => row.lateClick).map(row => row.name), measured: rows.length, ...stats,
-      passed: rows.length === runs && stats.controlsMs.p95 <= limits[kind].controlsMs && stats.interactiveMs.p95 <= limits[kind].sceneMs && stats.earlyReadyMs.worst === 0 }];
+      passed: rows.length === runs && stats.controlsMs.p95 <= limits[kind].controlsMs && stats.interactiveMs.p95 <= limits[kind].sceneMs && rows.every(terrainReadyInOrder) }];
   }));
 }
 for (let i = 0; i < runs; i++) {
@@ -274,7 +274,9 @@ for (let i = 0; i < runs; i++) await attempt(result.warm, `warm-${i}`, join(warm
 for (const seconds of presses) await attempt(result.presses, `press-${seconds}s`, join(warm, "webview"), join(warm, "profile"), seconds);
 
 result.summary = summarize(["cold", "warm"]);
+result.summary.readinessFailures = [...result.cold, ...result.primed, ...result.warm, ...result.presses]
+  .filter(row => !terrainReadyInOrder(row)).map(row => row.name);
 result.finishedUtc = new Date().toISOString();
 await save();
 console.log(JSON.stringify(result.summary));
-process.exitCode = result.summary.cold.passed && result.summary.warm.passed ? 0 : 1;
+process.exitCode = result.summary.cold.passed && result.summary.warm.passed && !result.summary.readinessFailures.length ? 0 : 1;

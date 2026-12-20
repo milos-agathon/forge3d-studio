@@ -56,6 +56,7 @@ interface Presentation {
 
 interface PresentedFrame {
   size?: Size;
+  terrainId?: string;
   ready: boolean;
   problem?: string;
 }
@@ -615,7 +616,8 @@ export function mountCompatibilityEditor(options: Options): CompatibilityEditor 
           } });
         }
         const warning = reduced ? "Preview reduced after a memory refusal. Retry the renderer to restore full size." : undefined;
-        return {size:bufferSize, ready:!scene.pending, problem:scene.problem ?? warning};
+        return {size:bufferSize, terrainId:surfaces.find(surface => surface.terrain)?.objectId,
+          ready:!scene.pending, problem:scene.problem ?? warning};
       } catch (error) {
         if (error instanceof LaneFailure) {
           // A stopped thread may still write to this generation. Abandon it

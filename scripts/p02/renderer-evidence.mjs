@@ -59,6 +59,14 @@ export function checkDenseRenderer(row) {
   } else assert.deepEqual(row.warmup, [], "Unexpected device warm-up");
 }
 
+// The first presentation mark is rounded to milliseconds. A blank capture
+// starting after ready is independently a failure even if a frame was submitted.
+export function terrainReadyInOrder(row) {
+  return !row.failed && Number.isFinite(row.firstPresentMs) && Number.isFinite(row.readyMs) &&
+    row.firstPresentMs <= row.readyMs + 0.5 && row.earlyReadyMs === 0 &&
+    (row.pressAfter === undefined || row.visibleAtPress === true);
+}
+
 export function checkRenderer(row, renderer) {
   assert.ok(row.status?.startsWith(`Viewport ${renderer}`), `Expected ${renderer}, got ${row.status}`);
   if (renderer === "forge3d-web") {

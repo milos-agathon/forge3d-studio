@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkDenseRenderer, checkRenderer } from "./renderer-evidence.mjs";
+import { checkDenseRenderer, checkRenderer, terrainReadyInOrder } from "./renderer-evidence.mjs";
 import { record, checkFullCapture } from "./pipeline-recording.mjs";
 
 const web = "Viewport forge3d-web · WebGPU available";
 const compat = "Viewport compatibility editor";
+test("delayed presses must not mask early readiness even when the drag succeeds", () => {
+  const press = { pressAfter: 30, readyMs: 78.146, firstPresentMs: 88, earlyReadyMs: 38.539, visibleAtPress: true };
+  assert.equal(terrainReadyInOrder(press), false);
+  assert.equal(terrainReadyInOrder({ ...press, earlyReadyMs: 0 }), false);
+  assert.equal(terrainReadyInOrder({ ...press, firstPresentMs: 70 }), false);
+  const valid = { ...press, readyMs: 200, earlyReadyMs: 0 };
+  assert.equal(terrainReadyInOrder(valid), true);
+  assert.equal(terrainReadyInOrder({ ...valid, visibleAtPress: false }), false);
+  assert.equal(terrainReadyInOrder({ ...valid, firstPresentMs: null }), false);
+});
 for (const renderer of ["compatibility", "forge3d-web"]) {
   test("dense rejects an incorrect status for " + renderer, () => {
     const row = { id: "dense-high-" + renderer, variant: "reload", warmup: [], compatibilityFrames: 0 };

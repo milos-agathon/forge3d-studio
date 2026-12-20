@@ -3,6 +3,32 @@ import { firstVisibleTerrain, sameCursorTerrain, type ViewportFrame } from "./vi
 type Size = {width: number; height: number};
 type Rect = Size & {left: number; top: number};
 
+/** A published canvas can still be waiting for its first paint. The first
+ * callback may itself precede that paint (e.g. drawing on mount). */
+export function terrainReadiness(host: HTMLElement, nextFrame = (run: () => void) => requestAnimationFrame(run)) {
+  let current: {surface: HTMLCanvasElement; id: string} | undefined;
+  function reset() {
+    if (!current) return;
+    current = undefined;
+    delete host.dataset.terrainReady;
+  }
+  function present(surface: HTMLCanvasElement | undefined, id: string | undefined) {
+    if (!surface || surface.hidden || !id) return reset();
+    if (current?.surface === surface && current.id === id) return;
+    reset();
+    const pending = current = {surface, id};
+    nextFrame(() => {
+      if (current !== pending) return;
+      nextFrame(() => {
+        if (current !== pending) return;
+        if (surface.hidden) return reset();
+        host.dataset.terrainReady = "true";
+      });
+    });
+  }
+  return {present, reset};
+}
+
 /** Opt-in User Timing events for a local performance capture. Never expose a
  * renderer, a file name or an invocation surface through the trace. */
 export function displayTrace(clock: Pick<Performance, "mark" | "clearMarks" | "getEntriesByName"> = performance) {
