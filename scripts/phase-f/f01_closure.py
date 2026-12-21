@@ -300,7 +300,7 @@ def proof_inputs():
         "vp03/desktop.mjs", "vp03/identity.mjs", "vp04/fixtures.mjs", "vp04/hover.mjs",
         "vp07-page.mjs", "vp11.mjs", "vp11-sidebar.mjs", "vp11-timing.mjs",
         "vp13/fixture.mjs", "vp14/fixture.mjs", "vp30-33/fixtures.mjs",
-        "vp30-33/page.mjs", "vp30-33/release.mjs",
+        "vp30-33/page.mjs", "vp30-33/release.mjs", "p02/renderer-evidence.mjs",
     ))
     files.extend(REPO / p for p in (
         ".github/workflows/studio-tauri.yml", "crates/studio-core/tests/performance.rs", "tests/test_phase_f_release.py",
