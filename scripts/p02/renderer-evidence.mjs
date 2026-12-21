@@ -59,11 +59,26 @@ export function checkDenseRenderer(row) {
   } else assert.deepEqual(row.warmup, [], "Unexpected device warm-up");
 }
 
-// The first presentation mark is rounded to milliseconds. A blank capture
-// starting after ready is independently a failure even if a frame was submitted.
+export function firstTerrainMark(marks, backend) {
+  return marks.find(({name, at, detail}) => name === "forge3d:viewport:frame:" + backend &&
+    Number.isFinite(at) && at >= 0 && detail === true)?.at ?? null;
+}
+
+export function recordCapture(row, phase, fromMs, terrain) {
+  (row.captures ??= []).push({phase, fromMs, terrain});
+  if (!terrain) row.lastBlankMs = fromMs;
+}
+
+export function dragAnswered(turned, change, terrain) {
+  return turned && change >= 4 && terrain;
+}
+
+// The unrounded terrain mark is distinct from the first (possibly empty) frame.
 export function terrainReadyInOrder(row) {
   return !row.failed && Number.isFinite(row.firstPresentMs) && Number.isFinite(row.readyMs) &&
+    Number.isFinite(row.firstTerrainMs) && row.firstTerrainMs >= 0 && row.firstTerrainMs <= row.readyMs &&
     row.firstPresentMs <= row.readyMs + 0.5 && row.earlyReadyMs === 0 &&
+    (row.lastBlankMs == null || row.lastBlankMs < row.readyMs) && row.visibleAtResponse === true &&
     (row.pressAfter === undefined || row.visibleAtPress === true);
 }
 

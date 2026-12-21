@@ -10,7 +10,7 @@ test("delayed presses must not mask early readiness even when the drag succeeds"
   assert.equal(terrainReadyInOrder(press), false);
   assert.equal(terrainReadyInOrder({ ...press, earlyReadyMs: 0 }), false);
   assert.equal(terrainReadyInOrder({ ...press, firstPresentMs: 70 }), false);
-  const valid = { ...press, readyMs: 200, earlyReadyMs: 0 };
+  const valid = { ...press, readyMs: 200, earlyReadyMs: 0, firstTerrainMs: 100, visibleAtResponse: true };
   assert.equal(terrainReadyInOrder(valid), true);
   assert.equal(terrainReadyInOrder({ ...valid, visibleAtPress: false }), false);
   assert.equal(terrainReadyInOrder({ ...valid, firstPresentMs: null }), false);
@@ -148,4 +148,34 @@ test("dense checks consecutive presentations through a real project change, incl
   assert.throws(() => check([probe.frames[0], {...probe.frames[2],terrain:false}]), /terrain/);
   assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: { ...probe, runtime: launcher.runtime } }));
   assert.throws(() => checkDenseRenderer({ ...launcher, projectSwitch: undefined }));
+});
+
+test("a placeholder or pre-selection terrain cannot prove readiness on either renderer", async () => {
+  const row = { firstPresentMs:60, readyMs:78, earlyReadyMs:0, visibleAtResponse:true };
+  assert.equal(terrainReadyInOrder(row), false);
+  assert.equal(terrainReadyInOrder({...row, firstTerrainMs:100}), false);
+  assert.equal(terrainReadyInOrder({...row, firstTerrainMs:-1}), false);
+  assert.equal(terrainReadyInOrder({...row, firstTerrainMs:70}), true);
+  const {firstTerrainMark} = await import("./renderer-evidence.mjs");
+  for (const backend of ["webgpu","compatibility"]) {
+    const name = "forge3d:viewport:frame:" + backend;
+    assert.equal(firstTerrainMark([{name, at:-1, detail:true}, {name, at:60, detail:false},
+      {name, at:70}, {name, at:100, detail:true}], backend), 100);
+  }
+});
+
+test("blank press, drag retries and final captures count even after a visible response", async () => {
+  const row = {firstPresentMs:60, firstTerrainMs:60, readyMs:78, earlyReadyMs:0, visibleAtResponse:false};
+  assert.equal(terrainReadyInOrder(row), false);
+  const {recordCapture, dragAnswered} = await import("./renderer-evidence.mjs");
+  assert.equal(dragAnswered(true, 20, false), false);
+  assert.equal(dragAnswered(true, 20, true), true);
+  for (const phase of ["press", "drag", "after-drag"]) {
+    const run = {...row, visibleAtResponse:true};
+    recordCapture(run, "initial", 70, false);
+    recordCapture(run, phase, 90, false);
+    recordCapture(run, "drag", 100, true);
+    assert.equal(run.lastBlankMs, 90);
+    assert.equal(terrainReadyInOrder(run), false);
+  }
 });

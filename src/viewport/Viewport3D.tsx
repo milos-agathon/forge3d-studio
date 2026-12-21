@@ -287,6 +287,15 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   });
   const remoteRung = budget.rungs[hasRemoteTerrain ? Math.max(0, TERRAIN_RUNGS.findIndex(r => r === ladderRung)) : 0];
   const containerRef = useRef<HTMLDivElement>(null);
+  const readinessRef = useRef<ReturnType<typeof terrainReadiness> | null>(null);
+  useLayoutEffect(() => {
+    if (!containerRef.current) return;
+    const readiness = readinessRef.current = terrainReadiness(containerRef.current);
+    return () => {
+      readiness.reset();
+      readinessRef.current = null;
+    };
+  }, []);
   const xGripRef = useRef<HTMLButtonElement>(null);
   const transformHandlesRef = useRef<ViewportTransform | null>(null);
   const single = project?.selection.length === 1 && scene?.objects.find(object => object.id === project.selection[0]);
@@ -475,7 +484,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     const container = containerRef.current;
     const grip = xGripRef.current;
     if (!container || !grip) return;
-    const readiness = terrainReadiness(container);
+    const readiness = readinessRef.current!;
 
     const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 2000);
     const target = orbitTarget.set(0, 0.8, 0);
@@ -563,7 +572,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
     }, (source, resolution, heights, owner) => {
       if (mounted && terrainViewport.owns(owner) && viewport.admitTerrain(source, resolution, heights, owner)) previewsChanged(version => version + 1);
     }, loadColormapStops, scheduleFrame, budgetRef.current,
-    trace && ((owner,data) => trace("dispose",owner,data)), health.lost);
+    trace && ((owner,data) => trace("dispose",owner,data)), health.lost, readiness.retire);
     retryWebGpuRef.current = () => {
       interruptPresentation();
       compatibilityError = undefined;
@@ -665,6 +674,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       compatibilityReadyRef.current = false;
       const compatibility = compatibilityRef.current;
       if (!compatibility) return;
+      readiness.retire(compatibility.canvas);
       compatibilityRef.current = null;
       compatibility.dispose();
       trace?.("dispose",compatibility,{backend:"compatibility",...compatibility.memory()});
@@ -1216,7 +1226,8 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         window.devicePixelRatio, backendOwner, revision + 1) : undefined;
       displayed = surface && size && session && mapping ? { frame: viewport.current, orientation: camera.quaternion.toArray(), owner, surface,
         preference: preferenceRef.current, revision: ++revision, size, session, mapping } : undefined;
-      readiness.present(displayed?.surface, presented?.submitted ? presented.terrainId : terrainId);
+      readiness.present(displayed?.surface, presented?.submitted ? presented.terrainId : terrainId,
+        presented?.submitted ? presented.completion : undefined);
       if (displayed && !displayed.surface.hidden) {
         health.frame(displayed.surface === terrainCanvas ? "webgpu" : "compatibility");
       }
@@ -1310,7 +1321,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
           camera.updateMatrix();
         }
         terrainViewport.draw(view(), problem);
-        if (traceFrames && size && !compatibility?.canvas.hidden) performance.mark("forge3d:viewport:frame:compatibility");
+        if (traceFrames && size && !compatibility?.canvas.hidden) performance.mark("forge3d:viewport:frame:compatibility", { detail: !!terrainId });
         recordDisplay(compatibility?.canvas, size, undefined, terrainId);
         return;
       }
@@ -1327,7 +1338,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
       // Keep the camera matrix in step with the submitted pose for input.
       if (presented?.submitted) camera.updateMatrix();
       const size = presented?.submitted ? { width: presented.width, height: presented.height } : undefined;
-      if (traceFrames && size && !terrainCanvas.hidden) performance.mark("forge3d:viewport:frame:webgpu");
+      if (traceFrames && size && !terrainCanvas.hidden) performance.mark("forge3d:viewport:frame:webgpu", { detail: !!(presented?.submitted && presented.terrainId) });
       recordDisplay(presented?.submitted ? terrainCanvas : undefined, size, presented);
     };
     const stopOrbit = () => {
@@ -2125,6 +2136,14 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
   // The renderer is a terrain pipeline: say which objects it cannot draw.
   const renderedFrame = visibleTerrain && render.frame?.source?.sessionId === state?.sessionId &&
     render.frame?.source?.terrainId === visibleTerrain.id ? render.frame : null;
+  const renderedImage = useRef<HTMLImageElement>(null);
+  useLayoutEffect(() => {
+    const readiness = readinessRef.current;
+    if (renderedMode) readiness?.reset();
+    if (renderedMode && renderedFrame?.source && renderedImage.current) {
+      return readiness?.watchRendered(renderedImage.current, renderedFrame.source.terrainId);
+    }
+  }, [renderedMode, renderedFrame]);
   const unrendered = !visibleTerrain
     ? ["everything"]
     : (scene?.objects ?? [])
@@ -2150,6 +2169,7 @@ export function Viewport3D({ preference, webGpuRetry, onBackend }: {
         <div className={`viewport-rendered ${renderedFrame ? "has-frame" : ""}`}>
           {renderedFrame && (
             <img
+              ref={renderedImage}
               src={`data:image/png;base64,${renderedFrame.png}`}
               alt="Forge3D render of the current scene"
               className={render.busy ? "is-updating" : undefined}

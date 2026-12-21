@@ -10,7 +10,7 @@
 // visible once a patch of the canvas, captured from the compositor, shows it.
 // A trusted mouse drag then runs until the same patch changes. --presses adds
 // launches that press 0, 5 and 30 s after the app reports the terrain ready.
-import { checkRenderer, terrainReadyInOrder } from "../p02/renderer-evidence.mjs";
+import { checkRenderer, dragAnswered, firstTerrainMark, recordCapture, terrainReadyInOrder } from "../p02/renderer-evidence.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -130,19 +130,38 @@ async function measure(cdp, spawned, dir, pressAfter) {
   row.steps = Object.fromEntries(Object.entries(times).map(([k, t]) => [k, t - usable.painted]));
   const box = await until(`(() => { const b = document.querySelector(".viewport")?.getBoundingClientRect(); return b && b.width > 200 ? { x: b.x, y: b.y, w: b.width, h: b.height } : null; })()`, 90_000);
   const clip = terrainClip({ x: box.x, y: box.y, width: box.w, height: box.h });
-  const patch = async () => {
+  const patch = async phase => {
     const from = now(), { data } = await cdp.send("Page.captureScreenshot", { format: "png", clip, optimizeForSpeed: true });
-    return { from, at: now(), base64: data, ...pixels(data) };
+    const view = { from, at: now(), base64: data, ...pixels(data) };
+    const terrain = showsTerrain(view, values.renderer);
+    recordCapture(row, phase, from - selected, terrain);
+    return { ...view, terrain };
   };
-  let view, lastBlank = 0;
+  // Score the same viewport patch inside full-window diagnostic captures too.
+  async function saveCapture(phase) {
+    const from = now(), { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+    await writeFile(join(dir, phase + ".png"), Buffer.from(data, "base64"));
+    const full = pixels(data);
+    const scale = full.width / await cdp.evaluate("window.innerWidth");
+    const x = Math.round(clip.x * scale), y = Math.round(clip.y * scale);
+    const width = Math.round(clip.width * scale), height = Math.round(clip.height * scale);
+    assert.ok(x >= 0 && y >= 0 && x + width <= full.width && y + height <= full.height);
+    const { channels } = full;
+    const patch = Buffer.alloc(width * height * channels);
+    for (let i = 0; i < height; i++) {
+      const start = ((y + i) * full.width + x) * channels;
+      full.data.copy(patch, i * width * channels, start, start + width * channels);
+    }
+    recordCapture(row, phase, from - selected, showsTerrain({data: patch, width, height, channels}, values.renderer));
+  }
+  let view;
   for (row.samples = 1; ; row.samples++) {
-    view = await patch();
-    if (showsTerrain(view, values.renderer)) break;
-    lastBlank = view.from;
+    view = await patch("initial");
+    if (view.terrain) break;
     // Keep what a ready viewport without terrain looked like.
     if (!row.blankAfterReady && await cdp.evaluate(`window.__ready && performance.timeOrigin + performance.now() - window.__ready > 1500`)) {
       row.blankAfterReady = { atMs: now() - selected, colours: colours(view) };
-      await writeFile(join(dir, "blank-after-ready.png"), Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+      await saveCapture("blank-after-ready");
     }
     if (now() - selected > 90_000) { await writeFile(join(dir, "blank.png"), Buffer.from(view.base64, "base64")); throw Error("No terrain became visible"); }
   }
@@ -155,8 +174,8 @@ async function measure(cdp, spawned, dir, pressAfter) {
   if (pressAfter !== undefined) {
     const ready = await until("window.__ready", 90_000);
     await delay(Math.max(0, ready + pressAfter * 1000 - now()));
-    view = await patch();
-    row.visibleAtPress = showsTerrain(view, values.renderer);
+    view = await patch("press");
+    row.visibleAtPress = view.terrain;
   }
   // Drag until the captured patch changes. Terrain that merely finishes loading
   // also changes it, so the app must first present the view for a new camera.
@@ -171,13 +190,19 @@ async function measure(cdp, spawned, dir, pressAfter) {
     await cdp.evaluate(`window.__from = ${marks("navigation")}.length`);
     await mouse("mousePressed", x, y, 1);
     for (const end = now() + 5000; now() < end && !await cdp.evaluate(shown);) { steps++; moved ??= now(); await mouse("mouseMoved", x + steps * 6 % 240, y + steps * 2 % 60, 1); }
-    const turned = await cdp.evaluate(shown), next = await patch();
+    const turned = await cdp.evaluate(shown), next = await patch("drag");
     await mouse("mouseReleased", x + steps * 6 % 240, y + steps * 2 % 60, 0);
     row.change = difference(view, next);
-    if (turned && row.change >= 4) { row.interactiveMs = next.at - selected; row.responseMs = next.at - moved; row.fromPressMs = next.at - pressed; break; }
+    if (dragAnswered(turned, row.change, next.terrain)) {
+      row.visibleAtResponse = next.terrain;
+      row.interactiveMs = next.at - selected;
+      row.responseMs = next.at - moved;
+      row.fromPressMs = next.at - pressed;
+      break;
+    }
     row.presses = (row.presses ?? 1) + 1;
     if (now() - pressed > 60_000) {
-      await writeFile(join(dir, "no-change.png"), Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+      await saveCapture("no-change");
       throw Error(`The drag never changed the view: pixel change ${row.change}, new camera shown ${turned}, steps ${steps}`);
     }
   }
@@ -188,9 +213,6 @@ async function measure(cdp, spawned, dir, pressAfter) {
     Math.round(performance.timeOrigin + e.startTime - ${selected}), Math.round(e.duration), e.detail ?? null])`);
   row.ipc = await cdp.evaluate(`performance.getEntriesByType("resource").filter(e => performance.timeOrigin + e.startTime >= ${selected})
     .map(e => [e.name.split("/").pop().slice(0, 40), Math.round(performance.timeOrigin + e.startTime - ${selected}), Math.round(e.duration)])`);
-  // A capture that began after the ready state and shows no terrain is an early
-  // ready indication. One that began before it proves nothing.
-  row.earlyReadyMs = Math.max(0, lastBlank - selected - row.readyMs);
   row.gpuDoneMs = values.renderer === "compatibility" ? null : await cdp.evaluate(`(async () => { const t = performance.now(); await window.__queue?.onSubmittedWorkDone(); return performance.now() - t; })()`);
   const offset = usable.origin - selected;
   const trace = await cdp.evaluate(`({ tasks: __tasks, frames: __frames, adapter: window.__adapterAt, device: window.__deviceAt })`);
@@ -203,12 +225,17 @@ async function measure(cdp, spawned, dir, pressAfter) {
     ? await cdp.evaluate(`(() => { const frame = ${marks("frame:compatibility")}[0];
         return frame ? Math.round(performance.timeOrigin + frame.startTime - ${selected}) : null; })()`)
     : stage("load:first-present") ?? null;
+  const backend = values.renderer === "compatibility" ? "compatibility" : "webgpu";
+  row.presentations = await cdp.evaluate(`${marks("frame:" + backend)}.filter(e => e.startTime >= window.__clicked)
+    .map(e => ({ name: e.name, at: performance.timeOrigin + e.startTime - ${selected}, detail: e.detail }))`);
+  row.firstTerrainMs = firstTerrainMark(row.presentations, backend);
   row.firstFrameGpuDoneMs = await cdp.evaluate("window.__firstFence ?? null");
   row.longestFrameMs = await cdp.evaluate("window.__longest");
   row.status = await cdp.evaluate(`document.querySelector("[data-viewport-backend]")?.textContent?.trim()`);
   row.compatibilityFrames = await cdp.evaluate(`${marks("frame:compatibility")}.length`);
   checkRenderer(row, values.renderer);
-  await writeFile(join(dir, "after-drag.png"), Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await saveCapture("after-drag");
+  row.earlyReadyMs = Math.max(0, (row.lastBlankMs ?? 0) - row.readyMs);
   return row;
 }
 

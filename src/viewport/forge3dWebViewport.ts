@@ -31,7 +31,7 @@ import type { DrapeMipRequest } from "./drapeMip.worker";
 import { cameraTarget, modellingGridVisible, terrainRequestObject, validateTerrainPreview, viewportTerrainBackend,
   type ViewportFrame, type ViewportObject, type ViewportTerrain } from "./viewportState";
 
-export type TerrainPresentation = { submitted: false } | { submitted: true; owner: ViewportReadback; width: number; height: number; terrainId?: string };
+export type TerrainPresentation = { submitted: false } | { submitted: true; owner: ViewportReadback; width: number; height: number; terrainId?: string; completion: () => Promise<void> };
 interface DrapeLevel { image?: TerrainMaterialImage; error?: string }
 interface DrapeSource extends ProjectScope {
   resolution: number;
@@ -390,7 +390,7 @@ function drawInputs({ frame, sampling, mapGridOn }: View) {
 // A new canvas can mount while the previous runtime is still retiring.
 const waitingHosts = new WeakMap<Document, Set<() => void>>();
 
-type TerrainFence = { start?: () => void; pending?: Promise<void> };
+type TerrainFence = { start?: () => Promise<void>; pending?: Promise<void> };
 
 export class ForgeTerrainViewport {
   #web?: Forge3DRuntime;
@@ -486,7 +486,8 @@ export class ForgeTerrainViewport {
     private loadColormapStops: (colormap: string) => Promise<RampStop[]>, private scheduleFrame: () => void,
     private budget: Budget = resolveBudget("auto"),
     private onReleased?: (owner: object, data: object) => void,
-    private onDeviceLost?: () => void) {}
+    private onDeviceLost?: () => void,
+    private onSurfaceHidden?: (canvas: HTMLCanvasElement) => void) {}
 
   setBudget(next: Budget) {
     if (this.budget === next) return;
@@ -527,6 +528,7 @@ export class ForgeTerrainViewport {
 
   private hide() {
     this.canvas.hidden = true;
+    this.onSurfaceHidden?.(this.canvas);
     this.submitted = undefined;
     this.uploadsCurrent = false;
     this.incompleteSurface = false;
@@ -1431,16 +1433,29 @@ export class ForgeTerrainViewport {
         gate.start = () => {
           gate.start = undefined;
           const current = () => this.firstTerrain === gate && this.owns(owner);
-          void waitForPreparation(device.queue.onSubmittedWorkDone(), current, performance.now() + deferredLimitMs, true)
+          const fence = device.queue.onSubmittedWorkDone();
+          void waitForPreparation(fence, current, performance.now() + deferredLimitMs, true)
             .catch(error => { if (current()) this.rejectPreparation(new Error("First terrain frame failed", { cause: error })); })
             .then(() => { gate.pending = undefined; resolve(); });
+          return fence;
         };
       });
     }
     return pendingObjectPipelines(device) ?? (terrain ? this.firstTerrain?.pending : undefined);
   }
 
-  private terrainSubmitted() { this.firstTerrain?.start?.(); }
+  private terrainSubmitted() { return this.firstTerrain?.start?.(); }
+
+  // Called only when arming a new presentation, never on every navigation frame.
+  private async completeTerrain(owner: ViewportReadback, fence?: Promise<void>) {
+    if (!fence) {
+      const device = this.canvas.getContext("webgpu")?.getConfiguration()?.device;
+      if (!device) throw new Error("Missing terrain device");
+      fence = device.queue.onSubmittedWorkDone();
+    }
+    await fence;
+    if (!this.owns(owner)) throw new DOMException("Retired terrain submission", "AbortError");
+  }
 
   // The terrain-only MSAA resolve uses a cached blitter too. Its completion
   // must wake the viewport independently of the much slower object shaders.
@@ -1867,7 +1882,7 @@ export class ForgeTerrainViewport {
         this.clipToCamera.copy(lens.projectionMatrixInverse);
       }
       this.acceptSelection(selection, selectionFrame);
-      if (presentedTerrain) this.terrainSubmitted();
+      const fence = presentedTerrain ? this.terrainSubmitted() : undefined;
       if (!this.runtimePresented) {
         performance.mark("forge3d:load:first-present", { detail: !!presentedTerrain });
         startTerrainPicks(this.canvas.getContext("webgpu")?.getConfiguration()?.device);
@@ -1890,7 +1905,8 @@ export class ForgeTerrainViewport {
         drape: presentedTerrain && draped && { width: draped.image.width, height: draped.image.height,
           level: draped.level, settled: draped.level === level } };
       this.report(status, previewError ?? appearanceError ?? view.failedTerrains?.values().next().value);
-      return { submitted: true, owner, width, height, terrainId: ground?.id };
+      return { submitted: true, owner, width, height, terrainId: ground?.id,
+        completion: () => this.completeTerrain(owner, fence) };
     } catch (error) {
       if (error === skippedFrame) {
         this.boxKey = undefined;

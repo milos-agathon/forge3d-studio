@@ -25,7 +25,7 @@ const { ForgeTerrainViewport, ViewportReadback } = await import("./forge3dWebVie
 hooks.deregister();
 
 for (const event of ["success","retire","lose","error"]) {
-  test("one pixel read under the submitted owner · " + event, async () => {
+  test("one pixel read under the submitted owner Â· " + event, async () => {
     const job = Promise.withResolvers(), loss = Promise.withResolvers(), token = {};
     let current = true, calls = 0;
     const owner = new ViewportReadback({
@@ -304,13 +304,16 @@ test("objects wait for the first successful terrain submission and its GPU fence
   assert.ok(pending instanceof Promise);
   h.viewport.redrawWhenObjectsReady(h.owner, pending);
   assert.equal(requests, 0, "a declined draw cannot arm a fence");
-  h.viewport.terrainSubmitted();
+  const first = h.viewport.terrainSubmitted();
+  assert.equal(first, fence.promise);
+  const completed = h.viewport.completeTerrain(h.owner, first);
   h.viewport.terrainSubmitted();
   assert.equal(requests, 1);
   assert.equal(hold(true), pending, "navigation during the first frame keeps objects held");
   await h.yieldFrame();
   assert.deepEqual(h.invalidations, []);
   fence.resolve();
+  await completed;
   await pending;
   await h.yieldFrame();
   assert.equal(hold(true), undefined);
@@ -466,3 +469,48 @@ for (const kind of ["objects", "terrain", "fence", "draw"]) {
     });
   }
 }
+
+test("Vertical scale rebind hides the ready surface synchronously and needs a fresh paint", async () => {
+  const {terrainReadiness} = await import("./presentation.ts");
+  const {viewport:v, frame} = submitted();
+  const host = {dataset:{}}, frames = [];
+  const signal = terrainReadiness(host, cb => frames.push(cb));
+  v.onSurfaceHidden = signal.retire;
+  v.scope = {};
+  const request = {objectId:"ground", zScale:1, terrainRevision:"same"};
+  const grid = {request, preview:{}};
+  v.uploaded = {terrain:grid};
+  v.submitted.terrain.upload = v.uploaded;
+  frame.objects[0].terrainRevision = "same";
+  frame.objects[0].kind.zScale = 1;
+  frame.terrains.set("ground", grid);
+  signal.present(v.canvas, "ground");
+  frames.shift()();
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, "true");
+  const rebound = {...grid, request:{...request, zScale:2}};
+  v.sync({frame:{...frame, objects:[{...frame.objects[0], kind:{type:"terrain", zScale:2}}],
+    terrains:new Map([["ground", rebound]])}});
+  assert.equal(v.canvas.hidden, true);
+  assert.equal(v.uploaded.terrain, grid);
+  assert.equal(host.dataset.terrainReady, undefined);
+  v.canvas.hidden = false;
+  signal.present(v.canvas, "ground");
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, undefined);
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, "true");
+});
+
+test("terrain-only submissions fence the configured device and reject a retired owner", async t => {
+  const {viewport, owner} = redraw(t);
+  const fence = Promise.withResolvers();
+  let requests = 0;
+  const device = {queue:{onSubmittedWorkDone() { requests++; return fence.promise; }}};
+  viewport.canvas.getContext = () => ({getConfiguration: () => ({device})});
+  const done = viewport.completeTerrain(owner);
+  assert.equal(requests, 1);
+  viewport.readback = undefined;
+  fence.resolve();
+  await assert.rejects(done, {name:"AbortError"});
+});
