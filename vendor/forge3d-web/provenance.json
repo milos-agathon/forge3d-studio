@@ -1,8 +1,9 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "commit": "c45fa7d42c4447894a60946bb7b2b35705a4d3e4",
-  "tree": "1fd3414bb16eaf577a21bb69fc778e27edc46367",
-  "package": "forge3d-web-c45fa7d4-p2pick-studio.tgz",
+  "branch": "phase2/async-pipelines",
+  "commit": "dd577fa342c209ab713e91323729994ffb51c9b6",
+  "tree": "20924f6b54b589a7341d1a4ddf24035905cc3863",
+  "package": "forge3d-web-dd577fa3-p2async-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
     "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
@@ -50,7 +51,5 @@
     "version": "29.0.3",
     "patch": "wgpu-29.0.3-async.patch",
     "patchSha256": "fcf5d1487ea47e5a3cdd3773c7116b8ad4adc0d4cfcbc9b3981df0301702809d"
-  },
-  "patch": "p02-pick.patch",
-  "patchSha256": "e1c5c705868427fa127c5c3c325ad65a886460009a3dfc8f23b8c7f4bbe55094"
+  }
 }
