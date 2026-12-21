@@ -13,7 +13,6 @@ use crate::command::Command;
 use crate::editor::{Applied, Editor, SessionState, TerrainCompatibilityReason};
 use crate::error::StudioError;
 use crate::ids::{AssetId, ObjectId};
-use crate::persist::load;
 use crate::project::{Project, TerrainSeed, UNTITLED};
 
 /// How often the desktop shell considers writing a recovery snapshot.
@@ -267,14 +266,18 @@ impl Session {
 
     pub fn prepare_recovery(entry: &RecoveryEntry, project: Project) -> Editor {
         let mut editor = Editor::new(project);
-        if let Some(source) = entry.source_path.as_deref() {
-            editor.set_path(Some(PathBuf::from(source)));
-            // A recovery snapshot can hide an original DEM. The policy belongs
-            // to the file it would otherwise overwrite.
-            if let Some(reason) = load(Path::new(source))
-                .ok()
-                .and_then(|original| TerrainCompatibilityReason::for_project(&original))
-            {
+        if let Some(source) = entry.source_path.as_deref().map(Path::new) {
+            // A path may now name a different project. Only grant in-place
+            // save against the exact file we read and validated.
+            let Ok((original, location)) = crate::persist::load_at_location(source) else {
+                return editor;
+            };
+            if original.id != editor.project().id || entry.project_id != original.id.to_string() {
+                return editor;
+            }
+            editor.published(source.into(), location);
+            // The snapshot may hide a DEM that protects the original.
+            if let Some(reason) = TerrainCompatibilityReason::for_project(&original) {
                 editor.protect_terrain_source(reason);
             }
         }
@@ -330,9 +333,12 @@ impl Session {
         path: &Path,
     ) -> Result<usize, StudioError> {
         let target = path.to_string_lossy();
+        let Some(project_id) = self.project().map(|project| project.id.to_string()) else {
+            return Ok(0);
+        };
         let mut removed = 0;
         for entry in store.list()? {
-            if entry.source_path.as_deref() == Some(target.as_ref()) {
+            if entry.project_id == project_id && entry.source_path.as_deref() == Some(&target) {
                 store.discard(&entry.id)?;
                 removed += 1;
             }
@@ -604,6 +610,41 @@ mod tests {
         );
         assert!(store.list().unwrap().is_empty());
         drop(store_dir);
+    }
+
+    #[test]
+    fn recovery_isolated_by_project_even_if_paths_are_reused_or_absent() {
+        let (dir, store) = temp_store();
+        let path = dir.path().join("reused.studio3d");
+        let mut session = Session::new();
+        let first = session.new_project(None).project;
+        let second = session.new_project(None).project;
+        for source in [None, Some(path.as_path())] {
+            store.write(source, &first).unwrap();
+            store.write(source, &second).unwrap();
+        }
+        assert_eq!(store.prune(1).unwrap(), 0);
+        session.save_project(Some(path.clone())).unwrap();
+        assert_eq!(session.prune_recovery_for(&store, &path).unwrap(), 1);
+        assert_eq!(store.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stale_recovery_cannot_save_over_a_different_project() {
+        let (dir, store) = temp_store();
+        let source = dir.path().join("reused.studio3d");
+        let mut session = Session::new();
+        let first = session.new_project(None).project;
+        let entry = store.write(Some(&source), &first).unwrap();
+        session.new_project(None);
+        session.save_project(Some(source.clone())).unwrap();
+        let before = std::fs::read(&source).unwrap();
+        session.restore_recovery(&entry, first.clone());
+        assert!(session.save_project(None).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        let copy = dir.path().join("restored.studio3d");
+        session.save_project(Some(copy.clone())).unwrap();
+        assert_eq!(crate::load(&copy).unwrap().id, first.id);
     }
 
     #[test]
