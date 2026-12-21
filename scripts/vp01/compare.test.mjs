@@ -4,8 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkBlockedCapture, compareCaptures } from "./compare.mjs";
-import { CANDIDATE_REVISION, CUBE_ID, FIELD_REVISION, TERRAIN_ID, verifyProvenance } from "./fixture.mjs";
+import { CANDIDATE_REVISION, CUBE_ID, FIELD_REVISION, TERRAIN_ID, usesVp01Inventory, verifyProvenance } from "./fixture.mjs";
 import { completedBlockedObservation, VIEWPORT_READY_TIMEOUT_MS } from "./startup.mjs";
+
+test("current Studio archive verifies the Phase 2 runtime and ported patches", async () => {
+  const provenance = await verifyProvenance();
+  assert.equal(usesVp01Inventory(provenance), false);
+  assert.equal(usesVp01Inventory(await verifyProvenance({ historical: true })), true);
+  assert.equal(provenance.branch, "phase2/async-pipelines");
+  assert.equal(provenance.patchSha256, undefined);
+  assert.equal(provenance.portedPatches["vp26-runtime.patch"], "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb");
+});
 
 async function snapshots(t) {
   const root = await mkdtemp(join(tmpdir(), "vp01-compare-"));

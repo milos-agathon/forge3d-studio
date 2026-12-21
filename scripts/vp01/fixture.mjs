@@ -42,6 +42,29 @@ export async function verifyProvenance({ historical = false } = {}) {
   }
   const provenance = await readJson(join(root, "vendor", "forge3d-web", "provenance.json"));
   const archive = await runtimeArchivePath();
+  if (provenance.branch === "phase2/async-pipelines") {
+    // The patches are in the runtime's Git history. There is no local pick patch.
+    const vendor = join(root, "vendor", "forge3d-web");
+    if (provenance.patch || provenance.patchSha256 ||
+        provenance.commit !== "dd577fa342c209ab713e91323729994ffb51c9b6" ||
+        provenance.tree !== "20924f6b54b589a7341d1a4ddf24035905cc3863" ||
+        provenance.package !== "forge3d-web-dd577fa3-p2async-studio.tgz" ||
+        archive !== join(vendor, provenance.package) ||
+        provenance.sha256 !== "c11f331707607193880061435c5ed5ae4acbaf776256ebfd4f06abf21d625aa2" ||
+        sha256(await readFile(archive)) !== provenance.sha256) {
+      throw new Error("PROVENANCE_MISMATCH: the Phase 2 runtime pin or archive differs");
+    }
+    for (const patch of ["vp13-materials.patch", "vp15-polygon-opacity.patch", "vp26-runtime.patch", "p04-vector-rows.patch"]) {
+      if (sha256(await readFile(join(vendor, patch))) !== provenance.portedPatches?.[patch]) {
+        throw new Error(`PROVENANCE_MISMATCH: ${patch} differs from the ported patch`);
+      }
+    }
+    const wgpu = "wgpu-29.0.3-async.patch";
+    if (provenance.wgpu?.patch !== wgpu || sha256(await readFile(join(vendor, wgpu))) !== provenance.wgpu.patchSha256) {
+      throw new Error("PROVENANCE_MISMATCH: the async wgpu patch differs");
+    }
+    return provenance;
+  }
   if (provenance.patch === "vp26-runtime.patch") {
     const patch = await readFile(join(root, "vendor", "forge3d-web", provenance.patch));
     if (provenance.commit !== "d0569a1559b804ae1775ae27a44487d61f7d7b30" ||
@@ -81,6 +104,12 @@ export function isPinnedProvenance(provenance) {
   return provenance?.commit === WEB_REVISION && provenance.tree === WEB_TREE &&
     (provenance.sha256 === WEB_UPSTREAM_SHA256 ||
       (provenance.sha256 === WEB_STUDIO_SHA256 && provenance.upstreamArchiveSha256 === WEB_UPSTREAM_SHA256));
+}
+
+// Only the original VP-01 build has the 247-file inventory. Later verified
+// runtimes are checked file by file against their own archive.
+export function usesVp01Inventory(provenance) {
+  return provenance.commit === WEB_REVISION && !provenance.patchSha256;
 }
 
 export function isPinnedRuntimeInventory(runtime) {

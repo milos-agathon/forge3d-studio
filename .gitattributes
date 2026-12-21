@@ -3,8 +3,11 @@ vendor/forge3d-web/vp13-materials.patch -text whitespace=-blank-at-eol
 vendor/forge3d-web/vp15-polygon-opacity.patch -text whitespace=-blank-at-eol
 vendor/forge3d-web/vp26-runtime.patch -text whitespace=-blank-at-eol
 vendor/forge3d-web/p04-vector-rows.patch -text whitespace=-blank-at-eol
+# The final line of this hashed diff is an empty context line.
+vendor/forge3d-web/wgpu-29.0.3-async.patch -text whitespace=-blank-at-eol,-blank-at-eof
 # These files are stored as CRLF in Git. Keep the standard checks
 # for trailing spaces, extra blank lines at EOF and spaces before tabs.
+contracts/renderer-contract/v1/fixtures/malformed/*.json whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 scripts/phase-e/e01_matrix.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 scripts/phase-e/e02_desktop_app.mjs whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 scripts/phase-e/e02_payloads.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

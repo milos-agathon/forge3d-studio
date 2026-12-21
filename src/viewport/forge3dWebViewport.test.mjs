@@ -53,6 +53,27 @@ for (const event of ["success","retire","lose","error"]) {
   });
 }
 
+test("one GPU read preserves folded, back-slope and out-of-range depths without probing hints", async () => {
+  // These samples previously needed marker probes at the two hints or a
+  // bisection outside the predicted [.75, .96] footprint. The target now
+  // reports the winning depth directly, even beyond that footprint.
+  const depths = [.8, .900001, .985];
+  let reads = 0;
+  const owner = new ViewportReadback({
+    getCapabilities: () => ({ deviceState: "ready" }),
+    preparePickPipelines: () => ({ ready: Promise.resolve() }),
+    async pickPixel() {
+      return { kind: "terrain", id: 1, depth: Math.fround(depths[reads++]) };
+    },
+  });
+  for (const [i, truth] of depths.entries()) {
+    const sample = await owner.pickPixel(() => ({}), [7,11], () => true);
+    assert.equal(reads, i + 1);
+    assert.equal(sample.depth, Math.fround(truth));
+    assert.ok(Math.abs(sample.depth - truth) <= .5 / 2 ** 24);
+  }
+});
+
 test("preparation queues behind an active read but its ready promise leaves the queue free", async () => {
   const read = Promise.withResolvers(), pipeline = Promise.withResolvers();
   let prepared = false;

@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
 import { until } from "./vp01/cdp.mjs";
-import { FIELD_REVISION, isPinnedRuntimeInventory, verifyProvenance } from "./vp01/fixture.mjs";
+import { FIELD_REVISION, isPinnedRuntimeInventory, usesVp01Inventory, verifyProvenance } from "./vp01/fixture.mjs";
 import { observeFieldRuntime, verifyRuntimeAssets } from "./vp01/startup.mjs";
 import { gateStudio, launchStudio } from "./vp03/desktop.mjs";
 import { nativeSourceHash, sha256 } from "./vp03/identity.mjs";
@@ -79,8 +79,9 @@ export async function desktop({ root, field, out, values, report, role, port, me
       for (const name of ["index.js", "forge3d_web.js", "forge3d_web_bg.wasm"]) {
         if (provenance.artifacts) assert.equal(assets[`/forge3d-web/${name}`], provenance.artifacts[`dist/${name}`]);
       }
-      if (provenance.patchSha256) {
+      if (!usesVp01Inventory(provenance)) {
         report[role + "Runtime"] = { archiveSha256: provenance.sha256, patchSha256: provenance.patchSha256,
+          commit: provenance.commit, portedPatches: provenance.portedPatches,
           vectorLayers: assets["/forge3d-web/vector-layers.js"], vectorGeometry: assets["/forge3d-web/vector-geometry.js"],
           browserFiles: Object.keys(assets).length,
           js: assets["/forge3d-web/index.js"], wasm: assets["/forge3d-web/forge3d_web_bg.wasm"] };

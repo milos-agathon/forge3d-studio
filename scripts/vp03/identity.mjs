@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { glob, readFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isPinnedRuntimeInventory, verifyProvenance } from "../vp01/fixture.mjs";
+import { isPinnedRuntimeInventory, usesVp01Inventory, verifyProvenance } from "../vp01/fixture.mjs";
 import { verifyRuntimeAssets } from "../vp01/startup.mjs";
 
 export const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -186,7 +186,7 @@ export async function verifyExecution(cdp, measured, reference, servedOrigin) {
   const [provenance, runtime] = await Promise.all([verifyProvenance(), verifyRuntimeAssets(servedOrigin)]);
   // verifyRuntimeAssets has compared every served byte against the same
   // archive whose checksum and source ancestry verifyProvenance admitted.
-  if (!provenance.patchSha256) assert.ok(isPinnedRuntimeInventory(runtime));
+  if (usesVp01Inventory(provenance)) assert.ok(isPinnedRuntimeInventory(runtime));
   const executedRuntime = {};
   for (const entry of observed) {
     const path = new URL(entry.url).pathname.slice(1);
