@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import defect_gate
 import f01_probes
 from phase_f_common import (BLOCKER_KINDS, DISPOSITIONS, ENGINE_ROWS, F02_CHECKS, HISTORICAL_ROWS, IDENTITY_FIELDS,
                             REPO, RoadmapRow, git_head, host_record, identity_changes, load, now, resolve_evidence,
@@ -293,7 +294,9 @@ def reconcile(register: dict[str, Any], roots: dict[str, Path], *, repo: Path = 
     blocked = sorted((r for r in results.values() if r["effective"] == "blocked"), key=lambda r: r["id"])
     engine = {row_id: results[row_id]["effective"] for row_id in sorted(ENGINE_ROWS) if row_id in results}
     remaining_f02 = {r["id"]: r.get("deferred", []) for r in results.values() if r["effective"] == "deferred-f02"}
+    defects = defect_gate.review(roots.get("defects"), current, register.get("defectReview"))
     exceptions = {
+        "defects": defects,
         "blocked": [{"id": r["id"], "title": r["title"], "blockers": r["blockers"]} for r in blocked],
         "byKind": {kind: sorted(r["id"] for r in blocked if any(b["kind"] == kind for b in r["blockers"]))
                    for kind in BLOCKER_KINDS},
@@ -311,7 +314,7 @@ def reconcile(register: dict[str, Any], roots: dict[str, Path], *, repo: Path = 
     matrix = [{key: r[key] for key in ("id", "kind", "title", "owner", "scope", "roadmapStatus", "declared",
                                        "effective")} for r in sorted(results.values(), key=lambda r: order(r, rows))]
     engine_converged = bool(engine) and all(state == "satisfied" for state in engine.values())
-    promotable = candidate["passed"] and not blocked
+    promotable = candidate["passed"] and not blocked and defects["passed"]
     return {
         "generatedUtc": now(), "repoHead": git_head(repo), "host": host_record(),
         "candidate": candidate, "evidenceCandidates": candidates, "rows": results, "matrix": matrix,
@@ -319,7 +322,7 @@ def reconcile(register: dict[str, Any], roots: dict[str, Path], *, repo: Path = 
         "verdicts": {
             "engineConvergence": {"passed": engine_converged, "rows": engine},
             "studioRelease": {"promotableToF02": promotable, "blockedRows": [r["id"] for r in blocked],
-                              "remainingF02Checks": remaining_f02},
+                              "defectsVerified": defects["passed"], "remainingF02Checks": remaining_f02},
         },
     }
 
@@ -354,6 +357,15 @@ def markdown(ledger: dict[str, Any]) -> str:
         cell = "<br>".join(note.replace("|", "\\|") for note in dict.fromkeys(notes))
         lines.append(f"| {item['id']} | {item['title']} | {item['roadmapStatus'] or 'task'} | {item['declared']} "
                      f"| **{item['effective']}** | {cell} |")
+    defects = ledger["exceptions"]["defects"]
+    lines += ["", "## P20 defect review", "",
+              "| Severity | " + " | ".join(defect_gate.STATES) + " |", "|---|---|---|---|---|---|"]
+    for severity, counts in defects["counts"].items():
+        lines.append("| " + severity + " | " + " | ".join(map(str, counts.values())) + " |")
+    lines += ["", f"Verified {defects['originalsVerified']}/{defects['registered']} original traces, "
+              f"{defects['covered']}/{defects['fixedSevere']} mandatory regression sets and "
+              f"{defects['accepted']}/{defects['deferred']} named deferrals.", ""]
+    lines += [f"- {detail}" for detail in defects["problems"]]
     candidate = ledger["exceptions"]["candidate"]
     if candidate:
         lines += ["", "## Candidate checks that did not pass", ""]

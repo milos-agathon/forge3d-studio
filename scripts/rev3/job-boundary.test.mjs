@@ -38,19 +38,23 @@ const hooks=ts.transpileModule(
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 test("reloading a closed project preserves its session guard before offering recovery",async()=>{
   const body=span("const [shellInfo, [generation, snapshot], entries]", "} catch (cause)");
-  const load=new Function("bridge","snapshots","setRecovery","setInfo","cancelled",
+  const load=new Function("bridge","snapshots","setRecovery","setInfo","cancelled","restoredSession",
     "return (async()=>{"+body+"})();");
   const published=[];
   const snapshots=new SessionSnapshots(reply=>published.push(reply));
-  const guards=[];
+  const guards=[],restoredSession={current:11};
   const bridge={info:async()=>({}),listRecovery:async()=>["snapshot"],initialSession:async()=>[12,null]};
-  await load(bridge,snapshots,()=>guards.push(snapshots.generation),()=>{},false);
+  await load(bridge,snapshots,()=>guards.push(snapshots.generation),()=>{},false,restoredSession);
+  assert.equal(restoredSession.current,undefined);
   assert.deepEqual(guards,[12]);
   assert.deepEqual(published,[null]);
   assert.equal(snapshots.replace({sessionId:11}),false);
   assert.ok(snapshots.replace({sessionId:13,project:{}}));
-  await load(bridge,snapshots,()=>guards.push(snapshots.generation),()=>{},false);
+  await load(bridge,snapshots,()=>guards.push(snapshots.generation),()=>{},false,restoredSession);
   assert.deepEqual(guards,[12,13]);
+  bridge.initialSession=async()=>[14,{sessionId:14,project:{}}];
+  await load(bridge,new SessionSnapshots(()=>{}),()=>{},()=>{},false,restoredSession);
+  assert.equal(restoredSession.current,14);
 });
 
 test("manual hibernate reports a busy barrier and cannot retire a reserved or active worker",async()=>{
@@ -188,3 +192,39 @@ test("dispatches use the frozen pose and sequence, release all jobs on completio
   assert.equal(f.jobSpecs.current.size,0);
   assert.equal(f.queueBusy.current,false);
 });
+
+for(const dirty of [true,false]){
+  test("transition keeps drawing until "+(dirty?"the discard prompt":"busy"),async()=>{
+    const body=ts.transpileModule(span("const transition =","const transitionError ="),{
+      compilerOptions:{target:ts.ScriptTarget.ES2022},
+    }).outputText;
+    const snapshots=new SessionSnapshots(()=>{});
+    snapshots.initialize({sessionId:12,projectSequence:1,dirty,project:{name:"old"}});
+    const edit=Promise.withResolvers(),opening=Promise.withResolvers();
+    snapshots.orderHistory(12,()=>edit.promise);
+    let prompt,busy=false;
+    const held=()=>snapshots.deferFrame(12,()=>{});
+    const deps={
+      snapshots,useCallback:fn=>fn,setPrompt:p=>{prompt=p;},
+      setBusy:b=>{busy=b;},bridge:{openProject:()=>opening.promise},
+      replaceProject:reply=>snapshots.replace(reply),refreshRecovery:async()=>{},terrainResolution:96,
+    };
+    const transition=new Function(...Object.keys(deps),body+"\nreturn transition;")(...Object.values(deps));
+    const pending=transition("open","next.studio3d");
+    await assert.rejects(transition("close"),/already pending/);
+    assert.equal(held(),false);
+    assert.ok(!busy&&!prompt);
+    edit.resolve();
+    await tick();
+    if(dirty){
+      assert.ok(prompt&&!busy&&held());
+      prompt.respond("discard");
+      await tick();
+    }
+    assert.ok(busy&&held());
+    opening.resolve({sessionId:13,project:{}});
+    await pending;
+    assert.ok(!busy&&held());
+    assert.equal(snapshots.deferFrame(13,()=>{}),false);
+  });
+}

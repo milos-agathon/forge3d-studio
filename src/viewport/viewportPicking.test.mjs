@@ -6,7 +6,7 @@ import * as forge from "@forge3d/web";
 import { Color } from "three";
 import { buildObjects, updateFaces } from "./viewportObjects.ts";
 import { framebufferProjection, terrainInput } from "./forge3dWebMapping.ts";
-import { strokeNearPixel, canvasPixel, measurePixelDepth, surfacePositionAtDepth, pickSurfaces, terrainOccludes, terrainRayMetres } from "./viewportPicking.ts";
+import { strokeNearPixel, canvasPixel, surfacePositionAtDepth, pickSurfaces, terrainOccludes, terrainRayMetres } from "./viewportPicking.ts";
 import { ViewportModel } from "./viewportState.ts";
 import { readFileSync } from "node:fs";
 
@@ -287,24 +287,6 @@ test("a foreground ridge missed by the centre ray still competes with a cube ahe
   assert.ok(result.terrain.distance > result.mesh.distance);
   assert.ok(result.terrainDepths.hints.length >= 2);
   assert.ok(result.terrainDepths.minimum < result.terrainDepths.maximum);
-});
-
-test("depth measurement verifies the folded and back-slope hints, with a bounded fallback outside both", async () => {
-  const steps = 2 ** 24;
-  const depths = {minimum: .75, maximum: .96, hints:[.8, .900001, .900001]};
-  async function sample(truth) {
-    const probes = [];
-    const measured = await measurePixelDepth(depths, async depth => {
-      assert.ok(!probes.includes(depth));
-      probes.push(depth);
-      return depth < truth;
-    });
-    assert.ok(Math.abs(measured - truth) <= .5 / steps);
-    return probes.length;
-  }
-  assert.ok(await sample(.8) <= 4);
-  assert.ok(await sample(.900001) <= 4);
-  assert.ok(await sample(.985) <= 29);
 });
 
 test("both admitted triangles use the NE/SW diagonal and the packed elevation datum", () => {

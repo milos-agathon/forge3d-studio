@@ -29,3 +29,10 @@ export const DATASET_KINDS: Record<DatasetKind, string> = {
   vector: "Vector layer",
   overlay: "Raster overlay",
 };
+
+// Listing the registry can start a native engine probe that an Eco starter
+// must wait for. Let the local choices paint before committing to that work.
+export function scheduleGallery(load: () => void, frame = requestAnimationFrame, cancel = cancelAnimationFrame) {
+  let pending = frame(() => { pending = frame(load); });
+  return () => cancel(pending);
+}

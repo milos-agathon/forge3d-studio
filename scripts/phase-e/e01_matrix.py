@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from e01_inventory import (
     compare_recorded_inventory,
     diff_test_inventory,
     load_recorded_inventory,
+    log_disclosures,
+    node_execution,
     npm_inventory,
     parse_junit_xml,
     rust_inventory,
@@ -28,6 +31,12 @@ from e01_inventory import (
 )
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts/phase-a"))
+try:
+    from integrated_freeze import archive_locks, studio_inputs
+finally:
+    sys.path.pop(0)
+
 MAIN_REPO = REPO.parents[1] if REPO.parent.name == ".worktrees" else REPO
 MAIN_REPO = Path(os.environ.get("FORGE3D_STUDIO_QUALIFICATION_ROOT", MAIN_REPO)).resolve()
 REV3_EVIDENCE = (
@@ -135,6 +144,8 @@ def run_cmd(
         "elapsedMs": elapsed_ms,
         "passed": proc.returncode == 0,
         "log": str(log_path) if log_path else None,
+        "logSha256": sha256_file(log_path) if log_path else None,
+        **log_disclosures(combined),
         "stdoutTail": proc.stdout[-1200:],
         "stderrTail": proc.stderr[-800:],
     }
@@ -161,7 +172,136 @@ def collect_machine_manifest(repo: Path) -> dict[str, Any]:
     }
 
 
-def shell_suite(cargo, env, lane_dir, baseline):
+def _boundary_receipts(row, validate, directory, wheel, requests, artifacts):
+    """Verify active and queued receipts against the native operation and the A04 contract."""
+    kind, action, point = row["kind"], row["action"], row["boundary"]
+    root = directory / "D04" / row["case"]
+    counts = {"still": 3, "keyed-frame": 2, "preview": 0}
+
+    def retain(path):
+        if not path.is_file() or path.stat().st_size == 0 or not path.resolve().is_relative_to(directory.resolve()):
+            raise ValueError("Invalid boundary artifact")
+        digest = sha256_file(path)
+        artifacts[path.relative_to(directory).as_posix()] = digest
+        return digest
+
+    if retain(root / "saved.f3d") != row["savedSha256"]:
+        raise ValueError("Saved project changed")
+
+    def outputs(name, published, expected):
+        folder = root / name
+        files = list(folder.iterdir()) if folder.is_dir() else []
+        if len(files) != expected or sorted(map(str, files)) != sorted(published):
+            raise ValueError("Published files differ from disk")
+        for path in files:
+            retain(path)
+
+    changed = action in ("mode", "replacement")
+    status, code = "ok", None
+    if action == "cancel":
+        status = "partial" if point == "publication" and kind != "preview" else "cancelled"
+        code = "cancelled"
+    elif action == "crash" and point == "accepted":
+        status, code = "failed", "renderer_crashed"
+    elif changed and point != "publication":
+        status, code = "stale", "stale_session_or_engine"
+
+    def valid(job, expected_kind, expected_status):
+        if job["requestId"] in requests:
+            raise ValueError("Repeated request ID")
+        requests.add(job["requestId"])
+        engine = job["engineIdentity"]
+        return (job["messageType"] == "job_receipt" and job["kind"] == expected_kind
+                and job["sessionId"] == row["session"] and job["status"] == expected_status
+                and engine["wheelSha256"] == wheel["wheelSha256"]
+                and engine["nativeExtensionSha256"] == wheel["nativePydSha256"]
+                and engine["adapterProfile"] == EXPECTED_PROFILES[directory.name]
+                and validate(job)["valid"])
+
+    receipt, failure, files = row["receipt"], row["failure"], row["published"]
+    outputs("exports", files, counts[kind] if status == "ok" else int(status == "partial"))
+    if code and kind == "preview":
+        # A failed in-memory preview returns a typed error string, with no files or receipt.
+        if receipt is not None or files != [] or not failure.startswith(code + ":"):
+            raise ValueError("Invalid preview failure")
+    else:
+        if not valid(receipt, kind, status) or sorted(files) != sorted(receipt["publishedFiles"]):
+            raise ValueError("Invalid active receipt")
+        if code:
+            if (failure["code"] != code or receipt["error"]["code"] != code or failure["status"] != status
+                    or failure["receipt"] != receipt or sorted(failure["outputFiles"]) != sorted(files)):
+                raise ValueError("Failure differs from receipt")
+        elif failure is not None:
+            raise ValueError("Unexpected job failure")
+    pending = row["queued"]
+    if len(pending) != 2 or {job["kind"] for job in pending} != {"still", "keyed-frame", "preview"} - {kind}:
+        raise ValueError("Missing or repeated queued job")
+    for job in pending:
+        outputs(job["kind"], [] if changed else job["publishedFiles"], 0 if changed else counts[job["kind"]])
+        if changed:
+            if job != {"kind": job["kind"], "discarded": "project changed"}:
+                raise ValueError("Job survived a project change")
+        elif not valid(job, job["kind"], "ok"):
+            raise ValueError("Invalid queued receipt")
+    return int(receipt is not None) + (0 if changed else len(pending))
+
+
+def boundary_inventory(directory, wheel):
+    reader = REPO / "contracts/renderer-contract/v1/python_validator.py"
+    validate = runpy.run_path(str(reader))["validate_document"]
+    receipts = 0
+    requests, artifacts = set(), {}
+    paths = {path.name: path for path in (directory / "D04").glob("boundaries-*.json")}
+    pairs = {f"boundaries-{kind}-{boundary}.json": (kind, boundary)
+             for kind in ("preview", "still", "keyed-frame")
+             for boundary in ("admission", "accepted", "publication")}
+    actions = {"expiry", "manual", "tier", "mode", "cancel", "replacement", "crash"}
+    counts = {}
+    valid = set(paths) == set(pairs)
+    for name in paths.keys() & pairs.keys():
+        kind, boundary = pairs[name]
+        try:
+            rows = json.loads(paths[name].read_text(encoding="utf-8"))
+            counts[name] = len(rows)
+            if not (len(rows) == len(actions) and {row["action"] for row in rows} == actions
+                    and all(row["kind"] == kind and row["boundary"] == boundary
+                            and row["case"] == f"{kind}-{boundary}-{row['action']}" for row in rows)):
+                raise ValueError("Missing or repeated boundary case")
+            receipts += sum(_boundary_receipts(row, validate, directory, wheel, requests, artifacts) for row in rows)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            valid = False
+    # 63 active cases minus 8 failed previews, plus 90 surviving queued jobs.
+    return {"passed": valid and receipts == 145 and len(artifacts) == 63 + 217,
+            "counts": counts, "receipts": receipts, "artifacts": artifacts,
+            "hashes": {key: sha256_file(p) for key, p in paths.items()}}
+
+
+def public_inventory(directory, wheel):
+    path = directory / "public-exports.json"
+    if not path.is_file():
+        return {"passed": False}
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+        engine, refused, stills = body["engine"], body["refusals"], body["stills"]
+        codes = {"depth": "aov_unavailable", "plate": "plate_depth_unavailable"}
+        valid = (engine["adapterProfile"] == EXPECTED_PROFILES["public-1.53.1"]
+                 and engine["wheelSha256"] == wheel["wheelSha256"]
+                 and engine["nativeExtensionSha256"] == wheel["nativePydSha256"]
+                 and set(refused) == {"denoise", "depth", "hdri", "ibl_off", "mesh", "plate"}
+                 and all(item["code"] == codes.get(name, "capability_unsupported") and item["outputFiles"] == []
+                         and item["missingCapabilities"] for name, item in refused.items())
+                 and set(stills) == {"swiss", "bryce"})
+        for scene in ("swiss", "bryce"):
+            record = stills[scene]
+            valid &= (record["dimensions"] == [320, 240] and record["collision"].startswith("Output already exists")
+                      and all(sha256_file(directory / "exports" / f"{scene}.{extension}") == record[key]
+                              for extension, key in [("png", "pngSha256"), ("json", "sidecarSha256")]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        valid = False
+    return {"passed": valid, "sha256": sha256_file(path)}
+
+
+def shell_suite(cargo, env, lane_dir, baseline, wheel):
     command = [cargo, "test", "-p", "forge3d-studio-shell", "--locked", "--lib", "--"]
     collected = run_cmd(command + ["--list"], env=env, log_path=lane_dir / "rust-shell-inventory.log", timeout=2400)
     # The serial boundary cases each exercise several successful and faulted renders.
@@ -172,20 +312,21 @@ def shell_suite(cargo, env, lane_dir, baseline):
     diff = compare_recorded_inventory(baseline, "studioShell", registered)
     gpu_checks = [test for test in registered if test.startswith("commands::phase_d::live_")]
     pixel = execution["statuses"].get(PIXEL_TEST) == "ok"
-    traces = list((lane_dir / "D04").glob("boundaries-*.json"))
-    trace_checks = {p.name: len(json.loads(p.read_text(encoding="utf-8"))) for p in traces}
+    traces = boundary_inventory(lane_dir, wheel)
     passed = (
         collected["passed"] and run["passed"] and diff["passed"] and pixel
         and len(gpu_checks) == 10 and execution["executed"] == len(registered)
         and not any(execution[key] for key in ("failed", "ignored", "filtered"))
-        and set(execution["statuses"]) == set(registered)
-        and len(trace_checks) == 9 and all(n == 7 for n in trace_checks.values())
+        and sorted(execution["collectedIds"]) == sorted(registered)
+        and all(value == "ok" for value in execution["statuses"].values())
+        and traces["passed"]
     )
     return {**run, **execution, "registeredIds": registered, "inventoryDiff": diff,
-            "pixelCheckPassed": pixel, "boundaryTraceCounts": trace_checks, "passed": passed}
+            "collection": collected, "pixelCheckPassed": pixel, "boundaryTraceCounts": traces["counts"],
+            "boundaries": traces, "passed": passed}
 
 
-def upstream_suites(out_dir, baseline):
+def source_preflight(out_dir):
     out_dir.mkdir(parents=True, exist_ok=True)
     source = Path(os.environ.get("FORGE3D_STUDIO_C07_TEST_SOURCE", FORGE3D_PHASE_C_REPO)).resolve()
     revision = run_cmd(["git", "rev-parse", "HEAD"], cwd=source, log_path=out_dir / "test-source.log")
@@ -211,8 +352,14 @@ def upstream_suites(out_dir, baseline):
                       and status["passed"] and set(changed) <= allowed_fixture_status
                       and set(fixtures) == set(C07_LFS_FIXTURES)}
     (out_dir / "test-source.json").write_text(json.dumps(source_receipt, indent=2) + "\n", encoding="utf-8")
+    return source_receipt
+
+
+def upstream_suites(out_dir, baseline):
+    source_receipt = source_preflight(out_dir)
     if not source_receipt["passed"]:
         return {"recordedSource": source_receipt}
+    source = Path(source_receipt["path"])
     env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
                FORGE3D_NO_BOOTSTRAP="1", FORGE3D_TEST_INSTALLED_WHEEL="1",
                WGPU_BACKEND="vulkan", WGPU_BACKENDS="vulkan", FORGE3D_TESSELLA_REQUIRED_GPU="1",
@@ -275,13 +422,15 @@ def upstream_suites(out_dir, baseline):
         execution = parse_junit_xml(xml) if xml.is_file() else {"collectedIds": [], "skippedIds": {}}
         extra_ids = specialized_execution.get("collectedIds", []) + timed.get("collectedIds", []) if separate else []
         executed_ids = execution["collectedIds"] + extra_ids
+        # The 10,000-mutation case has its own process below. Require its
+        # actual ID and receipt before finalizing the aggregate inventory.
         diff = compare_recorded_inventory(baseline, key, executed_ids)
         allowed = baseline.get("recordedSkips", {}).get(key, {})
         unknown_skips = {name: reason for name, reason in execution["skippedIds"].items()
                          if allowed.get(name) != reason}
         results[key] = {**run, "junit": execution, "inventoryDiff": diff, "unexplainedSkips": unknown_skips,
                         "separatelyExecuted": extra_ids,
-                        "passed": identity["passed"] and run["passed"] and diff["passed"] and not unknown_skips
+                        "passed": identity["passed"] and run["passed"] and (separate or diff["passed"]) and not unknown_skips
                         and (not separate or (specialized["passed"] and scene["passed"]))
                         and execution.get("failed") == 0 and execution.get("errors") == 0}
 
@@ -299,6 +448,12 @@ def upstream_suites(out_dir, baseline):
     results["nativeMutationStress"] = {**mutation, "junit": mutation_test, "receipt": str(mutation_receipt),
         "passed": mutation["passed"] and mutation_test.get("passed") == 1
         and mutation_test.get("collectedIds") == [NATIVE_MUTATION_STRESS_TEST] and receipt.get("mutations") == 10_000}
+    regression = results["upstreamRegression"]
+    regression["separatelyExecuted"].extend(mutation_test.get("collectedIds", []))
+    all_ids = regression["junit"]["collectedIds"] + regression["separatelyExecuted"]
+    regression["inventoryDiff"] = compare_recorded_inventory(baseline, "upstreamRegression", all_ids)
+    regression["passed"] = (regression["passed"] and regression["inventoryDiff"]["passed"]
+                            and results["nativeMutationStress"]["passed"])
     return results
 
 
@@ -307,6 +462,13 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"[E01] Writing compatibility matrix evidence to {out_dir}", flush=True)
 
+    # Freeze package inputs, full test sources and actual LFS objects before
+    # compiling. Refuse to overwrite any earlier evidence on a retry.
+    if any(out_dir.iterdir()):
+        raise FileExistsError(f"Choose an empty E01 evidence directory: {out_dir}")
+    before = studio_inputs(REPO)
+    archive_locks(REPO, out_dir, before)
+    (out_dir / "inputs-before.json").write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
     baseline = load_recorded_inventory()
     machine_manifest = collect_machine_manifest(REPO)
     (out_dir / "machine-manifest.json").write_text(json.dumps(machine_manifest, indent=2) + "\n", encoding="utf-8")
@@ -317,15 +479,17 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
     extracted: dict[str, Path] = {}
     try:
         for name, (whl, expected_sha) in EXPECTED_WHEELS.items():
-            assert whl.is_file(), f"Missing wheel for {name}: {whl}"
+            if not whl.is_file():
+                raise FileNotFoundError(f"Missing wheel for {name}: {whl}")
             actual_sha = sha256_file(whl)
-            assert actual_sha == expected_sha, f"Wheel SHA mismatch for {name}: {actual_sha} != {expected_sha}"
+            if actual_sha != expected_sha:
+                raise ValueError(f"Wheel SHA mismatch for {name}: {actual_sha} != {expected_sha}")
             dest = extract_wheel(whl, lanes_root / name)
             extracted[name] = dest
             pyd = dest / "forge3d" / "_forge3d.pyd"
             pyd_sha = sha256_file(pyd) if pyd.is_file() else None
-            if name == "c07-candidate":
-                assert pyd_sha == C07_NATIVE_SHA256
+            if not pyd_sha or (name == "c07-candidate" and pyd_sha != C07_NATIVE_SHA256):
+                raise ValueError(f"Missing or mismatched native module for {name}")
             wheel_manifest[name] = {
                 "wheelPath": str(whl),
                 "wheelSha256": actual_sha,
@@ -334,7 +498,8 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
             }
         (out_dir / "wheel-manifest.json").write_text(json.dumps(wheel_manifest, indent=2) + "\n", encoding="utf-8")
 
-        assert OIDN_VENV_PY.is_file(), f"Missing qualification interpreter {OIDN_VENV_PY}"
+        if not OIDN_VENV_PY.is_file():
+            raise FileNotFoundError(f"Missing qualification interpreter {OIDN_VENV_PY}")
         oidn_py = str(OIDN_VENV_PY)
         base_env = dict(os.environ)
         base_env["CARGO_TARGET_DIR"] = str(REPO / "target")
@@ -361,7 +526,7 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
 
         gate_commands = [
             ("cargo-fmt", [cargo_exe, "fmt", "--check"]),
-            ("cargo-clippy", [cargo_exe, "clippy", "--all-targets", "--", "-D", "warnings"]),
+            ("cargo-clippy", [cargo_exe, "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]),
             ("studio-core", [cargo_exe, "test", "-p", "studio-core", "--locked", "--", "--include-ignored", "--test-threads=1"]),
             ("npm-check", [npm_exe, "run", "check"]),
             ("npm-test", [npm_exe, "test"]),
@@ -481,7 +646,7 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
             lane_env.update(STUDIO_D_RUN=str(lane_dir), STUDIO_D_PROFILE=str(profile_dir),
                             STUDIO_D_EXPECTED_PROFILE=EXPECTED_PROFILES[lane_name],
                             FORGE3D_STUDIO_SCRATCH_DIR=str(lane_dir / "scratch"))
-            rust = shell_suite(cargo_exe, lane_env, lane_dir, baseline)
+            rust = shell_suite(cargo_exe, lane_env, lane_dir, baseline, wheel_manifest[lane_name])
             results["supportedTargets"][lane_name] = {
                 "identity": id_res,
                 "focused7": {**focused_res, "junit": focused_summary, "passed": focused_ok},
@@ -504,14 +669,18 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
         public = run_cmd([cargo_exe, "test", "-p", "forge3d-studio-shell", "--locked", "--lib",
                           LIVE_PROFILE_TEST, "--", "--exact", "--ignored"], env=public_env,
                          log_path=pub_dir / "shell-admission.log")
+        exports = public_inventory(pub_dir, wheel_manifest[public_key])
         results["historicalNegativeControls"][public_key] = {
-            **public, "countedInPositiveTargets": False,
-            "passed": public["passed"] and (pub_dir / "public-exports.json").is_file(),
+            **public, "countedInPositiveTargets": False, "exports": exports,
+            "passed": public["passed"] and exports["passed"],
         }
         old = "public-1.49.0"
         old_dir = out_dir / "negative-controls" / old
         build = run_cmd([cargo_exe, "build", "-p", "forge3d-studio-shell", "--locked"], env=base_env,
                         log_path=old_dir / "build.log")
+        tested_shell = REPO / "target/debug/forge3d-studio-shell.exe"
+        results["testedShellSha256"] = sha256_file(tested_shell) if build["passed"] and tested_shell.is_file() else None
+        results["shellBuild"] = build
         old_env = dict(base_env, FORGE3D_STUDIO_PYTHON=oidn_py, PYTHONPATH=str(extracted[old]))
         check = run_cmd([str(REPO / "target/debug/forge3d-studio-shell.exe"), "--engine-check", "--json",
                          "--verify-wheel", str(EXPECTED_WHEELS[old][0])], cwd=old_dir, env=old_env,
@@ -540,10 +709,26 @@ def run_e01(out_dir: Path, *, studio_only: bool = False) -> dict[str, Any]:
             actual = rust_inventory(log)["collectedIds"] if suite == "studioCore" else npm_inventory(log)
             entry["inventoryDiff"] = compare_recorded_inventory(baseline, suite, actual)
             entry["passed"] = entry["passed"] and entry["inventoryDiff"]["passed"]
+            if suite == "studioCore":
+                execution = rust_inventory(log)
+                entry["execution"] = execution
+                entry["passed"] = (entry["passed"] and execution["executed"] == len(actual)
+                                   and not any(execution[k] for k in ("filtered", "failed", "ignored"))
+                                   and execution["statuses"].get("a_ten_thousand_object_scene_still_evaluates") == "ok")
+            else:
+                entry["execution"] = node_execution(log)
+                entry["passed"] = entry["passed"] and entry["execution"]["passed"]
+        after = studio_inputs(REPO)
+        (out_dir / "inputs-after.json").write_text(json.dumps(after, indent=2) + "\n", encoding="utf-8")
+        results["inputs"] = {"sourceFingerprint": before["sourceFingerprint"], "treeDigest": before["treeDigest"],
+                             "beforeSha256": sha256_file(out_dir / "inputs-before.json"),
+                             "afterSha256": sha256_file(out_dir / "inputs-after.json"),
+                             "passed": before == after and tested_shell.is_file()
+                             and results["testedShellSha256"] == sha256_file(tested_shell)}
         results["recordedInventorySources"] = baseline["sources"]
         summary_path = out_dir / "e01-summary.json"
         studio_passed = (
-            all(v["passed"] for v in results["studioGates"].values())
+            results["inputs"]["passed"] and all(v["passed"] for v in results["studioGates"].values())
             and all(v["passed"] for v in results["supportedTargets"].values())
             and all(v["passed"] for v in results["historicalNegativeControls"].values())
         )

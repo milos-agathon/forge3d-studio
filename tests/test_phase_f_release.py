@@ -166,12 +166,29 @@ def test_the_register_disposes_of_every_inherited_id_except_f01():
 # F01 judgments
 # ---------------------------------------------------------------------------
 
-def test_a_complete_ledger_hands_off_only_the_named_f02_checks(world):
+def test_a_complete_ledger_hands_off_only_the_named_f02_checks(world, monkeypatch):
+    # The register is versioned independently of the 81 inherited roadmap rows.
+    root = world["root"]
+    defects = root / "defects.json"
+    defects.write_text(json.dumps({"schema": 1, "revision": 1, "scope": "test", "asOf": "2025-01-01",
+        "findings": [{"id": "DEF-0001", "severity": 3, "state": "open", "owner": "Test", "tasks": ["E05"],
+                      "title": "Label margin", "build": "A", "nextReview": "2030-01-01", "reproduce": "Open",
+                      "resolution": "Align label", "original": world["ev"]("old.json")}]}))
+    monkeypatch.setattr(f01_ledger.defect_gate, "REGISTER", defects)
+    world["roots"]["defects"] = root
+    (root / "review.json").write_text(json.dumps({"schema": 1, "candidate": IDENTITY, "complete": True,
+        "registerSha256": sha256_file(defects), "results": [{"id": "DEF-0001"}]}))
+    world["register"]["defectReview"] = world["ev"]("review.json")
     world["register"]["rows"]["6.5"] = {"scope": "studio", "disposition": "satisfied",
                                        "evidence": [world["ev"]("e05.json")]}
     ledger = run(world)
     studio = ledger["verdicts"]["studioRelease"]
     assert studio["promotableToF02"] is True
+    assert "P20 defect review" in f01_ledger.markdown(ledger)
+    (root / "review.json").write_text("{}")
+    assert not run(world)["verdicts"]["studioRelease"]["promotableToF02"]
+    del world["register"]["defectReview"]
+    assert not run(world)["verdicts"]["studioRelease"]["promotableToF02"]
     assert studio["remainingF02Checks"] == {"F02": ["final-signatures"], "6.8": ["rollback-rehearsal"],
                                             "W.4": ["final-signatures"]}
     assert ledger["exceptions"]["withheldClaims"] == [{"row": "E05", "id": "shared-mem-4gb", "reason": "device required"}]

@@ -137,7 +137,7 @@ export function deriveRequiredCapabilities(
 
   for (const layer of project.cartography ?? []) {
     if (!layer.visible) continue;
-    if (layer.type === "plate" && (quality === "final" || kind !== "preview")) {
+    if (layer.type === "plate") {
       caps.add("frame.in_memory_aov");
       caps.add("aov.depth");
     } else if (
@@ -167,6 +167,21 @@ export function evaluateRenderAdmission(
 ): RenderAdmissionResult {
   const required = deriveRequiredCapabilities(project, kind, quality);
   const currentFp = engine?.identity?.fingerprint ?? null;
+
+  if (kind !== "preview" && quality !== "final") {
+    return {
+      admitted: false,
+      status: "malformed",
+      requiredCapabilities: required,
+      missingCapabilities: [],
+      engineFingerprint: currentFp,
+      error: {
+        code: "malformed_reply",
+        message: "File exports require final quality.",
+        retryable: false,
+      },
+    };
+  }
 
   if (expectedEngineFingerprint && expectedEngineFingerprint !== currentFp) {
     const error: RenderErrorInfo = {
@@ -212,7 +227,6 @@ export function evaluateRenderAdmission(
     if (quality === "final" && project.render.stillDenoise && missing.includes("denoise.oidn_runtime")) {
       code = "denoise_unavailable";
     } else if (
-      quality === "final" &&
       (project.cartography ?? []).some((l) => l.visible && l.type === "plate") &&
       (missing.includes("aov.depth") || missing.includes("frame.in_memory_aov"))
     ) {

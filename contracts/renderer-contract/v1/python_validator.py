@@ -8,21 +8,20 @@ alongside the Rust reader in `crates/studio-core/src/renderer_contract.rs`.
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import json
 import math
 import re
-import sys
 from pathlib import Path
 from typing import Any
 
 CONTRACT_VERSION = "1.0.0"
 
-VALID_MESSAGE_TYPES = {"render_request", "render_reply", "job_receipt"}
-VALID_KINDS = {"preview", "still", "keyed-frame"}
-VALID_STATUSES = {"ok", "unsupported", "partial", "cancelled", "stale", "malformed", "failed"}
-VALID_SKY_MODELS = {"hosek", "preetham", "aether", "hdri"}
-VALID_LAYER_TYPES = {"imagery", "elevationRamp", "vector", "polygon", "graticule", "labels", "plate"}
-VALID_CAPABILITIES = {
+VALID_MESSAGE_TYPES = ("render_request", "render_reply", "job_receipt")
+VALID_KINDS = ("preview", "still", "keyed-frame")
+VALID_STATUSES = ("ok", "unsupported", "partial", "cancelled", "stale", "malformed", "failed")
+VALID_SKY_MODELS = ("hosek", "preetham", "aether", "hdri")
+VALID_CAPABILITIES = (
     "render.terrain_still",
     "mesh.camera_projection",
     "io.write_hdr",
@@ -35,16 +34,16 @@ VALID_CAPABILITIES = {
     "aov.depth",
     "denoise.oidn_runtime",
     "render.keyed_frame",
-}
-VALID_DISPOSITIONS = {
+)
+VALID_DISPOSITIONS = (
     "rendered",
     "skipped_node_scoped",
     "skipped_empty_mask",
     "failed_import",
     "failed_render",
     "unsupported_camera",
-}
-VALID_ERROR_CODES = {
+)
+VALID_ERROR_CODES = (
     "capability_unsupported",
     "camera_invalid",
     "mesh_missing_or_failed",
@@ -59,10 +58,23 @@ VALID_ERROR_CODES = {
     "stale_session_or_engine",
     "malformed_reply",
     "renderer_failed",
+    "renderer_crashed",
+    "renderer_busy",
+)
+PLANE_FORMATS = {
+    "beauty": ("uint8", 3, "srgb"), "plate": ("uint8", 3, "srgb"),
+    "albedo": ("float32", 3, "linear_rgb"), "normal": ("float32", 3, "world_normal"),
+    "depth": ("float32", 1, "linear_depth"),
 }
-VALID_PLANE_CHANNELS = {"beauty", "albedo", "normal", "depth", "plate"}
-VALID_DTYPES = {"uint8", "float32"}
-VALID_COLOR_SPACES = {"srgb", "linear_rgb", "world_normal", "linear_depth"}
+STATUS_ERRORS = {
+    "unsupported": ("capability_unsupported", "camera_invalid", "mesh_missing_or_failed",
+                    "hdr_invalid_or_missing", "ibl_invalid", "aov_unavailable", "denoise_unavailable",
+                    "plate_depth_unavailable"),
+    "failed": tuple(code for code in VALID_ERROR_CODES if code not in
+                    ("cancelled", "stale_session_or_engine", "malformed_reply", "capability_unsupported")),
+    "partial": ("destination_collision", "publication_io_error"),
+    "cancelled": ("cancelled",), "stale": ("stale_session_or_engine",), "malformed": ("malformed_reply",),
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -71,15 +83,56 @@ def _is_bool(v: Any) -> bool:
 
 
 def _is_int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    return type(v) is int and -(1 << 63) <= v < (1 << 63)
 
 
 def _is_finite_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    try:
+        return type(v) in (int, float) and math.isfinite(float(v))
+    except OverflowError:
+        return False
 
 
 def _is_non_empty_str(v: Any) -> bool:
     return isinstance(v, str) and len(v) > 0
+
+
+@lru_cache(maxsize=1)
+def _shape_definitions():
+    return json.loads(Path(__file__).with_name("schema.json").read_text(encoding="utf-8"))["$defs"]
+
+
+def _matches_field(value, spec):
+    """Check declared wire fields. Domain and terminal rules are checked separately."""
+    if "$ref" in spec:
+        return _matches_field(value, _shape_definitions()[spec["$ref"].split("/")[-1]])
+    if "oneOf" in spec and sum(_matches_field(value, choice) for choice in spec["oneOf"]) != 1:
+        return False
+    if "const" in spec and value != spec["const"] or "enum" in spec and value not in spec["enum"]:
+        return False
+    kinds = spec.get("type")
+    if kinds:
+        matches = {"null": value is None, "array": isinstance(value, list), "object": isinstance(value, dict),
+                   "string": isinstance(value, str), "integer": _is_int(value), "number": _is_finite_number(value),
+                   "boolean": _is_bool(value)}
+        if not any(matches[k] for k in (kinds if isinstance(kinds, list) else [kinds])):
+            return False
+    if isinstance(value, dict):
+        props = spec.get("properties", {})
+        return (all(key in value for key in spec.get("required", []))
+                and ("propertyNames" not in spec or all(_matches_field(k, spec["propertyNames"]) for k in value))
+                and all(_matches_field(item, props[key]) if key in props else spec.get("additionalProperties", True)
+                        for key, item in value.items()))
+    if isinstance(value, list):
+        return (spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", len(value))
+                and all(_matches_field(v, spec["items"]) for v in value)
+                and (not spec.get("uniqueItems") or len(set(value)) == len(value)))
+    if isinstance(value, str):
+        return len(value) >= spec.get("minLength", 0) and ("pattern" not in spec or re.search(spec["pattern"], value) is not None)
+    if type(value) in (float, int):
+        return (spec.get("minimum", value) <= value <= spec.get("maximum", value)
+                and spec.get("exclusiveMinimum", -math.inf) < value < spec.get("exclusiveMaximum", math.inf))
+    return True
 
 
 def _validate_unique_str_list(v: Any) -> bool:
@@ -109,12 +162,12 @@ def _validate_engine_identity(v: Any) -> bool:
     for k in req:
         if k not in v or not _is_non_empty_str(v[k]):
             return False
-    if not SHA256_RE.match(v["nativeExtensionSha256"]):
+    if not SHA256_RE.fullmatch(v["nativeExtensionSha256"]):
         return False
     if v["contractVersion"] != CONTRACT_VERSION:
         return False
     if "wheelSha256" in v and v["wheelSha256"] is not None:
-        if not isinstance(v["wheelSha256"], str) or not SHA256_RE.match(v["wheelSha256"]):
+        if not isinstance(v["wheelSha256"], str) or not SHA256_RE.fullmatch(v["wheelSha256"]):
             return False
     if "driverVersion" in v and v["driverVersion"] is not None and not isinstance(v["driverVersion"], str):
         return False
@@ -137,6 +190,17 @@ def _validate_error_object(v: Any) -> bool:
     if "remediation" in v and v["remediation"] is not None and not isinstance(v["remediation"], str):
         return False
     return True
+
+
+def _compatible_error(status: str, error: dict[str, Any], *, receipt: bool) -> bool:
+    code = error["code"]
+    # Only the shell can report a worker that never returned a reply.
+    if code in ("renderer_crashed", "renderer_busy"):
+        return receipt and status == "failed" and error["retryable"] is True
+    if receipt and status == "partial" and code == "cancelled":
+        # _validate_receipt also requires a nonempty strict subset on disk.
+        return True
+    return code in STATUS_ERRORS[status]
 
 
 def _validate_mesh_report(v: Any) -> bool:
@@ -169,6 +233,8 @@ def _validate_mesh_report(v: Any) -> bool:
         return False
     if set(ren_ids) != rendered_from_disps:
         return False
+    if "meshesRendered" in v and (not _is_int(v["meshesRendered"]) or v["meshesRendered"] != len(ren_ids)):
+        return False
     return True
 
 
@@ -193,26 +259,14 @@ def expand_required_capabilities(req: dict[str, Any]) -> list[str]:
     if _is_finite_number(ibl) and abs(float(ibl) - 1.0) > 1e-6:
         caps.add("lighting.ibl_intensity")
 
-    mode = quality.get("mode")
+    # Explicit planes and the denoiser require the same inputs in memory and on disk.
     aov = quality.get("aov") if isinstance(quality.get("aov"), dict) else {}
-    if mode == "final":
-        if aov.get("albedo") is True:
-            caps.add("frame.in_memory_aov")
-            caps.add("aov.albedo")
-        if aov.get("normal") is True:
-            caps.add("frame.in_memory_aov")
-            caps.add("aov.normal")
-        if aov.get("depth") is True:
-            caps.add("frame.in_memory_aov")
-            caps.add("aov.depth")
-        if quality.get("denoise") is True:
-            caps.update({
-                "denoise.oidn_runtime",
-                "frame.in_memory_aov",
-                "aov.albedo",
-                "aov.normal",
-                "aov.depth",
-            })
+    denoise = quality.get("denoise") is True
+    if denoise:
+        caps.add("denoise.oidn_runtime")
+    for channel in ("albedo", "normal", "depth"):
+        if denoise or aov.get(channel) is True:
+            caps.update(("frame.in_memory_aov", f"aov.{channel}"))
 
     cartography = req.get("cartography")
     if isinstance(cartography, list):
@@ -220,10 +274,10 @@ def expand_required_capabilities(req: dict[str, Any]) -> list[str]:
             if not isinstance(layer, dict) or layer.get("visible") is not True:
                 continue
             ltype = layer.get("type")
-            if ltype == "plate" and (mode == "final" or kind != "preview"):
+            if ltype == "plate":
                 caps.add("frame.in_memory_aov")
                 caps.add("aov.depth")
-            elif ltype in {"vector", "polygon", "graticule", "labels"}:
+            elif ltype in ("vector", "polygon", "graticule", "labels"):
                 caps.add("frame.terrain_projection")
 
     return sorted(caps)
@@ -342,6 +396,10 @@ def _validate_request(msg: dict[str, Any], rules: set[str]) -> list[str]:
             ):
                 rules.add("INVALID_SUN")
 
+    output = msg.get("output")
+    if output is not None and (msg.get("kind") == "preview" or not isinstance(output, str) or not output.strip()):
+        rules.add("INVALID_OUTPUT")
+
     quality = msg.get("quality")
     if "quality" in msg:
         if not isinstance(quality, dict):
@@ -349,7 +407,7 @@ def _validate_request(msg: dict[str, Any], rules: set[str]) -> list[str]:
         else:
             aov = quality.get("aov")
             ok_q = (
-                quality.get("mode") in {"preview", "final"}
+                (quality.get("mode") == "final" or (quality.get("mode") == "preview" and msg.get("kind") == "preview"))
                 and _is_bool(quality.get("shadows"))
                 and _is_bool(quality.get("sky"))
                 and _is_bool(quality.get("denoise"))
@@ -374,15 +432,13 @@ def _validate_request(msg: dict[str, Any], rules: set[str]) -> list[str]:
         if not isinstance(carto, list):
             rules.add("INVALID_CARTOGRAPHY")
         else:
+            layer_ids = set()
             for layer in carto:
-                if not (
-                    isinstance(layer, dict)
-                    and _is_non_empty_str(layer.get("id"))
-                    and layer.get("type") in VALID_LAYER_TYPES
-                    and _is_bool(layer.get("visible"))
-                ):
+                if (not _matches_field(layer, _shape_definitions()["CartographyLayerRequest"])
+                        or layer["id"] in layer_ids):
                     rules.add("INVALID_CARTOGRAPHY")
                     break
+                layer_ids.add(layer["id"])
 
     meshes = msg.get("meshes")
     if "meshes" in msg:
@@ -481,6 +537,10 @@ def _validate_reply(msg: dict[str, Any], rules: set[str]) -> list[str]:
         rules.add("INVALID_MESH_REPORT")
 
     planes = msg.get("planes")
+    seen_channels = set()
+    if status == "ok" and not (isinstance(planes, list) and any(
+            isinstance(plane, dict) and plane.get("channel") == "beauty" for plane in planes)):
+        rules.add("MISSING_BEAUTY_PLANE")
     if planes is not None:
         if not isinstance(planes, list):
             rules.add("INVALID_PLANES")
@@ -491,17 +551,22 @@ def _validate_reply(msg: dict[str, Any], rules: set[str]) -> list[str]:
                 if not isinstance(p, dict):
                     rules.add("INVALID_PLANES")
                     break
+                channel = p.get("channel")
+                invalid = p.get("invalidSentinel")
+                digest = p.get("sha256")
                 if not (
-                    p.get("channel") in VALID_PLANE_CHANNELS
+                    isinstance(channel, str) and channel in PLANE_FORMATS and channel not in seen_channels
                     and _is_int(p.get("width")) and p["width"] >= 1
                     and _is_int(p.get("height")) and p["height"] >= 1
-                    and p.get("dtype") in VALID_DTYPES
-                    and _is_int(p.get("channels")) and 1 <= p["channels"] <= 4
-                    and p.get("colorSpace") in VALID_COLOR_SPACES
+                    and _is_int(p.get("channels"))
+                    and (p.get("dtype"), p["channels"], p.get("colorSpace")) == PLANE_FORMATS[channel]
+                    and (channel != "depth" or (_is_finite_number(invalid) and invalid <= 0))
+                    and (digest is None or (isinstance(digest, str) and SHA256_RE.fullmatch(digest)))
                     and p.get("pixelOrigin") == "top-left"
                 ):
                     rules.add("INVALID_PLANES")
                     break
+                seen_channels.add(channel)
                 if status == "ok" and _is_int(w) and _is_int(h) and p["channel"] in {"beauty", "albedo", "normal", "depth"}:
                     if p["width"] != w or p["height"] != h:
                         rules.add("PLANE_DIMENSION_MISMATCH")
@@ -521,13 +586,15 @@ def _validate_reply(msg: dict[str, Any], rules: set[str]) -> list[str]:
     elif status in VALID_STATUSES:
         if err is None or not _validate_error_object(err):
             rules.add("NON_OK_REPLY_REQUIRES_ERROR")
+        elif not _compatible_error(status, err, receipt=False):
+            rules.add("STATUS_ERROR_MISMATCH")
         if status == "unsupported":
             mc = err.get("missingCapabilities") if isinstance(err, dict) else None
             if not (isinstance(mc, list) and len(mc) > 0):
                 rules.add("UNSUPPORTED_REQUIRES_MISSING_CAPABILITIES")
             if pub_valid and len(pub) > 0:
                 rules.add("ZERO_FINAL_FILES_VIOLATED")
-        elif status in {"stale", "malformed", "failed"}:
+        elif status in ("cancelled", "stale", "malformed", "failed"):
             if pub_valid and len(pub) > 0:
                 rules.add("ZERO_FINAL_FILES_VIOLATED")
         elif status == "partial":
@@ -573,6 +640,13 @@ def _validate_receipt(msg: dict[str, Any], rules: set[str]) -> list[str]:
         rules.add("INVALID_STATUS")
     if "engineIdentity" in msg and not _validate_engine_identity(msg["engineIdentity"]):
         rules.add("INVALID_ENGINE_IDENTITY")
+    if "meshReport" in msg:
+        report = msg["meshReport"]
+        if not _validate_mesh_report(report):
+            rules.add("INVALID_MESH_REPORT")
+        elif status == "ok" and msg.get("kind") in ("still", "keyed-frame"):
+            if len(report["renderedIds"]) < len(report["requestedIds"]):
+                rules.add("FINAL_EXPORT_OMITTED_REQUESTED_MESH")
 
     rc = msg.get("requiredCapabilities")
     if "requiredCapabilities" in msg and not (_validate_unique_str_list(rc) and all(c in VALID_CAPABILITIES for c in rc)):
@@ -596,6 +670,10 @@ def _validate_receipt(msg: dict[str, Any], rules: set[str]) -> list[str]:
             rules.add("UNEXPECTED_PUBLISHED_FILE")
         if status == "ok" and set(pub) != set(exp):
             rules.add("OK_RECEIPT_FILE_SET_MISMATCH")
+        if status == "ok" and msg.get("kind") in ("still", "keyed-frame") and not pub:
+            rules.add("FINAL_SUCCESS_REQUIRES_FILES")
+        if msg.get("kind") == "preview" and (pub or exp):
+            rules.add("PREVIEW_MUST_NOT_PUBLISH")
         if status == "partial" and (len(pub) == 0 or set(pub) == set(exp)):
             rules.add("PARTIAL_REQUIRES_PUBLISHED_PREFIX")
 
@@ -606,13 +684,15 @@ def _validate_receipt(msg: dict[str, Any], rules: set[str]) -> list[str]:
     elif status in VALID_STATUSES:
         if err is None or not _validate_error_object(err):
             rules.add("NON_OK_REPLY_REQUIRES_ERROR")
+        elif not _compatible_error(status, err, receipt=True):
+            rules.add("STATUS_ERROR_MISMATCH")
         if status == "unsupported":
             mc = err.get("missingCapabilities") if isinstance(err, dict) else None
             if not (isinstance(mc, list) and len(mc) > 0):
                 rules.add("UNSUPPORTED_REQUIRES_MISSING_CAPABILITIES")
             if pub_valid and len(pub) > 0:
                 rules.add("ZERO_FINAL_FILES_VIOLATED")
-        elif status in {"stale", "malformed", "failed"}:
+        elif status in ("stale", "malformed", "failed") or (status == "cancelled" and msg.get("kind") != "keyed-frame"):
             if pub_valid and len(pub) > 0:
                 rules.add("ZERO_FINAL_FILES_VIOLATED")
 
@@ -638,6 +718,11 @@ def validate_document(doc: Any) -> dict[str, Any]:
         expanded = _validate_reply(doc, rules)
     elif mtype == "job_receipt":
         expanded = _validate_receipt(doc, rules)
+
+    root = {"render_request": "RenderRequestMessage", "render_reply": "RenderReplyMessage",
+            "job_receipt": "JobReceiptMessage"}[mtype]
+    if not rules and not _matches_field(doc, _shape_definitions()[root]):
+        rules.add("INVALID_FIELD_SHAPE")
 
     return {
         "valid": len(rules) == 0,

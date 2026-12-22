@@ -28,7 +28,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -52,7 +51,7 @@ EXPECTED_1531_FAILURE_PATTERNS = {
     "test_off_aim_handoff_mesh_tracks_the_requested_fov": ("meshesRendered", "mesh_omitted", "ROADMAP-C02-B03-MESH-CAMERA"),
     "test_an_explicit_null_fov_renders_with_the_fallback": ("meshesRendered", "mesh_omitted", "ROADMAP-C02-B03-MESH-CAMERA"),
     "test_shared_hdr_writer_reproduces_the_canonical_environment_bytes": ("write_hdr", "missing_hdr_writer", "ROADMAP-C03-HDR-WRITER"),
-    "test_hdri_owns_the_sky_and_keeps_the_backdrop_intensity": ("hdri", "unsupported_hdri_sky_model", "ROADMAP-C04-HDRI-SKY"),
+    "test_hdri_owns_the_sky_and_keeps_the_backdrop_intensity": ("hosek-wilkie", "unsupported_hdri_sky_model", "ROADMAP-C04-HDRI-SKY"),
     "test_the_toon_viz_ibl_off_reaches_pixels": ("1000", "ibl_intensity_ignored", "ROADMAP-C05-IBL-CACHE"),
     "test_the_vector_attribute_legend_reaches_the_plate": ("in-memory frame", "missing_retained_aov_frame", "ROADMAP-C06-AOV-FRAME"),
 }
@@ -324,8 +323,49 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def check_historical_files(roots: dict[str, Path], pins: dict[str, str]) -> dict[str, str]:
+    """The unguarded build includes local changes. Its commit alone is insufficient."""
+    actual = {}
+    for key, expected in pins.items():
+        group, _, name = key.partition("/")
+        directory = roots[group].resolve()
+        source = (directory / name).resolve()
+        if not source.is_relative_to(directory) or not source.is_file():
+            raise ValueError(f"Historical input missing or outside its lane: {key}")
+        actual[key] = sha256_file(source)
+        if actual[key] != expected:
+            raise ValueError(f"Historical input differs from the frozen baseline: {key}")
+    return actual
+
+
+def historical_inputs(roots: dict[str, Path], python_exe: Path, frozen_inputs: Path) -> dict[str, Any]:
+    import a01_freeze
+
+    baseline = Path(__file__).with_name("unguarded-baseline.json")
+    pins = json.loads(baseline.read_bytes())
+    frozen = json.loads(frozen_inputs.read_bytes())
+    for name in ("head", "sourceFingerprint"):
+        if frozen["studio"][name] != pins[name]:
+            raise ValueError(f"Historical input has an unexpected {name}")
+    result = a01_freeze.verify_tree_against_manifest(roots["snapshot"], frozen)
+    if not result["ok"]:
+        raise ValueError(f"Historical input failed the A01 verification: {result['failures']}")
+    return {
+        "head": pins["head"],
+        "sourceFingerprint": result["sourceFingerprint"],
+        "treeDigest": result["treeDigest"],
+        "frozenInputsSha256": sha256_file(frozen_inputs),
+        "baselineSha256": sha256_file(baseline),
+        "interpreter": str(python_exe),
+        "interpreterSha256": sha256_file(python_exe),
+        "files": check_historical_files(roots, pins["files"]),
+    }
+
+
 def make_lane_env(lane_root: Path) -> dict[str, str]:
     env = os.environ.copy()
+    env.pop("FORGE3D_VERIFY_WHEEL", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     env["FORGE3D_NO_BOOTSTRAP"] = "1"
     env["FORGE3D_TESSELLA_REQUIRED_GPU"] = "1"
@@ -375,6 +415,45 @@ def parse_junit(junit_path: Path) -> dict[str, Any]:
     return {"totals": totals, "cases": cases}
 
 
+def verify_seven(result: dict[str, Any], *, negative: bool) -> dict[str, Any]:
+    """Bind the baseline to the frozen nodes, process result and observed failure causes."""
+    totals = result["totals"]
+    expected = dict(tests=7, passed=0 if negative else 7, failures=7 if negative else 0, errors=0, skipped=0)
+    if result["exitCode"] != int(negative) or any(totals[k] != v for k, v in expected.items()):
+        raise RuntimeError(f"Unexpected historical suite result, exit {result['exitCode']}, {totals}")
+
+    cases = result["cases"]
+    nodes = []
+    for case in cases:
+        module = case["classname"].removeprefix("tests.")
+        nodes.append(f"tests/{module}.py::{case['name']}")
+    if sorted(nodes) != sorted(SEVEN_NODE_IDS):
+        raise RuntimeError(f"Missing, extra or duplicated historical test identity in {nodes}")
+
+    checks = {}
+    for case in cases:
+        name, detail = case["name"], case["detail"]
+        if not negative:
+            if case["status"] != "passed" or detail is not None:
+                raise RuntimeError(f"Unexpected historical control failure for {name}")
+            continue
+        needle, category, issue = EXPECTED_1531_FAILURE_PATTERNS[name]
+        # Tracebacks include test names and source text. Require the actual exception or
+        # assertion too, so e.g. 'hdri' in a test name cannot excuse a crashed worker.
+        cause = {
+            "mesh_omitted": "assert 0 == 1",
+            "missing_hdr_writer": "ImportError: cannot import name 'write_hdr' from 'forge3d.io'",
+            "unsupported_hdri_sky_model": "ValueError: model must be one of",
+            "ibl_intensity_ignored": "IBL off moved only 0 samples",
+            "missing_retained_aov_frame": "RuntimeError: This Forge3D MapScene does not expose the in-memory frame",
+        }[category]
+        if case["status"] != "failed" or not detail or needle not in detail or cause not in detail:
+            raise RuntimeError(f"Public 1.53.1 failure category mismatch for {name}: {detail}")
+        checks[name] = dict(expectedCategory=category, needle=needle, cause=cause,
+                            issueReference=issue, matched=True)
+    return checks
+
+
 def run_paired_pytest(
     python_exe: Path,
     snapshot_root: Path,
@@ -385,8 +464,8 @@ def run_paired_pytest(
     junit_path = out_dir / f"junit-{lane_name}.xml"
     log_path = out_dir / f"pytest-{lane_name}.log"
     basetemp = out_dir / f"_pytest-tmp-{lane_name}"
-    if basetemp.exists():
-        shutil.rmtree(basetemp)
+    if basetemp.exists() or junit_path.exists() or log_path.exists():
+        raise FileExistsError(f"Use a fresh baseline evidence directory for {lane_name}")
 
     cmd = [
         str(python_exe),
@@ -416,7 +495,6 @@ def run_paired_pytest(
         f"cmd: {' '.join(cmd)}\nstartedAtUtc: {started_at_utc}\ncompletedAtUtc: {completed_at_utc}\nelapsedSeconds: {elapsed_seconds}\nexit: {proc.returncode}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
         encoding="utf-8",
     )
-    shutil.rmtree(basetemp, ignore_errors=True)
     parsed = parse_junit(junit_path)
     return {
         "lane": lane_name,
@@ -426,6 +504,8 @@ def run_paired_pytest(
         "completedAtUtc": completed_at_utc,
         "elapsedSeconds": elapsed_seconds,
         "junitXml": str(junit_path.name),
+        "junitSha256": sha256_file(junit_path),
+        "logSha256": sha256_file(log_path),
         "logFile": str(log_path.name),
         **parsed,
     }
@@ -567,6 +647,7 @@ def run_studio_positive_controls(
     proc = subprocess.run(
         cmd,
         cwd=str(worktree_root),
+        env=make_lane_env(lane_root),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -643,6 +724,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Phase A03: Lock the seven failing cases and positive controls.")
     parser.add_argument("--worktree", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--snapshot-root", type=Path, required=True)
+    parser.add_argument("--frozen-inputs", type=Path, required=True, help="The unguarded A01 inputs.json")
     parser.add_argument("--extracted-offline-dir", type=Path, required=True)
     parser.add_argument("--python-exe", type=Path, required=True)
     parser.add_argument("--lanes-dir", type=Path, required=True)
@@ -659,9 +741,17 @@ def main() -> int:
     lanes_dir = args.lanes_dir.resolve()
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if any(out_dir.iterdir()):
+        raise FileExistsError(f"Use a fresh baseline evidence directory, {out_dir} is not empty")
 
     control_root = lanes_dir / "control-98040910"
     public_root = lanes_dir / "public-1.53.1"
+
+    roots = {"snapshot": snapshot_root, "offline": extracted_offline_dir,
+             "control": control_root, "public": public_root}
+    before = historical_inputs(roots, python_exe, args.frozen_inputs)
+    proof = out_dir / "historical-inputs.json"
+    proof.write_text(json.dumps({"before": before}, indent=2) + "\n", encoding="utf-8")
 
     fixture_hashes = {}
     for rel in FIXTURE_PATHS:
@@ -678,24 +768,8 @@ def main() -> int:
 
     ct = ctrl_pytest["totals"]
     pt = pub_pytest["totals"]
-    if not (ct["tests"] == 7 and ct["passed"] == 7 and ct["failures"] == 0 and ct["errors"] == 0 and ct["skipped"] == 0):
-        raise RuntimeError(f"Control lane did not pass 7/7 with 0 skips/errors: {ct}")
-    if not (pt["tests"] == 7 and pt["passed"] == 0 and pt["failures"] == 7 and pt["errors"] == 0 and pt["skipped"] == 0):
-        raise RuntimeError(f"Public 1.53.1 lane did not fail 7/7 with 0 skips/errors: {pt}")
-
-    category_checks = {}
-    for tc in pub_pytest["cases"]:
-        name = tc["name"]
-        needle, category, issue_ref = EXPECTED_1531_FAILURE_PATTERNS[name]
-        matched = tc["status"] == "failed" and tc["detail"] is not None and (needle.lower() in tc["detail"].lower())
-        category_checks[name] = {
-            "expectedCategory": category,
-            "needle": needle,
-            "issueReference": issue_ref,
-            "matched": matched,
-        }
-        if not matched:
-            raise RuntimeError(f"Public 1.53.1 failure category mismatch for {name}: {tc['detail']}")
+    verify_seven(ctrl_pytest, negative=False)
+    category_checks = verify_seven(pub_pytest, negative=True)
 
     # 2. Positive controls through Studio's ACTUAL extracted shell binary on BOTH lanes
     pos_ctrl_dir = out_dir / "positive-controls" / "control-98040910"
@@ -756,7 +830,13 @@ def main() -> int:
     completed_at_utc = datetime.now(timezone.utc).isoformat()
     elapsed_seconds = round(time.perf_counter() - t0, 3)
 
+    after = historical_inputs(roots, python_exe, args.frozen_inputs)
+    proof.write_text(json.dumps({"before": before, "after": after}, indent=2) + "\n", encoding="utf-8")
+    if before != after:
+        raise RuntimeError("Historical inputs changed during the paired run")
+
     per_case_diffs = {
+        "historicalInputsSha256": sha256_file(proof),
         "schemaVersion": "1.0.0",
         "taskId": "A03",
         "startedAtUtc": started_at_utc,

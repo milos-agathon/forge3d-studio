@@ -177,3 +177,54 @@ test("compass and orbit directions round trip, zoom preserves the pivot and top 
   assert.deepEqual(target.toArray(),[12,-7,44]);
   close(old.length(),8);
 });
+
+test("WebGPU readiness waits for the current queue completion before both paint callbacks", async () => {
+  const {terrainReadiness} = await presentation();
+  const host = {dataset:{}}, canvas = {}, frames = [];
+  const signal = terrainReadiness(host, cb => frames.push(cb));
+  const old = Promise.withResolvers(), live = Promise.withResolvers();
+  signal.present(canvas, "ground", () => old.promise);
+  assert.equal(frames.length, 0);
+  signal.reset();
+  signal.present(canvas, "ground", () => live.promise);
+  signal.present(canvas, "ground", () => assert.fail("navigation requested another fence"));
+  old.resolve();
+  await old.promise;
+  assert.equal(frames.length, 0);
+  live.resolve();
+  await live.promise;
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, undefined);
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, "true");
+  signal.reset();
+  signal.present(canvas, "ground", () => Promise.reject(Error("lost")));
+  await Promise.resolve();
+  assert.equal(frames.length, 0);
+  assert.equal(host.dataset.terrainReady, undefined);
+});
+
+test("Rendered waits for the matching image load and paint and retires stale loads", async () => {
+  const {terrainReadiness} = await presentation();
+  const host = {dataset:{}}, frames = [];
+  const signal = terrainReadiness(host, cb => frames.push(cb));
+  const image = new EventTarget();
+  const stop = signal.watchRendered(image, "ground");
+  assert.equal(frames.length, 0);
+  image.complete = true;
+  image.naturalWidth = 100;
+  image.dispatchEvent(new Event("load"));
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, undefined);
+  stop();
+  image.dispatchEvent(new Event("load"));
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, undefined);
+  const retire = signal.watchRendered(image, "ground"); // cached
+  signal.present(undefined, undefined); // native draw has no canvas
+  frames.shift()();
+  frames.shift()();
+  assert.equal(host.dataset.terrainReady, "true");
+  retire();
+  assert.equal(host.dataset.terrainReady, undefined);
+});

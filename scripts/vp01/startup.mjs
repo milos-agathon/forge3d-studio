@@ -1,3 +1,4 @@
+import { runtimeTar } from "../runtime-archive.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
@@ -55,7 +56,7 @@ export async function verifyRuntimeAssets(origin, fetchAsset = download, options
   const archive = await runtimeArchivePath(options);
   const scratch = await mkdtemp(join(tmpdir(), "vp01-runtime-"));
   try {
-    await exec("tar", ["-xf", archive, "-C", scratch, "package/dist"]);
+    await exec(runtimeTar, ["-xf", archive, "-C", scratch, "package/dist"]);
     const dist = join(scratch, "package", "dist");
     // Match prepare-viewport-runtime.mjs, including nested workers and assets.
     const files = (await readdir(dist, { recursive: true, withFileTypes: true }))

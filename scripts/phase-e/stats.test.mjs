@@ -8,12 +8,54 @@ import {
   applicationMemory,
   contrastRatio,
   evaluateClaim,
+  hasContinuousFrames,
   interruptionReason,
   nearestRankPercentile,
   relativeLuminance,
   rendererIntervals,
   summarizeIntervals,
+  boundedIntervals,
+  gapCounts,
+  motionEvidence,
+  inputResponse,
+  utilization,
+  threadBlocking,
 } from "./stats.mjs";
+
+test("coalesced and unmatched inputs are preserved independently of display latency", () => {
+  const result = inputResponse([[5], [6], [11], [22]], [10, 20]);
+  assert.deepEqual(result.entries.map(e => e.delay), [5, 4, 9, null]);
+  assert.equal(result.unpaired, 1);
+  assert.equal(result.coalesced, 1);
+  assert.equal(result.distinctSubmissions, 2);
+  assert.equal(result.inputToSubmitted.p95Ms, 9);
+});
+
+test("active and idle utilization counts missing observations instead of filling zeroes", () => {
+  const sample = (timeMs, cpuMs, gpu) => ({
+    timeMs, logicalProcessors: 4, processes: [{ pid: 3, started: 1, cpuMs, privateBytes: 123 }],
+    engines: gpu?.map(([engine, percent]) => ({ pid: 3, engine, percent })),
+  });
+  const rows = [sample(100, 0), sample(1100, 1000, [["a", 12], ["b", 20]]),
+    sample(2100, 1500, [["a", 0]]), sample(3100, 2000)];
+  const u = utilization(rows, 0, 3200);
+  assert.equal(u.cpuPercent.p95, 25);
+  assert.equal(u.gpuPercent.p95, 20);
+  assert.equal(u.gpuPercent.measured, 2);
+  assert.equal(u.gpuPercent.missing, 2);
+  assert.equal(u.cpuPercent.missing, 1);
+  assert.deepEqual(u.pids, [3]);
+  assert.equal(u.durationMs, 3200);
+  assert.equal(utilization([], 0, 2000).cpuPercent.p95, null);
+  assert.equal(utilization(rows, 2050, 3500).cpuPercent.measured, 1);
+});
+
+test("long task blocking is clipped to the sampled window and missing support stays unmeasured", () => {
+  const events = [{ start: 5, duration: 120 }, { start: 180, duration: 200 }, { start: 400, duration: 50 }];
+  assert.deepEqual(threadBlocking(events, 100, 300), { tasks: 2, totalMs: 95, longestMs: 120 });
+  assert.equal(threadBlocking(null, 0, 20), null);
+  assert.equal(threadBlocking([], 0, 20).totalMs, 0);
+});
 
 test("only observed external interruptions can invalidate a timed take", () => {
   const blur = { kind: "blur", focused: false, visible: true };
@@ -108,6 +150,49 @@ test("summarizeIntervals excludes idle gaps when configured and counts drops", (
   ], "webgpu"), { frameTimes: [2, 34], intervals: [32] });
 });
 
+test("active coverage catches a single mid-flight freeze even when p95 is normal", () => {
+  const frames = times => rendererIntervals(times.map(atMs => ({ kind: "frame:webgpu", atMs })), "webgpu");
+  const normal = Array.from({ length: 141 }, (_, i) => 7 * (i + 1));
+  const frozen = frames([...normal, 12187, 12194]);
+  assert.equal(summarizeIntervals(frozen.intervals).p95Ms, 7);
+  assert.equal(hasContinuousFrames(frozen, 12200), false);
+  assert.equal(hasContinuousFrames(frames([500, 1000]), 1500), true);
+  assert.equal(hasContinuousFrames(frames([501, 1000]), 1500), false);
+  assert.equal(hasContinuousFrames(frames([500, 1000]), 1501), false);
+  assert.equal(hasContinuousFrames(frames([500, 1001]), 1501), false);
+  assert.equal(hasContinuousFrames(frames([100]), 200), false);
+});
+
+test("motion evidence applies one interval rule with both boundaries", () => {
+  const marks = times => times.map(atMs => ({ kind: "frame:webgpu", atMs }));
+  const steady = Array.from({ length: 249 }, (_, i) => 10 * (i + 1));
+  const check = (moveTimes, frameTimes, elapsedMs) => motionEvidence({ moveTimes, marks: marks(frameTimes), elapsedMs }, "webgpu");
+  assert.deepEqual(boundedIntervals([490, 500], 600), [490, 10, 100]);
+  assert.deepEqual(gapCounts([49, 51, 101, 251, 501]), { over50Ms: 4, over100Ms: 3, over250Ms: 2, over500Ms: 1 });
+  const healthy = check(steady, steady, 2500);
+  assert.equal(healthy.sufficient, true);
+  assert.equal(healthy.worstFrameGapMs, 10);
+  // E05 Swiss Eco warm-up: first callback after 19,745 ms, zero moves.
+  assert.match(check([], [], 19745.3).reasons.join(), /fewer than 2 moves/);
+  // Moves without any renderer frame.
+  assert.match(check(steady, [], 2500).reasons.join(), /fewer than 2 frames/);
+  // A recovered stall inside the drive.
+  const stalled = [...steady.slice(0, 100), ...steady.slice(100).map(t => t + 1000)].filter(t => t < 2500);
+  const mid = check(stalled, stalled, 2500);
+  assert.equal(mid.sufficient, false);
+  assert.equal(mid.worstFrameGapMs, 1010);
+  assert.equal(mid.framesGaps.over500Ms, 1);
+  // A late first frame and a truncated tail are boundary gaps.
+  assert.match(check(steady, steady.filter(t => t >= 810), 2500).reasons.join(), /missing first frames/);
+  assert.match(check(steady, steady.filter(t => t <= 1690), 2500).reasons.join(), /missing last frames/);
+  // 490 ms before the first frame is within the limit and is reported, not dropped.
+  const late = check(steady, steady.filter(t => t >= 490), 2500);
+  assert.equal(late.sufficient, true);
+  assert.equal(late.worstFrameGapMs, 490);
+  assert.equal(late.framesIntervals.length, late.frames + 1);
+  assert.match(check([20, 10], steady, 2500).reasons.join(), /invalid moves/);
+});
+
 test("WCAG 2.1 contrastRatio verifies 4.5:1 text and 3:1 essential indicators", () => {
   assert.equal(relativeLuminance([0, 0, 0]), 0);
   assert.equal(relativeLuminance([255, 255, 255]), 1);
@@ -161,4 +246,20 @@ test("RTX reference identity uses hardware and renderer telemetry without displa
   assert.equal(referenceHardwareMatches(inventory, engine, browser), true);
   assert.equal(referenceHardwareMatches(inventory, { ...engine, software: true }, browser), false);
   assert.equal(referenceHardwareMatches(inventory, engine, { ...browser, fallback: true }), false);
+});
+
+test("cycle growth compares settled medians after priming", async () => {
+  const { cycleGrowth } = await import("./stats.mjs");
+  const flat = Array.from({ length: 30 }, (_, i) => ({ privateBytes: 1_000_000 + (i % 3), gpuCommittedBytes: 500_000 }));
+  const steady = cycleGrowth(flat);
+  assert.equal(steady.sufficient, true);
+  assert.equal(steady.privateBytes.withinLimit, true);
+  assert.equal(steady.gpuCommittedBytes.growth, 0);
+  // 1% growth per cycle over 25 measured cycles exceeds 5%.
+  const leak = Array.from({ length: 30 }, (_, i) => ({ privateBytes: Math.round(1_000_000 * 1.01 ** i), gpuCommittedBytes: 500_000 }));
+  const leaking = cycleGrowth(leak);
+  assert.equal(leaking.privateBytes.withinLimit, false);
+  assert.ok(leaking.privateBytes.growth > 0.05);
+  assert.equal(cycleGrowth(flat.slice(0, 20)).sufficient, false);
+  assert.equal(cycleGrowth([...flat.slice(0, 29), { privateBytes: null, gpuCommittedBytes: 1 }]).sufficient, false);
 });

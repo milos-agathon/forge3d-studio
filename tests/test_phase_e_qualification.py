@@ -6,7 +6,7 @@ Validates:
 - E02: Packaging configs (downloadBootstrapper vs offlineInstaller), 8-file 316,003,299 B
        starter pin consistency, and negative fault injection (LFS pointer, altered WebView2,
        stale frontend) stopping packaging or verification
-- E03: @forge3d/web pin lock (d0569a15-vp26-studio), VP-32 staging path matching,
+- E03: @forge3d/web pin lock (dd577fa3-p2async-studio), VP-32 staging path matching,
        and Luxembourg legend / image parity helpers
 - E04: Clean Windows installer lifecycle transitions, retry byte math (Swiss DEM reuse),
        and fault-handling policy invariants
@@ -18,14 +18,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -89,6 +86,26 @@ def test_e01_inventory_diff_detects_unexplained_coverage_loss():
     )
     assert explained["passed"] is True
     assert explained["unexplainedMissing"] == []
+
+
+def test_e01_requires_later_registrations_and_preserves_duplicate_occurrences():
+    sys.path.insert(0, str(REPO / "scripts" / "phase-e"))
+    from e01_inventory import compare_recorded_inventory, npm_inventory, rust_inventory, node_execution
+
+    fixture = {"suites": {"test": ["A"]}, "changes": {"test": {"B": "Added regression"}}}
+    for bad in (["A"], ["A", "B", "B"], ["B"], ["A", "B", "C"]):
+        assert not compare_recorded_inventory(fixture, "test", bad)["passed"]
+    assert compare_recorded_inventory(fixture, "test", ["B", "A"])["passed"]
+    assert npm_inventory("✔ A (1.0ms)\n✔ A (1.3ms)\n") == ["A", "A"]
+    assert rust_inventory("test a ... ok\ntest a ... ok\n")["collectedIds"] == ["a", "a"]
+
+    log = "✔ A (1.0ms)\n✔ B (1.2ms)\nℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n"
+    assert node_execution(log)["passed"]
+    for bad in (log.split("ℹ")[0], log + "ℹ pass 2\n", log.replace("tests 2", "tests 1"),
+                log.replace("pass 2", "pass 0"), log.replace("fail 0", "fail 1"),
+                log.replace("skipped 0", "skipped 1"), log.replace("todo 0", "todo 1"),
+                log.replace("cancelled 0", "cancelled 1")):
+        assert not node_execution(bad)["passed"]
 
 
 def test_e01_ci_workflow_registers_phase_e_and_starters_suites():
@@ -181,8 +198,11 @@ def test_e02_negative_fault_injections_stop_packaging_and_verification(tmp_path:
 
 def test_e03_forge3d_web_pin_is_unchanged_and_vp32_matches_staging_paths():
     pkg = json.loads((REPO / "package.json").read_text(encoding="utf-8"))
-    assert pkg["dependencies"]["@forge3d/web"] == "file:vendor/forge3d-web/forge3d-web-d0569a15-vp26-studio.tgz"
-    assert (REPO / "vendor" / "forge3d-web" / "forge3d-web-d0569a15-vp26-studio.tgz").is_file()
+    archive = "vendor/forge3d-web/forge3d-web-dd577fa3-p2async-studio.tgz"
+    assert pkg["dependencies"]["@forge3d/web"] == f"file:{archive}"
+    assert _sha256_bytes((REPO / archive).read_bytes()) == "c11f331707607193880061435c5ed5ae4acbaf776256ebfd4f06abf21d625aa2"
+    parity = (REPO / "scripts" / "phase-e" / "e03_parity.mjs").read_text(encoding="utf-8")
+    assert f'assert.equal(webPin, "file:{archive}")' in parity
 
     paired_src = (REPO / "scripts" / "vp30-33" / "paired.mjs").read_text(encoding="utf-8")
     assert r"\.forge-export-[\da-f-]{36}" in paired_src

@@ -63,3 +63,10 @@ export function previewProfile(requested: PerformanceTier, requestedGrid: number
     timeoutSeconds: b.timeout / 1000, cacheEntries: b.eco ? 1 : 4, cacheMiB: b.eco ? 32 : 256,
   } as const;
 }
+
+export function engineProbeDelay(eco: boolean, hasProject: boolean, restored = false) {
+  // Starting a native probe is irreversible across document reloads. Let a
+  // transient launcher cancel its timer. Eco also waits for a running probe
+  // before opening a starter, so protect the entire early selection period.
+  return eco ? 30_000 : hasProject && restored ? 0 : 5_000;
+}

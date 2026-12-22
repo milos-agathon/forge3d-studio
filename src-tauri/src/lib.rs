@@ -5,10 +5,12 @@
 //! a preview until Phase 2 replaces it with a Three.js solid viewport.
 
 mod commands;
+mod diagnostics;
 mod forge3d;
 mod render;
 mod session;
 mod starters;
+mod terrain_samples;
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -93,7 +95,13 @@ pub fn run() {
             log::info!("recovery snapshots: {}", autosave_dir.display());
             app.manage(AppState::new(autosave_dir));
             app.manage(Forge3dState::new());
-            app.manage(RenderState::new());
+            let health = diagnostics::Diagnostics::start(&data.join("diagnostics"));
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                health.observe_webview(window);
+            }
+            app.manage(RenderState::new().with_diagnostics(health.clone()));
+            app.manage(health);
             spawn_autosave_loop(app.handle().clone());
             Ok(())
         })
@@ -116,6 +124,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            diagnostics::diagnostic_event,
+            diagnostics::support_reports,
             commands::project_state,
             commands::initial_session,
             commands::new_project,
@@ -171,8 +181,15 @@ pub fn run() {
             commands::shell_info,
             commands::capability_table,
         ])
-        .run(context)
-        .expect("failed to start Forge3D Studio");
+        .build(context)
+        .expect("failed to start Forge3D Studio")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(health) = app.try_state::<diagnostics::Diagnostics>() {
+                    health.close();
+                }
+            }
+        });
 }
 
 /// Periodically snapshot unsaved work. Runs off the UI thread: a slow disk

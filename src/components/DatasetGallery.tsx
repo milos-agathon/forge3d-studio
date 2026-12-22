@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { scheduleGallery } from "../state/datasets";
 import { bridge } from "../bridge/env";
 import type { DatasetInfo } from "../bridge/types";
 import { thumbPixels } from "../viewport/datasetThumb";
@@ -24,8 +25,7 @@ export function DatasetGallery({
 
   useEffect(() => {
     let cancelled = false;
-    bridge
-      .datasetList()
+    const stop = scheduleGallery(() => bridge.datasetList()
       .then((entries) => {
         if (!cancelled) setDatasets(entries);
       })
@@ -33,8 +33,9 @@ export function DatasetGallery({
         if (!cancelled) {
           setProblem(cause instanceof Error ? cause.message : String(cause));
         }
-      });
+      }));
     return () => {
+      stop();
       cancelled = true;
     };
   }, []);

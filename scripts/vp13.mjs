@@ -1,3 +1,4 @@
+import { runtimeTar } from "./runtime-archive.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createReadStream } from "node:fs";
@@ -38,7 +39,7 @@ const baselineTar = join(baseline, "published.tgz");
 const pinnedTar = execFileSync("git", ["show", "b36e0a46:vendor/forge3d-web/forge3d-web-d6459a26-studio.tgz"],
   { cwd: root, maxBuffer: 64 * 1024 * 1024 });
 await writeFile(baselineTar, pinnedTar);
-execFileSync("tar", ["-xf", baselineTar, "-C", baseline, "package/dist"]);
+execFileSync(runtimeTar, ["-xf", baselineTar, "-C", baseline, "package/dist"]);
 const baselineDist = join(baseline, "package", "dist");
 const baselinePrefix = "/forge3d-web/vp13-baseline/";
 const serveBaseline = {

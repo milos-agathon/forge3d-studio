@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { bridge } from "../bridge/env";
 import { ModalBackdrop } from "./ModalBackdrop";
 import { engineReadiness, engineVersionLabel } from "../state/engineLabel";
 import { useSession } from "../state/session-context";
@@ -59,6 +61,42 @@ const SHORTCUTS: Array<{ keys: string; action: string }> = [
   { keys: "Ctrl+S", action: "Save" },
   { keys: "Ctrl+O · Ctrl+N", action: "Open / new project" },
 ];
+
+function LocalReports() {
+  const [bundle, setBundle] = useState<Awaited<ReturnType<NonNullable<typeof bridge.supportReports>>>>();
+  const [message, setMessage] = useState("");
+  if (!bridge.supportReports) return null;
+  const text = bundle ? JSON.stringify(bundle, null, 2) : "";
+  const load = () => {
+    setMessage("Reading local reports…");
+    setBundle(undefined);
+    bridge.supportReports?.().then(value => {
+      setBundle(value);
+      setMessage(value.reports.length ? "" : "No recorded failures.");
+    }).catch(() => setMessage("Local reports are unavailable. You can continue working."));
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setMessage("Copied to the clipboard. Nothing was sent.");
+    } catch {
+      setMessage("Clipboard unavailable. Select the report text to copy it.");
+    }
+  };
+  return (
+    <details className="about__reports" onToggle={e => { if (e.currentTarget.open) load(); }}>
+      <summary data-agent-id="about.reports">Local failure reports</summary>
+      <p>Reports stay on this device. Review the build, graphics adapter, activity, memory and recovery details before sharing a copy.</p>
+      {bundle && !bundle.persistent && <p role="alert">Storage unavailable. New reports last only until Studio closes.</p>}
+      {bundle?.persistent && <p>The oldest reports expire when the file reaches {bundle.capBytes / 1024} KiB.</p>}
+      {!!bundle?.reports.length && <>
+        <pre data-agent-id="about.report-text" tabIndex={0} aria-label="Failure report contents">{text}</pre>
+        <button data-agent-id="about.copy-reports" type="button" className="button" onClick={copy}>Copy reports</button>
+      </>}
+      <span role="status">{message}</span>
+    </details>
+  );
+}
 
 export function AboutDialog({ onClose }: { onClose: () => void }) {
   const { info, engine } = useSession();
@@ -137,6 +175,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
           </div>
         </dl>
 
+        <LocalReports />
         <h3 className="about__heading">Keyboard shortcuts</h3>
         <table className="about__shortcuts">
           <tbody>

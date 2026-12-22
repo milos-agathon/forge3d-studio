@@ -23,15 +23,6 @@ const VALID_STATUSES: &[&str] = &[
     "failed",
 ];
 const VALID_SKY_MODELS: &[&str] = &["hosek", "preetham", "aether", "hdri"];
-const VALID_LAYER_TYPES: &[&str] = &[
-    "imagery",
-    "elevationRamp",
-    "vector",
-    "polygon",
-    "graticule",
-    "labels",
-    "plate",
-];
 const VALID_CAPABILITIES: &[&str] = &[
     "render.terrain_still",
     "mesh.camera_projection",
@@ -69,10 +60,9 @@ const VALID_ERROR_CODES: &[&str] = &[
     "stale_session_or_engine",
     "malformed_reply",
     "renderer_failed",
+    "renderer_crashed",
+    "renderer_busy",
 ];
-const VALID_PLANE_CHANNELS: &[&str] = &["beauty", "albedo", "normal", "depth", "plate"];
-const VALID_DTYPES: &[&str] = &["uint8", "float32"];
-const VALID_COLOR_SPACES: &[&str] = &["srgb", "linear_rgb", "world_normal", "linear_depth"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,7 +233,11 @@ fn validate_mesh_report(v: Option<&Value>) -> bool {
     }
     let req_set: BTreeSet<String> = req_ids.into_iter().collect();
     let ren_set: BTreeSet<String> = ren_ids.into_iter().collect();
-    seen == req_set && ren_set == rendered_from_disps
+    seen == req_set
+        && ren_set == rendered_from_disps
+        && obj
+            .get("meshesRendered")
+            .is_none_or(|v| v.as_u64() == Some(ren_set.len() as u64))
 }
 
 pub fn expand_required_capabilities(req: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -276,37 +270,20 @@ pub fn expand_required_capabilities(req: &serde_json::Map<String, Value>) -> Vec
         }
     }
 
-    let mode = quality.and_then(|q| q.get("mode")).and_then(Value::as_str);
     let aov = quality
         .and_then(|q| q.get("aov"))
         .and_then(Value::as_object);
-    if mode == Some("final") {
-        if aov.and_then(|a| a.get("albedo")).and_then(Value::as_bool) == Some(true) {
+    let denoise = quality
+        .and_then(|q| q.get("denoise"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if denoise {
+        caps.insert("denoise.oidn_runtime".to_owned());
+    }
+    for channel in ["albedo", "normal", "depth"] {
+        if denoise || aov.and_then(|a| a.get(channel)).and_then(Value::as_bool) == Some(true) {
             caps.insert("frame.in_memory_aov".to_owned());
-            caps.insert("aov.albedo".to_owned());
-        }
-        if aov.and_then(|a| a.get("normal")).and_then(Value::as_bool) == Some(true) {
-            caps.insert("frame.in_memory_aov".to_owned());
-            caps.insert("aov.normal".to_owned());
-        }
-        if aov.and_then(|a| a.get("depth")).and_then(Value::as_bool) == Some(true) {
-            caps.insert("frame.in_memory_aov".to_owned());
-            caps.insert("aov.depth".to_owned());
-        }
-        if quality
-            .and_then(|q| q.get("denoise"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            for cap in [
-                "denoise.oidn_runtime",
-                "frame.in_memory_aov",
-                "aov.albedo",
-                "aov.normal",
-                "aov.depth",
-            ] {
-                caps.insert(cap.to_owned());
-            }
+            caps.insert(format!("aov.{channel}"));
         }
     }
 
@@ -319,7 +296,7 @@ pub fn expand_required_capabilities(req: &serde_json::Map<String, Value>) -> Vec
                 continue;
             }
             match lobj.get("type").and_then(Value::as_str) {
-                Some("plate") if mode == Some("final") || kind != Some("preview") => {
+                Some("plate") => {
                     caps.insert("frame.in_memory_aov".to_owned());
                     caps.insert("aov.depth".to_owned());
                 }
@@ -503,12 +480,18 @@ fn validate_request(
         }
     }
 
+    let preview = msg.get("kind").and_then(Value::as_str) == Some("preview");
+    if let Some(output) = msg.get("output").filter(|v| !v.is_null()) {
+        if preview || output.as_str().is_none_or(|path| path.trim().is_empty()) {
+            rules.insert("INVALID_OUTPUT".to_owned());
+        }
+    }
+
     if let Some(q_val) = msg.get("quality") {
         let q_ok = q_val.as_object().is_some_and(|q| {
-            let base = matches!(
-                q.get("mode").and_then(Value::as_str),
-                Some("preview" | "final")
-            ) && matches!(q.get("shadows"), Some(Value::Bool(_)))
+            let mode = q.get("mode").and_then(Value::as_str);
+            let base = (mode == Some("final") || (preview && mode == Some("preview")))
+                && matches!(q.get("shadows"), Some(Value::Bool(_)))
                 && matches!(q.get("sky"), Some(Value::Bool(_)))
                 && matches!(q.get("denoise"), Some(Value::Bool(_)))
                 && q.get("aov").and_then(Value::as_object).is_some_and(|aov| {
@@ -548,12 +531,10 @@ fn validate_request(
 
     if let Some(carto_val) = msg.get("cartography") {
         let carto_ok = carto_val.as_array().is_some_and(|layers| {
-            layers.iter().all(|l| {
-                l.as_object().is_some_and(|lo| {
-                    is_non_empty_str(lo.get("id"))
-                        && matches!(lo.get("type").and_then(Value::as_str), Some(t) if VALID_LAYER_TYPES.contains(&t))
-                        && matches!(lo.get("visible"), Some(Value::Bool(_)))
-                })
+            let mut ids = BTreeSet::new();
+            layers.iter().all(|layer| {
+                matches_field(layer, &definitions()["CartographyLayerRequest"])
+                    && layer["id"].as_str().is_some_and(|id| ids.insert(id))
             })
         });
         if !carto_ok {
@@ -649,6 +630,75 @@ fn validate_request(
     expanded
 }
 
+fn compatible_error(status: &str, err: Option<&Value>, receipt: bool) -> bool {
+    let code = err.and_then(|e| e.get("code")).and_then(Value::as_str);
+    // The shell observes an unavailable worker. There is no renderer reply.
+    if matches!(code, Some("renderer_crashed" | "renderer_busy")) {
+        return receipt
+            && status == "failed"
+            && err
+                .and_then(|e| e.get("retryable"))
+                .and_then(Value::as_bool)
+                == Some(true);
+    }
+    match status {
+        "unsupported" => matches!(
+            code,
+            Some(
+                "capability_unsupported"
+                    | "camera_invalid"
+                    | "mesh_missing_or_failed"
+                    | "hdr_invalid_or_missing"
+                    | "ibl_invalid"
+                    | "aov_unavailable"
+                    | "denoise_unavailable"
+                    | "plate_depth_unavailable"
+            )
+        ),
+        "failed" => !matches!(
+            code,
+            Some(
+                "cancelled"
+                    | "stale_session_or_engine"
+                    | "malformed_reply"
+                    | "capability_unsupported"
+            )
+        ),
+        "partial" => {
+            matches!(code, Some("destination_collision" | "publication_io_error"))
+                || (receipt && code == Some("cancelled"))
+        }
+        "cancelled" => code == Some("cancelled"),
+        "stale" => code == Some("stale_session_or_engine"),
+        "malformed" => code == Some("malformed_reply"),
+        _ => true,
+    }
+}
+
+fn valid_plane(p: &serde_json::Map<String, Value>, channels: &mut BTreeSet<String>) -> bool {
+    let Some(channel) = p.get("channel").and_then(Value::as_str) else {
+        return false;
+    };
+    let (dtype, count, space) = match channel {
+        "beauty" | "plate" => ("uint8", 3, "srgb"),
+        "albedo" => ("float32", 3, "linear_rgb"),
+        "normal" => ("float32", 3, "world_normal"),
+        "depth" if as_finite_f64(p.get("invalidSentinel")).is_some_and(|v| v <= 0.0) => {
+            ("float32", 1, "linear_depth")
+        }
+        _ => return false,
+    };
+    channels.insert(channel.to_owned())
+        && is_int(p.get("width")).is_some_and(|w| w >= 1)
+        && is_int(p.get("height")).is_some_and(|h| h >= 1)
+        && p.get("dtype").and_then(Value::as_str) == Some(dtype)
+        && is_int(p.get("channels")) == Some(count)
+        && p.get("colorSpace").and_then(Value::as_str) == Some(space)
+        && p.get("pixelOrigin").and_then(Value::as_str) == Some("top-left")
+        && p.get("sha256")
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(is_sha256_hex))
+}
+
 fn validate_reply(
     msg: &serde_json::Map<String, Value>,
     rules: &mut BTreeSet<String>,
@@ -701,24 +751,30 @@ fn validate_reply(
         rules.insert("INVALID_MESH_REPORT".to_owned());
     }
 
+    if status == Some("ok")
+        && !msg
+            .get("planes")
+            .and_then(Value::as_array)
+            .is_some_and(|planes| {
+                planes
+                    .iter()
+                    .any(|plane| plane.get("channel").and_then(Value::as_str) == Some("beauty"))
+            })
+    {
+        rules.insert("MISSING_BEAUTY_PLANE".to_owned());
+    }
     if let Some(planes_val) = msg.get("planes") {
         if !planes_val.is_null() {
             if let Some(planes) = planes_val.as_array() {
                 let w = is_int(msg.get("width"));
                 let h = is_int(msg.get("height"));
+                let mut channels = BTreeSet::new();
                 for p in planes {
                     let Some(po) = p.as_object() else {
                         rules.insert("INVALID_PLANES".to_owned());
                         break;
                     };
-                    let ok_plane = matches!(po.get("channel").and_then(Value::as_str), Some(c) if VALID_PLANE_CHANNELS.contains(&c))
-                        && matches!(is_int(po.get("width")), Some(pw) if pw >= 1)
-                        && matches!(is_int(po.get("height")), Some(ph) if ph >= 1)
-                        && matches!(po.get("dtype").and_then(Value::as_str), Some(d) if VALID_DTYPES.contains(&d))
-                        && matches!(is_int(po.get("channels")), Some(ch) if (1..=4).contains(&ch))
-                        && matches!(po.get("colorSpace").and_then(Value::as_str), Some(cs) if VALID_COLOR_SPACES.contains(&cs))
-                        && po.get("pixelOrigin").and_then(Value::as_str) == Some("top-left");
-                    if !ok_plane {
+                    if !valid_plane(po, &mut channels) {
                         rules.insert("INVALID_PLANES".to_owned());
                         break;
                     }
@@ -773,6 +829,8 @@ fn validate_reply(
         Some(other) if VALID_STATUSES.contains(&other) => {
             if !validate_error_object(err) {
                 rules.insert("NON_OK_REPLY_REQUIRES_ERROR".to_owned());
+            } else if !compatible_error(other, err, false) {
+                rules.insert("STATUS_ERROR_MISMATCH".to_owned());
             }
             if other == "unsupported" {
                 let has_missing = err
@@ -786,7 +844,7 @@ fn validate_reply(
                 if pub_list.as_ref().is_some_and(|p| !p.is_empty()) {
                     rules.insert("ZERO_FINAL_FILES_VIOLATED".to_owned());
                 }
-            } else if matches!(other, "stale" | "malformed" | "failed") {
+            } else if matches!(other, "cancelled" | "stale" | "malformed" | "failed") {
                 if pub_list.as_ref().is_some_and(|p| !p.is_empty()) {
                     rules.insert("ZERO_FINAL_FILES_VIOLATED".to_owned());
                 }
@@ -850,6 +908,18 @@ fn validate_receipt(
     if msg.contains_key("engineIdentity") && !validate_engine_identity(msg.get("engineIdentity")) {
         rules.insert("INVALID_ENGINE_IDENTITY".to_owned());
     }
+    let kind = msg.get("kind").and_then(Value::as_str);
+    let successful_file = status == Some("ok") && matches!(kind, Some("still" | "keyed-frame"));
+    if let Some(report) = msg.get("meshReport") {
+        if !validate_mesh_report(Some(report)) {
+            rules.insert("INVALID_MESH_REPORT".to_owned());
+        } else if successful_file
+            && report["renderedIds"].as_array().map(Vec::len)
+                != report["requestedIds"].as_array().map(Vec::len)
+        {
+            rules.insert("FINAL_EXPORT_OMITTED_REQUESTED_MESH".to_owned());
+        }
+    }
 
     let rc = validate_unique_str_list(msg.get("requiredCapabilities"));
     let rc_valid = rc.as_ref().is_some_and(|list| {
@@ -886,6 +956,12 @@ fn validate_receipt(
         if status == Some("ok") && pub_set != exp_set {
             rules.insert("OK_RECEIPT_FILE_SET_MISMATCH".to_owned());
         }
+        if successful_file && pub_files.is_empty() {
+            rules.insert("FINAL_SUCCESS_REQUIRES_FILES".to_owned());
+        }
+        if kind == Some("preview") && !(pub_files.is_empty() && exp_files.is_empty()) {
+            rules.insert("PREVIEW_MUST_NOT_PUBLISH".to_owned());
+        }
         if status == Some("partial") && (pub_files.is_empty() || pub_set == exp_set) {
             rules.insert("PARTIAL_REQUIRES_PUBLISHED_PREFIX".to_owned());
         }
@@ -901,6 +977,8 @@ fn validate_receipt(
         Some(other) if VALID_STATUSES.contains(&other) => {
             if !validate_error_object(err) {
                 rules.insert("NON_OK_REPLY_REQUIRES_ERROR".to_owned());
+            } else if !compatible_error(other, err, true) {
+                rules.insert("STATUS_ERROR_MISMATCH".to_owned());
             }
             if other == "unsupported" {
                 let has_missing = err
@@ -914,7 +992,9 @@ fn validate_receipt(
                 if pub_list.as_ref().is_some_and(|p| !p.is_empty()) {
                     rules.insert("ZERO_FINAL_FILES_VIOLATED".to_owned());
                 }
-            } else if matches!(other, "stale" | "malformed" | "failed")
+            } else if (matches!(other, "stale" | "malformed" | "failed")
+                || (other == "cancelled"
+                    && msg.get("kind").and_then(Value::as_str) != Some("keyed-frame")))
                 && pub_list.as_ref().is_some_and(|p| !p.is_empty())
             {
                 rules.insert("ZERO_FINAL_FILES_VIOLATED".to_owned());
@@ -935,6 +1015,114 @@ fn validate_receipt(
         .unwrap_or_default();
     caps.sort();
     caps
+}
+
+// Check field types and closed shapes against the exact declaration embedded
+// at build time. The semantic validators own capability and terminal policy.
+fn definitions() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    &SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../contracts/renderer-contract/v1/schema.json"
+        ))
+        .expect("valid renderer contract schema")
+    })["$defs"]
+}
+
+fn matches_field(value: &Value, schema: &Value) -> bool {
+    if let Some(name) = schema["$ref"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("#/$defs/"))
+    {
+        return matches_field(value, &definitions()[name]);
+    }
+    if schema["oneOf"].as_array().is_some_and(|options| {
+        options
+            .iter()
+            .filter(|option| matches_field(value, option))
+            .count()
+            != 1
+    }) || schema
+        .get("const")
+        .is_some_and(|required| required != value)
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|options| !options.contains(value))
+    {
+        return false;
+    }
+    let matches_type = |t: &Value| match t.as_str() {
+        Some("null") => value.is_null(),
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("boolean") => value.is_boolean(),
+        Some("string") => value.is_string(),
+        Some("number") => as_finite_f64(Some(value)).is_some(),
+        Some("integer") => is_int(Some(value)).is_some(),
+        _ => false,
+    };
+    if let Some(kind) = schema.get("type") {
+        let valid = match kind.as_array() {
+            Some(options) => options.iter().any(matches_type),
+            None => matches_type(kind),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            let required = schema["required"].as_array().is_none_or(|keys| {
+                keys.iter()
+                    .all(|key| key.as_str().is_some_and(|k| map.contains_key(k)))
+            });
+            required
+                && schema.get("propertyNames").is_none_or(|names| {
+                    map.keys()
+                        .all(|key| matches_field(&Value::String(key.clone()), names))
+                })
+                && map
+                    .iter()
+                    .all(|(name, child)| match schema["properties"].get(name) {
+                        Some(spec) => matches_field(child, spec),
+                        None => schema["additionalProperties"] != false,
+                    })
+        }
+        Value::Array(items) => {
+            let n = items.len() as u64;
+            n >= schema["minItems"].as_u64().unwrap_or(0)
+                && n <= schema["maxItems"].as_u64().unwrap_or(u64::MAX)
+                && items.iter().all(|v| matches_field(v, &schema["items"]))
+                && (schema["uniqueItems"] != true
+                    || items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        == items.len())
+        }
+        Value::String(s) => {
+            (s.chars().count() as u64) >= schema["minLength"].as_u64().unwrap_or(0)
+                && schema
+                    .get("pattern")
+                    .is_none_or(|pattern| match pattern.as_str() {
+                        Some("^[0-9a-f]{64}$") => is_sha256_hex(s),
+                        Some(r"\S") => !s.trim().is_empty(),
+                        _ => false,
+                    })
+        }
+        Value::Number(_) => as_finite_f64(Some(value)).is_some_and(|n| {
+            schema["minimum"].as_f64().is_none_or(|limit| n >= limit)
+                && schema["maximum"].as_f64().is_none_or(|limit| n <= limit)
+                && schema["exclusiveMinimum"]
+                    .as_f64()
+                    .is_none_or(|limit| n > limit)
+                && schema["exclusiveMaximum"]
+                    .as_f64()
+                    .is_none_or(|limit| n < limit)
+        }),
+        _ => true,
+    }
 }
 
 pub fn validate_document(doc: &Value) -> ValidationDecision {
@@ -967,6 +1155,15 @@ pub fn validate_document(doc: &Value) -> ValidationDecision {
         _ => Vec::new(),
     };
 
+    let definition = match mtype {
+        Some("render_request") => "RenderRequestMessage",
+        Some("render_reply") => "RenderReplyMessage",
+        Some("job_receipt") => "JobReceiptMessage",
+        _ => unreachable!(),
+    };
+    if rules.is_empty() && !matches_field(doc, &definitions()[definition]) {
+        rules.insert("INVALID_FIELD_SHAPE".to_owned());
+    }
     ValidationDecision {
         valid: rules.is_empty(),
         rule_codes: rules.into_iter().collect(),
@@ -1022,6 +1219,21 @@ mod tests {
         assert!(visible
             .expanded_capabilities
             .contains(&"frame.in_memory_aov".to_owned()));
+
+        let mut preview = base.clone();
+        preview["kind"] = json!("preview");
+        preview["quality"]["mode"] = json!("preview");
+        let preview_caps = validate_document(&preview);
+        assert!(preview_caps.valid, "{preview_caps:?}");
+        assert_eq!(
+            preview_caps.expanded_capabilities,
+            visible.expanded_capabilities
+        );
+        preview["availableCapabilities"] = json!(["render.terrain_still"]);
+        assert_eq!(
+            validate_document(&preview).rule_codes,
+            ["INSUFFICIENT_CAPABILITIES"]
+        );
 
         let mut hidden_doc = base.clone();
         hidden_doc["cartography"][0]["visible"] = json!(false);

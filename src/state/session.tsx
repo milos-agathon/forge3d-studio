@@ -1,7 +1,7 @@
 import { UnsavedDialog, type Decision } from "../components/UnsavedDialog";
 import { commandTiming } from "./commandTiming";
 import {
-  initialPreviewGrid, initialTier, previewProfile, resolveBudget, savePreviewGrid, saveTier, type PerformanceTier,
+  engineProbeDelay, initialPreviewGrid, initialTier, previewProfile, resolveBudget, savePreviewGrid, saveTier, type PerformanceTier,
 } from "./performanceProfile";
 import {
   useCallback,
@@ -144,7 +144,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
   const terrainResolution = previewProfile(tier, requestedResolution).localGrid;
   const [prompt, setPrompt] = useState<{name: string; action: string; respond(decision: Decision): void} | null>(null);
-  const replacing = useRef(false);
   const [presets, setPresets] = useState<ScenePreset[]>([]);
   const [starterTransfer, setStarterTransfer] = useState<SessionApi["starterTransfer"]>(null);
   const downloading = useRef<string | null>(null);
@@ -251,9 +250,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setError(message);
   }, []);
 
+  const recoveryRead = useRef(0);
   const refreshRecovery = useCallback(async () => {
+    const read = ++recoveryRead.current;
     try {
-      setRecovery(await bridge.listRecovery());
+      const snapshots = await bridge.listRecovery();
+      if (read === recoveryRead.current) setRecovery(snapshots);
     } catch (cause) {
       fail(cause);
     }
@@ -284,6 +286,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         .map((asset) => `${asset.id}:${asset.path}:${asset.byteSize}`)
         .join("|")
     : "";
+  const restoredSession = useRef<number | undefined>(undefined);
   const hasProject = Boolean(state);
   useEffect(() => {
     if (!hasProject) {
@@ -304,6 +307,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         ]);
         if (cancelled) return;
         setInfo(shellInfo);
+        restoredSession.current = snapshot?.sessionId;
         snapshots.initialize(snapshot, generation);
         setRecovery(entries);
       } catch (cause) {
@@ -329,11 +333,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // One engine probe per session: the status bar reports whether the renderer
   // can run, without a whole workspace for it.
+  // It needs about 750 MB for a few seconds, so Eco keeps it away from a scene
+  // that is still loading. Rendering runs its own check when it comes first.
+  const engineChecked = useRef(false);
   useEffect(() => {
-    void refreshEngine();
+    if (engineChecked.current) return;
+    const check = () => { engineChecked.current = true; void refreshEngine(); };
+    const delay = engineProbeDelay(budget.eco, hasProject, sessionId === restoredSession.current);
+    if (!delay) { check(); return; }
+    const timer = window.setTimeout(check, delay);
+    return () => window.clearTimeout(timer);
+  }, [budget.eco, hasProject, sessionId, refreshEngine]);
+
+  useEffect(() => {
     void refreshStarters().catch(() => flash("Could not inspect starter data. Open New project to retry."));
     return () => { catalogVersion.current++; };
-  }, [refreshEngine, refreshStarters, flash]);
+  }, [refreshStarters, flash]);
 
   useEffect(() => {
     const reader = autosaveStatusReader(() => bridge.autosaveStatus(), setAutosave);
@@ -359,8 +374,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // Serialize replacement prompts, then recheck identity under the Rust session lock.
   const transition = useCallback(async (action: "new" | "open" | "close" | "restore", value?: string | null) => {
-    if (replacing.current) throw new Error("A project transition is already pending");
-    replacing.current = true;
+    snapshots.beginReplacement();
     try {
       const expectedSession = snapshots.generation;
       const current = await snapshots.projectAfterHistory(expectedSession);
@@ -369,6 +383,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         : action === "open" ? { action, path: value! } : action === "restore" ? { action, id: value! } : { action };
       let decision: import("../bridge").ReplacementGuard["decision"];
       if (current?.dirty) {
+        snapshots.holdReplacementFrames();
         const answer = await new Promise<Decision>(resolve => setPrompt({
           name: current.project.name, action: ({new:"create a project", open:"open a project", close:"close the project", restore:"restore a snapshot"})[action],
           respond(answer) { setPrompt(null); resolve(answer); },
@@ -388,19 +403,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           throw new CommandFailure("stale", "Project changed during confirmation. Review the current edits first.");
       }
       const guard = { expectedSession, expectedSequence: current?.projectSequence, decision };
+      snapshots.holdReplacementFrames();
       setBusy(true);
-      const reply = action === "new" ? await bridge.newProject(null, value ?? null, guard)
+      const reply = action === "new" ? await bridge.newProject(null, value ?? null, guard, terrainResolution)
         : action === "open" ? await bridge.openProject(value!, guard)
         : action === "restore" ? await bridge.restoreRecovery(value!, guard)
         : { sessionId: await bridge.closeProject(guard) };
       if (!replaceProject(reply)) throw new Error("A newer project is already open");
-      await refreshRecovery();
+      // The project has changed. A slow disk must not make New or Open ignore
+      // clicks. A restore still waits, so that its snapshot isn't offered twice.
+      const listed = refreshRecovery();
+      if (action === "restore") await listed;
       return "project" in reply ? reply : null;
     } finally {
-      replacing.current = false;
+      snapshots.endReplacement();
       setBusy(false);
     }
-  }, [snapshots, replaceProject, refreshRecovery]);
+  }, [snapshots, replaceProject, refreshRecovery, terrainResolution]);
   const transitionError = useCallback((error: unknown) => {
     if (!(error instanceof DOMException && error.name === "AbortError")) fail(error);
   }, [fail]);
@@ -1608,7 +1627,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
 
       async requestNewProject() {
-        if (replacing.current) return;
+        if (snapshots.replacing) return;
         if (presets.length === 0) {
           void refreshStarters().catch(() => flash("Could not inspect starter data."));
         }
@@ -1950,6 +1969,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     starterAvailability: async () => (await (starterLookup.current ?? refreshStarters())) ?? [],
     newProjectOpen,
     awaitingReplacementDecision: !!prompt,
+    deferFrame: (session, resume) => snapshots.deferFrame(session, resume),
     info,
     state,
     projectGeneration,

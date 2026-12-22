@@ -3,6 +3,65 @@ import { firstVisibleTerrain, sameCursorTerrain, type ViewportFrame } from "./vi
 type Size = {width: number; height: number};
 type Rect = Size & {left: number; top: number};
 
+/** Queue completion or image load can precede paint. Cross a paint
+ * opportunity and discard callbacks belonging to a retired surface. */
+export function terrainReadiness(host: HTMLElement, nextFrame = (run: () => void) => requestAnimationFrame(run)) {
+  let current: {surface: HTMLElement; id: string} | undefined;
+  let rendered: HTMLImageElement | undefined;
+  function clear() {
+    current = undefined;
+    delete host.dataset.terrainReady;
+  }
+  function retire(surface: HTMLElement) {
+    if (surface === current?.surface) clear();
+  }
+  function reset() {
+    if (!rendered) clear();
+  }
+  function arm(surface: HTMLElement, id: string, completion?: () => Promise<void>) {
+    if (current?.surface === surface && current.id === id) return;
+    clear();
+    const pending = current = {surface, id};
+    const paint = () => {
+      if (current !== pending) return;
+      nextFrame(() => {
+        if (current !== pending) return;
+        nextFrame(() => {
+          if (current !== pending) return;
+          if (surface.hidden || surface.isConnected === false) return clear();
+          host.dataset.terrainReady = "true";
+        });
+      });
+    };
+    if (completion) void completion().then(paint, () => { if (current === pending) clear(); });
+    else paint();
+  }
+  function present(surface: HTMLCanvasElement | undefined, id: string | undefined, completion?: () => Promise<void>) {
+    // Native draws publish no canvas, even when the PNG is already visible.
+    if (rendered) return;
+    if (!surface || surface.hidden || !id) return clear();
+    arm(surface, id, completion);
+  }
+  function watchRendered(image: HTMLImageElement, id: string) {
+    clear();
+    rendered = image;
+    const loaded = () => {
+      if (image.complete && image.naturalWidth && !image.hidden) arm(image, id);
+    };
+    const failed = () => retire(image);
+    image.addEventListener("load", loaded);
+    image.addEventListener("error", failed);
+    loaded();
+    return () => {
+      image.removeEventListener("load", loaded);
+      image.removeEventListener("error", failed);
+      rendered = undefined;
+      retire(image);
+    };
+  }
+  return {present, reset, retire, watchRendered};
+}
+
 /** Opt-in User Timing events for a local performance capture. Never expose a
  * renderer, a file name or an invocation surface through the trace. */
 export function displayTrace(clock: Pick<Performance, "mark" | "clearMarks" | "getEntriesByName"> = performance) {

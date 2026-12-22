@@ -29,13 +29,10 @@ import csv
 import hashlib
 import io
 import json
-import os
 import platform
 import shutil
 import subprocess
-import sys
 import tarfile
-import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -58,11 +55,22 @@ STUDIO_BUILD_SCOPES = [
     "assets",
     "vendor",
     "scripts/package-windows.mjs",
+    "scripts/package-windows-inputs.mjs",
+    "scripts/package-windows-nsis.mjs",
     "scripts/prepare-viewport-runtime.mjs",
+    "contracts/renderer-contract/v1/schema.json",
 ]
 
 STUDIO_AUDIT_EXTRA_SCOPES = [
+    ".gitattributes",
+    ".gitignore",
     "tests",
+    "scripts",
+    "contracts",
+    "samples",
+    "docs/vp18-fixtures",
+    "docs/renderer-contract.md",
+    "docs/phase-one-checks.md",
     ".github/workflows/studio-tauri.yml",
 ]
 
@@ -135,6 +143,26 @@ def hash_tree_entries(root: Path, paths: list[str]) -> dict[str, str | None]:
     return out
 
 
+def locked_runtime(repo: Path, inputs: dict[str, str | None]) -> dict[str, Any]:
+    """The historical control and the integrated shell have different runtime archives."""
+    package = json.loads((repo / "package.json").read_text(encoding="utf-8-sig"))
+    lock = json.loads((repo / "package-lock.json").read_text(encoding="utf-8-sig"))
+    runtime = package["dependencies"]["@forge3d/web"]
+    locked = lock["packages"]["node_modules/@forge3d/web"]
+    if not runtime.startswith("file:vendor/") or locked["resolved"] != runtime:
+        raise ValueError("Wrong runtime tarball")
+    archive = runtime.removeprefix("file:")
+    path = repo / archive
+    if not inputs.get(archive) or not path.resolve().is_relative_to((repo / "vendor").resolve()):
+        raise ValueError("Runtime outside packaging inputs")
+    with path.open("rb") as stream:
+        digest = base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
+    if locked["integrity"] != "sha512-" + digest or sha256_file(path) != inputs[archive]:
+        raise ValueError("Runtime differs from locked archive")
+    return {"path": archive, "bytes": path.stat().st_size, "sha256": inputs[archive],
+            "integrity": locked["integrity"]}
+
+
 def compute_source_fingerprint(sources: dict[str, str | None]) -> str:
     # Exact match with scripts/package-windows.mjs:
     # JSON.stringify(before) with compact separators and sorted keys.
@@ -155,8 +183,9 @@ def compute_tree_digest(
     return sha256_bytes(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def parse_git_status(studio_repo: Path) -> dict[str, list[str]]:
-    raw = git_bytes(studio_repo, "status", "--porcelain=v1", "-z")
+def parse_git_status(studio_repo: Path, *, expand_untracked: bool = True) -> dict[str, list[str]]:
+    raw = git_bytes(studio_repo, "status", "--porcelain=v1", "--no-renames",
+                    "-uall" if expand_untracked else "-unormal", "-z")
     modified: list[str] = []
     deleted: list[str] = []
     untracked: list[str] = []
@@ -273,6 +302,13 @@ def inspect_wheel(wheel_path: Path, expected_sha256: str) -> dict[str, Any]:
     }
 
 
+def selected_python_base(python_exe: Path) -> str:
+    """Identify the selected interpreter, which may differ from this controller."""
+    return run_cmd([str(python_exe), "-I", "-c",
+                    "import sys; print(getattr(sys, '_base_executable', None) or sys.executable)"]
+                   ).stdout.decode("utf-8").strip()
+
+
 def collect_host_info(python_exe: Path) -> dict[str, Any]:
     gpu_info: dict[str, Any] = {}
     try:
@@ -298,7 +334,7 @@ def collect_host_info(python_exe: Path) -> dict[str, Any]:
             return None
 
     py_ver = tool_ver([str(python_exe), "--version"])
-    base_exe = getattr(sys, "_base_executable", None) or str(Path(sys.base_prefix) / "python.exe")
+    base_exe = selected_python_base(python_exe)
     return {
         "os": {
             "system": platform.system(),
@@ -338,8 +374,8 @@ def restore_isolated_studio_snapshot(
     Does NOT modify `studio_repo`.
     """
     if dest_root.exists():
-        shutil.rmtree(dest_root)
-    dest_root.mkdir(parents=True, exist_ok=True)
+        raise FileExistsError(f"Choose an unused snapshot root: {dest_root}")
+    dest_root.mkdir(parents=True)
 
     # 1. Start from an immutable git archive of HEAD (bypassing LFS network smudge;
     #    real local LFS objects are copied explicitly in step 3).
@@ -449,6 +485,9 @@ def verify_tree_against_manifest(root: Path, manifest: dict[str, Any]) -> dict[s
     }
     recomputed_digest = compute_tree_digest(recomputed_build, recomputed_audit, recomputed_lfs)
 
+    if recomputed_digest != studio["treeDigest"]:
+        failures.append({"kind": "tree_digest_mismatch", "expected": studio["treeDigest"],
+                         "actual": recomputed_digest})
     if recomputed_fp != studio["sourceFingerprint"]:
         failures.append({
             "kind": "source_fingerprint_mismatch",
@@ -582,7 +621,8 @@ def parse_lfs_pointer_bytes(data: bytes) -> tuple[str, int] | None:
 
 
 def resolve_local_lfs_object(repo: Path, oid: str) -> Path:
-    obj_path = repo / ".git" / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+    common = Path(git_text(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    obj_path = common / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
     if not obj_path.is_file():
         raise RuntimeError(f"Missing local Git LFS object for oid {oid} in {repo / '.git/lfs/objects'}")
     return obj_path
@@ -608,10 +648,13 @@ def restore_and_verify_full_engine_snapshots(
     dir1 = snap_root / f"engine-{label}-snap-1"
     dir2 = snap_root / f"engine-{label}-snap-2"
 
+    if dir1.exists() or dir2.exists():
+        raise FileExistsError("Choose unused engine snapshot directories")
+
     def _restore_to_disk_and_hash(dest: Path) -> tuple[str, dict[str, str], dict[str, dict[str, Any]], int, int]:
         if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True, exist_ok=True)
+            raise FileExistsError(f"Choose an unused engine snapshot root: {dest}")
+        dest.mkdir(parents=True)
         tar_bytes = git_bytes(engine_repo, *no_lfs, "archive", "--format=tar", commit)
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             tf.extractall(dest, filter="data")
@@ -736,7 +779,9 @@ def main() -> int:
     # 1. Collect Studio manifest
     studio_head = git_text(studio_repo, "rev-parse", "HEAD")
     studio_branch = git_text(studio_repo, "branch", "--show-current")
-    studio_status = parse_git_status(studio_repo)
+    # Enumerate individual untracked inputs below, inside the actual build
+    # and audit scopes. Summarize unrelated output directories by name.
+    studio_status = parse_git_status(studio_repo, expand_untracked=False)
 
     build_paths = collect_studio_paths(studio_repo, STUDIO_BUILD_SCOPES)
     audit_paths = collect_studio_paths(studio_repo, STUDIO_AUDIT_EXTRA_SCOPES)
@@ -746,10 +791,6 @@ def main() -> int:
     lfs_objects = collect_lfs_inventory(studio_repo)
     tree_digest = compute_tree_digest(build_sources, audit_sources, lfs_objects)
 
-    untracked_build_inputs = sorted(
-        p for p in studio_status["untracked"]
-        if any(p == s or p.startswith(s + "/") for s in STUDIO_BUILD_SCOPES + STUDIO_AUDIT_EXTRA_SCOPES)
-    )
     # Expand untracked directories inside build scopes via git ls-files -o --exclude-standard
     untracked_build_raw = git_bytes(
         studio_repo,
@@ -768,13 +809,7 @@ def main() -> int:
         if (studio_repo / rel).is_file()
     }
 
-    tarball_rel = "vendor/forge3d-web/forge3d-web-d0569a15-vp26-studio.tgz"
-    tarball_path = studio_repo / tarball_rel
-    runtime_tarball = {
-        "path": tarball_rel,
-        "bytes": tarball_path.stat().st_size,
-        "sha256": sha256_file(tarball_path),
-    }
+    runtime_tarball = locked_runtime(studio_repo, build_sources)
 
     locks = {
         rel: {"bytes": (studio_repo / rel).stat().st_size, "sha256": sha256_file(studio_repo / rel)}
@@ -839,6 +874,12 @@ def main() -> int:
     for label, check in shell_checks.items():
         if not check["ok"]:
             raise RuntimeError(f"Shell/NSIS manifest check failed for {label}: {check}")
+
+    # The unguarded reference included uncommitted inputs. HEAD alone
+    # cannot prove that the historical service matches the extracted shell.
+    reference = shell_checks["candidateG"]
+    if studio_head != reference["manifestHead"] or source_fingerprint != reference["manifestSourceFingerprint"]:
+        raise RuntimeError("Historical Studio inputs differ from Candidate G")
 
     # 5. Assemble immutable inputs.json
     manifest: dict[str, Any] = {
@@ -962,8 +1003,6 @@ def main() -> int:
 
     # 7. Disposable tamper checks (DoD #3): 1-byte source tamper + LFS pointer tamper
     tamper_copy = snap_root / "disposable-tamper-copy"
-    if tamper_copy.exists():
-        shutil.rmtree(tamper_copy)
     shutil.copytree(snap_a, tamper_copy)
     mismatch_events: list[dict[str, Any]] = []
 

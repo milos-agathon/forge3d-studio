@@ -225,7 +225,7 @@ export async function edgeCases({fixture,pose,ev,wait,click,rgba,button,native,i
     await pose([0,0,5]);
     await wait(S+".objects.length==="+count);
     await ev(`{const runtime=${D}.terrainViewport.diagnosticRuntime;
-      window.vp12Reads={readObjectMask:0,readPixelDepth:0};
+      window.vp12Reads={pickPixel:0};
       for(const name of Object.keys(vp12Reads)) {
         const read=runtime[name].bind(runtime);
         runtime[name]=(...args)=>{vp12Reads[name]++;return read(...args)};
@@ -238,7 +238,7 @@ export async function edgeCases({fixture,pose,ev,wait,click,rgba,button,native,i
     }
     const slots=await ev(S+".materialSlots");assert.equal(slots,2);
     const reads=await ev("vp12Reads");
-    assert.ok(reads.readObjectMask && reads.readPixelDepth, "centre diagonal must take the raster depth path");
+    assert.ok(reads.pickPixel, "centre diagonal must read the GPU pick pixel");
     report.crowds.push({count,slots,samples,reads});
   }
   report.distinct=[];

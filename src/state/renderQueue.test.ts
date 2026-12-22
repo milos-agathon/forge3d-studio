@@ -297,6 +297,17 @@ const plateDecision = evaluateRenderAdmission(plateProj, public1531, "still", "f
 check("public 1.53.1 rejects visible plate", !plateDecision.admitted);
 equal("visible plate rejection code", plateDecision.error?.code, "plate_depth_unavailable");
 
+const previewPlate = evaluateRenderAdmission(plateProj, public1531, "preview");
+equal("visible preview plate depth", previewPlate.requiredCapabilities.join(","), plateDecision.requiredCapabilities.join(","));
+equal("preview plate gets a specific refusal", previewPlate.error?.code, "plate_depth_unavailable");
+check("preview plate cannot bypass missing depth", !previewPlate.admitted);
+check("ordinary preview may use final quality", evaluateRenderAdmission(ordinaryProj, public1531, "preview", "final").admitted);
+for (const kind of ["still", "keyed-frame"] as const) {
+  const wrongQuality = evaluateRenderAdmission(ordinaryProj, public1531, kind, "preview");
+  check(`reject preview quality for ${kind}`, !wrongQuality.admitted && wrongQuality.status === "malformed");
+  equal(`export quality error for ${kind}`, wrongQuality.error?.code, "malformed_reply");
+}
+
 // Hidden plate does NOT expand depth
 const hiddenPlateProj = baseProject();
 hiddenPlateProj.cartography = [{ id: "p1", name: "Plate", type: "plate", visible: false }];
@@ -308,6 +319,13 @@ equal(
 check(
   "public 1.53.1 admits hidden plate still",
   evaluateRenderAdmission(hiddenPlateProj, public1531, "still", "final").admitted,
+);
+
+hiddenPlateProj.render.stillDenoise = true;
+hiddenPlateProj.render.stillAov.depth = true;
+check(
+  "hidden plate and project-only passes leave the ordinary preview available",
+  evaluateRenderAdmission(hiddenPlateProj, public1531, "preview").admitted,
 );
 
 // Denoise with all AOV toggles off expands OIDN + albedo + normal + depth + frame.in_memory_aov

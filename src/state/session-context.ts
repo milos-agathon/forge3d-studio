@@ -35,6 +35,7 @@ export interface SessionApi {
   error: string | null;
   notice: string | null;
   busy: boolean;
+  deferFrame(session: number | undefined, resume: () => void): boolean;
   /** Active manipulation tool. UI state, not project state. */
   tool: Tool;
   setTool(tool: Tool): void;

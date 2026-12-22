@@ -192,12 +192,11 @@ impl AutosaveStore {
 
     /// Drop the oldest snapshots, keeping `keep` per source project.
     pub fn prune(&self, keep: usize) -> Result<usize, StudioError> {
-        let mut by_source: std::collections::HashMap<Option<String>, Vec<RecoveryEntry>> =
-            std::collections::HashMap::new();
+        let mut by_source = std::collections::HashMap::new();
         for entry in self.list()? {
             by_source
-                .entry(entry.source_path.clone())
-                .or_default()
+                .entry((entry.project_id.clone(), entry.source_path.clone()))
+                .or_insert_with(Vec::new)
                 .push(entry);
         }
         let mut removed = 0;

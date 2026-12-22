@@ -64,7 +64,10 @@ function instrument(){
     return device;
   };
   window.__planeLoss=()=>{
-    const device=marks.devices.at(-1)?.deref();
+    // The newest device can be the one prepared for the next project.
+    const shown=[...document.querySelectorAll(".viewport-canvas")].map(canvas=>
+      canvas.getContext("webgpu")?.getConfiguration()?.device).find(Boolean);
+    const device=shown??marks.devices.at(-1)?.deref();
     if(!device)throw Error("No GPU device");
     const onResize=()=>{
       window.removeEventListener("resize",onResize);

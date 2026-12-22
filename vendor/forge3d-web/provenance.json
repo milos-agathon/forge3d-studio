@@ -1,22 +1,22 @@
 {
   "source": "https://github.com/milos-agathon/forge3d-web",
-  "pullRequest": 81,
-  "commit": "d0569a1559b804ae1775ae27a44487d61f7d7b30",
-  "tree": "9c4467f06ea241d8ee4507d019402af6f2fc21a4",
-  "package": "forge3d-web-d0569a15-vp26-studio.tgz",
-  "patch": "vp26-runtime.patch",
-  "patchSha256": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
+  "branch": "phase2/async-pipelines",
+  "commit": "dd577fa342c209ab713e91323729994ffb51c9b6",
+  "tree": "20924f6b54b589a7341d1a4ddf24035905cc3863",
+  "package": "forge3d-web-dd577fa3-p2async-studio.tgz",
   "portedPatches": {
     "vp13-materials.patch": "25ee19dd6eacc6cafb84bf06d39e446ade0024ee9585dea02d75ade370560f78",
-    "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9"
+    "vp15-polygon-opacity.patch": "06f0367f8dff1e0b546bc946f16c79dcb9d826bbe3be2119055cd445a52367d9",
+    "vp26-runtime.patch": "9e87d98e5d38fabc5d593349f452395a0ccfd8106af00401dc59bd9339fb9edb",
+    "p04-vector-rows.patch": "163b322241853c89565222a8e0d9973f1572d7a41cb05a76a0f730ffba260e24"
   },
-  "sha256": "e1bde691b9f91befbb9076af57e7f8b9c5ae8ae70bedb6803ecfbdb90a6c9f96",
-  "integrity": "sha512-8tQWdfy/lL+dK1wPrEAofW/A3z9pEig/3jZVQDtp3yS1rHygH/OkH0CuvPiU7smw+0LDn1VnI9yDS86VbvOSxA==",
+  "sha256": "c11f331707607193880061435c5ed5ae4acbaf776256ebfd4f06abf21d625aa2",
+  "integrity": "sha512-/KEATkTB56DUT1zfmoe0LzA4Jvn73C9IrU8VrQiEH4+CDKS9yIX1zwPkRvCLOEEwO2jpJCRlakr7KQLt7lLOyQ==",
   "artifacts": {
-    "dist/index.js": "0a6241ed62dd31a5f6e38a9ed65bc8d2f50c5b2c0a7c7db3df54e3b11854b276",
-    "dist/forge3d_web.js": "dc5a13ca6e642a4044b43c946af5f3943ace09552072d25e46c00716f2439af2",
-    "dist/forge3d_web_bg.wasm": "f94f3e8bda4d122a900332ab8fb1ecfe5c789d296ee0fa7da99f9e874f923ce8",
-    "types/index.d.ts": "dd105f2ae95e50d15284dfff4845480d589a5cd2853c8f78100f5fc3b8101c74",
+    "dist/index.js": "3d6a7cfc161d957755040f694508f1a373d225209c425cde63e87effa232be62",
+    "dist/forge3d_web.js": "729e92a803a6da25638cbeec55577217359c5eba013689974859750d242d18a9",
+    "dist/forge3d_web_bg.wasm": "1567ca28f902c8f9eeef34a14241677186a907049ee020ed9f5f33ff6266e5f4",
+    "types/index.d.ts": "7a9f6829ab015c90f9ff816e91c384b70d5ee67e5d95af2a4f6dc645e7656195",
     "types/scatter-types.d.ts": "38793dc327f079611e5f6c01da93f92e4d7edc0bf129b3c90ce5c56011adf081",
     "types/vector-types.d.ts": "7f04a30c42ded40b9c7ee6b7887ab3501e6cd3ace4cda0c80464fd6cc1e957be"
   },
@@ -38,13 +38,18 @@
     "node": "v24.4.0",
     "npm": "11.6.2",
     "typescript": "Version 6.0.3",
-    "wasmPack": "wasm-pack 0.15.0",
+    "wasmPack": "replaced by scripts/build-wasm-offline.ps1",
     "wasmBindgen": "wasm-bindgen 0.2.122",
     "wasmOpt": "wasm-opt version 117 (version_117)",
     "wasmOptFlags": [
       "-O"
     ],
-    "cargoLockSha256": "f1c883fdff768e5dd5a98a8449912e807cc3e503f0d6717c37b77d5198307fc2",
+    "cargoLockSha256": "d71974484962e1960799b696dec9d8a894f5752f77c908b37da321b02ef4f772",
     "npmLockSha256": "173c995bf187b2df57ec23c76413b7982b12e92de008098e19f745b277f7fefd"
+  },
+  "wgpu": {
+    "version": "29.0.3",
+    "patch": "wgpu-29.0.3-async.patch",
+    "patchSha256": "fcf5d1487ea47e5a3cdd3773c7116b8ad4adc0d4cfcbc9b3981df0301702809d"
   }
 }

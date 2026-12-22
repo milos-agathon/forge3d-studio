@@ -287,21 +287,28 @@ def proof_inputs():
                  for name in ("Cargo.lock", "Cargo.toml", "build.rs", "transactions.rs"))
     files.extend(REPO / "docs/vp18-fixtures" / name
                  for name in ("A.studio3d", "west.tif", "east.tif", "survey.geojson"))
-    files.extend(p for p in (REPO / "scripts/phase-e").iterdir()
-                 if p.suffix in {".py", ".mjs", ".ps1", ".json"})
+    for folder in ("scripts/phase-a", "scripts/phase-e", "contracts/renderer-contract/v1"):
+        files.extend(p for p in (REPO / folder).iterdir()
+                     if p.suffix in {".py", ".mjs", ".ps1", ".json"})
+    files.extend((REPO / "contracts/renderer-contract/v1/fixtures").rglob("*.json"))
     files.extend(REPO / "scripts" / p for p in (
         "package-windows-inputs.mjs", "package-windows-nsis.mjs", "prepare-viewport-runtime.mjs",
         "rev3/command-harness.mjs", "rev3/gpu-inventory.mjs", "rev3/vp11_release.mjs",
-        "viewport-desktop.mjs",
+        "viewport-desktop.mjs", "runtime-archive.mjs", "rev3/verify_ci.py", "rev3/checks.py",
+        "rev3/merged-contracts.json", "rev3/merged_contracts.py", "rev3/command-harness.test.mjs",
         "vp01/cdp.mjs", "vp01/fixture.mjs", "vp01/startup.mjs", "vp03/cog.mjs",
         "vp03/desktop.mjs", "vp03/identity.mjs", "vp04/fixtures.mjs", "vp04/hover.mjs",
         "vp07-page.mjs", "vp11.mjs", "vp11-sidebar.mjs", "vp11-timing.mjs",
         "vp13/fixture.mjs", "vp14/fixture.mjs", "vp30-33/fixtures.mjs",
-        "vp30-33/page.mjs", "vp30-33/release.mjs",
+        "vp30-33/page.mjs", "vp30-33/release.mjs", "p02/renderer-evidence.mjs",
     ))
     files.extend(REPO / p for p in (
         ".github/workflows/studio-tauri.yml", "crates/studio-core/tests/performance.rs", "tests/test_phase_f_release.py",
         "docs/forge3d-studio-release-roadmap.html", "docs/vp11-results.json", "docs/vp34.md",
+        "docs/renderer-contract.md", "crates/studio-core/src/renderer_contract.rs",
+        "crates/studio-core/examples/validate_contract.rs", "tests/test_phase_a_contract_conformance.py",
+        "tests/test_phase_e_qualification.py", "tests/test_phase1_inputs.py", "tests/test_phase1_measurement.py",
+        "tests/test_defect_gate.py",
         "src-tauri/icons/icon.ico", "src-tauri/icons/32x32.png",
     ))
     return checked_files(REPO, files)

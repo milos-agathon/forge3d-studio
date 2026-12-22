@@ -18,7 +18,6 @@ import copy
 import hashlib
 import json
 import subprocess
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -392,6 +391,34 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
     r9b["expectedCapabilities"] = ["render.terrain_still"]
     files["valid/features/09b_hidden_plate.request.json"] = r9b
 
+    # Include the plate's overlays and all typed variants of CartographyLayerHandoff.
+    stack = base_request("req-layer-stack")
+    stack["cartography"] = [
+        {"id": "relief", "type": "relief", "visible": True, "name": "Terrain"},
+        {"id": "ramp", "type": "elevationRamp", "visible": True,
+         "colormap": "terrain", "strength": 0.6, "legend": True},
+        {"id": "photo", "type": "imagery", "visible": True, "opacity": 0.5,
+         "path": "assets/ortho.tif", "preserveColors": False, "despeckle": True},
+        {"id": "roads", "type": "vector", "visible": True, "path": "assets/roads.gpkg",
+         "colour": [0.2, 0.4, 0.8, 1.0], "widthPx": 3.0, "legendField": "class"},
+        {"id": "area", "type": "polygon", "visible": True,
+         "path": "assets/area.gpkg", "colour": [0.2, 0.5, 0.3, 0.75]},
+        {"id": "names", "type": "labels", "visible": True, "source": "roads", "field": "name",
+         "colour": [0.3, 0.3, 0.2, 1.0], "path": "assets/roads.gpkg", "sizePx": 14.0},
+        {"id": "lines", "type": "graticule", "visible": True,
+         "intervalDeg": 1.0, "colour": [0.3, 0.3, 0.2, 0.6], "widthPx": 1.0, "labels": False},
+        {"id": "page", "type": "plate", "visible": True, "title": "Terrain",
+         "caption": "Height in metres", "northArrow": False, "scaleBar": True, "legend": False},
+    ]
+    stack["expectedCapabilities"] = sorted([*r9["expectedCapabilities"], "frame.terrain_projection"])
+    files["valid/features/09c_layer_stack.request.json"] = stack
+
+    # The service composites visible plates even in in-memory previews.
+    preview = copy.deepcopy(r9)
+    preview.update(kind="preview", requestId="req-preview-plate", output=None)
+    preview["quality"]["mode"] = "preview"
+    files["valid/features/09d_preview_plate.request.json"] = preview
+
     # 10. keyed_frame
     r10 = base_request("req-keyed-frame-0005")
     r10["kind"] = "keyed-frame"
@@ -499,6 +526,25 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
             "retryable": False,
         },
     }
+
+    # Match the shell's failure reports. A worker cannot describe its own exit.
+    for reason, message in (
+        ("renderer_crashed", "The renderer exited unexpectedly."),
+        ("renderer_busy", "The renderer is busy."),
+    ):
+        failure = copy.deepcopy(files["valid/policies/receipt_ok_still.json"])
+        failure.update(status="failed", publishedFiles=[],
+                       error={"code": reason, "message": message, "retryable": True})
+        files[f"valid/policies/receipt_{reason}.json"] = failure
+    for suffix, sample, committed in (
+        ("still", "receipt_ok_still", "C:/exports/still.json"),
+        ("keyed", "receipt_partial_sequence", "C:/exports/seq/frame_0005_depth.png"),
+    ):
+        stopped = copy.deepcopy(files[f"valid/policies/{sample}.json"])
+        stopped.update(status="partial", publishedFiles=[committed], error={
+            "code": "cancelled", "message": "Stopped after publishing one file.", "retryable": False,
+        })
+        files[f"valid/policies/receipt_partial_cancel_{suffix}.json"] = stopped
 
     # --- Malformed / Policy-Violating Fixtures (must be rejected identically by Python & Rust) ---
     files["malformed/01_invalid_json.json"] = "{ not valid json"
@@ -624,7 +670,184 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
     m22["frameIndex"] = None
     files["malformed/22_keyed_receipt_missing_frame_index.json"] = m22
 
+    # Each semantic fault starts from a real golden example. Retain the
+    # original 22 negative controls and all v1 requests and responses.
+    def mutate(name, example, path, value):
+        example_doc = copy.deepcopy(files["valid/" + example + ".json"])
+        owner = example_doc
+        for key in path[:-1]:
+            owner = owner[key]
+        owner[path[-1]] = value
+        files["malformed/" + name + ".json"] = example_doc
+
+    depth = "features/07_aov_depth.reply.ok"
+    mutate("23_depth_is_not_bytes", depth, ("planes", 1, "dtype"), "uint8")
+    mutate("24_depth_is_not_srgb", depth, ("planes", 1, "colorSpace"), "srgb")
+    mutate("25_positive_invalid_depth", depth, ("planes", 1, "invalidSentinel"), 1.0)
+    mutate("26_depth_is_scalar", depth, ("planes", 1, "channels"), 3)
+    mutate("27_repeated_plane", depth, ("planes", 1), beauty_plane())
+    mutate("28_missing_beauty", depth, ("planes",), [])
+    mutate("29_illegal_channel_type", depth, ("planes", 0, "channel"), [])
+    mutate("30_cancelled_after_publish", "policies/reply_cancelled", ("publishedFiles",), ["C:/exports/still.png"])
+    mutate("31_cancelled_still_receipt", "policies/receipt_ok_still", ("status",), "cancelled")
+    files["malformed/31_cancelled_still_receipt.json"]["error"] = files["valid/policies/reply_cancelled.json"]["error"]
+    mutate("32_wrong_partial_error", "policies/receipt_partial_sequence", ("error", "code"), "malformed_reply")
+    mutate("33_missing_plane_hash", depth, ("planes", 0, "sha256"), "not-a-digest")
+    mutate("34_invalid_status_type", "policies/reply_failed", ("status",), {})
+    mutate("35_bad_error_type", "policies/reply_failed", ("error", "code"), [])
+    mutate("36_stale_with_files", "policies/reply_stale", ("publishedFiles",), ["C:/exports/still.png"])
+    mutate("37_malformed_with_files", "policies/reply_malformed", ("publishedFiles",), ["C:/exports/still.png"])
+    mutate("38_sequence_overflow", depth, ("sequence",), 1 << 63)
+    mutate("39_wrong_cancel_error", "policies/reply_cancelled", ("error", "code"), "renderer_failed")
+    mutate("40_wrong_status_for_stale", "policies/reply_stale", ("error", "code"), "cancelled")
+    mutate("41_empty_final_success", "policies/receipt_ok_still", ("expectedFiles",), [])
+    files["malformed/41_empty_final_success.json"]["publishedFiles"] = []
+    mutate("42_unrendered_final_mesh", "policies/receipt_ok_still", ("meshReport",), m16["meshReport"])
+    mutate("43_unsupported_cancelled", "policies/reply_unsupported", ("error", "code"), "cancelled")
+    mutate("44_failed_stale", "policies/reply_failed", ("error", "code"), "stale_session_or_engine")
+    mutate("45_preview_published_files", "policies/receipt_ok_still", ("kind",), "preview")
+    plate_request = "features/09_plate.request"
+    mutate("46_plate_legend_string", plate_request, ("cartography", 0, "legend"), "false")
+    mutate("47_plate_title_object", plate_request, ("cartography", 0, "title"), {"hidden": True})
+    mutate("48_plate_scale_number", plate_request, ("cartography", 0, "scaleBar"), 1)
+    mutate("49_plate_wrong_layer_field", plate_request, ("cartography", 0, "widthPx"), 1.0)
+    mutate("50_repeated_layer", plate_request, ("cartography",), r9["cartography"] * 2)
+    mutate("51_plate_unknown_field", plate_request, ("cartography", 0, "nortArrow"), False)
+    layers = "features/09c_layer_stack.request"
+    mutate("52_imagery_opacity", layers, ("cartography", 2, "opacity"), 1.1)
+    mutate("53_vector_colour", layers, ("cartography", 3, "colour"), [0, 0, 0])
+    mutate("54_label_font_size", layers, ("cartography", 5, "sizePx"), 5.0)
+    mutate("55_graticule_interval", layers, ("cartography", 6, "intervalDeg"), 0)
+    preview_request = "features/09d_preview_plate.request"
+    mutate("56_preview_with_output", preview_request, ("output",), "C:/exports/still.png")
+    mutate("57_still_preview_quality", plate_request, ("quality", "mode"), "preview")
+    mutate("58_keyed_preview_quality", "features/10_keyed_frame.request", ("quality", "mode"), "preview")
+    mutate("59_blank_output", plate_request, ("output",), "   ")
+    for index, name in enumerate(("plate", "albedo", "normal", "depth", "denoise"), start=60):
+        request = copy.deepcopy(preview)
+        del request["expectedCapabilities"]
+        request["availableCapabilities"] = ["render.terrain_still"]
+        if name != "plate":
+            request["cartography"][0]["visible"] = False
+            if name == "denoise":
+                request["quality"]["denoise"] = True
+                request["availableCapabilities"].append("denoise.oidn_runtime")
+            else:
+                request["quality"]["aov"][name] = True
+        files[f"malformed/{index}_preview_no_planes_{name}.json"] = request
+    mutate("65_worker_exit_as_reply", "policies/reply_failed", ("error",),
+           files["valid/policies/receipt_renderer_crashed.json"]["error"])
+    mutate("66_busy_as_reply", "policies/reply_failed", ("error",),
+           files["valid/policies/receipt_renderer_busy.json"]["error"])
+    mutate("67_cancel_partial_reply", "policies/reply_partial", ("error", "code"), "cancelled")
+    mutate("68_cancel_before_first_link", "policies/receipt_partial_cancel_still", ("publishedFiles",), [])
+    mutate("69_cancel_after_all_links", "policies/receipt_partial_cancel_keyed", ("publishedFiles",),
+           files["valid/policies/receipt_partial_cancel_keyed.json"]["expectedFiles"])
+    mutate("70_exit_after_publication", "policies/receipt_renderer_crashed", ("publishedFiles",),
+           ["C:/exports/still.json"])
+    mutate("71_worker_exit_no_retry", "policies/receipt_renderer_crashed", ("error", "retryable"), False)
+    mutate("72_busy_no_retry", "policies/receipt_renderer_busy", ("error", "retryable"), False)
     return files
+
+
+FEATURES = ("ordinary_still", "mesh", "hdri", "non_default_ibl", "aov_albedo", "aov_normal",
+            "aov_depth", "denoise", "plate", "keyed_frame")
+
+
+def audit_features(fixtures, matrix, schema):
+    """Check links that cannot be inferred by validating documents separately."""
+    if (matrix["contractVersion"] != schema["properties"]["contractVersion"]["const"]
+            or set(matrix["capabilities"]) != set(schema["$defs"]["CapabilityId"]["enum"])
+            or [item["id"] for item in matrix["features"]] != list(FEATURES)):
+        raise ValueError("Inconsistent renderer feature inventory")
+    records = {}
+    for number, item in enumerate(matrix["features"], 1):
+        feature = item["id"]
+        prefix = f"valid/features/{number:02}_{feature}"
+        paths = [f"{prefix}.{suffix}.json" for suffix in ("request", "reply.ok", "reply.error")]
+        if not all(name in fixtures for name in paths):
+            raise ValueError(f"{feature} is missing a golden example")
+        req, ok, error = (fixtures[name] for name in paths)
+        expected = set(item["expandedCapabilities"])
+        stem = req["output"].removesuffix(".png")
+        publications = {path.replace("<stem>", stem).replace("<frame_stem>", stem) for path in item["outputFiles"]}
+        planes = {p["path"] for p in ok["planes"]}
+        requested = {mesh["objectId"] for mesh in req["meshes"]}
+        report = ok.get("meshReport") or {}
+        checks = {
+            "identity": all(req[key] == ok[key] == error[key] for key in
+                            ("contractVersion", "requestId", "sessionId", "revision", "sequence"))
+                        and req["contractVersion"] == matrix["contractVersion"],
+            "definition": all(item[key] for key in ("requiredProjectInputs", "units", "failureMode", "outputFiles")),
+            "capabilities": set(item["directCapabilities"]) <= expected <= set(matrix["capabilities"])
+                            and set(req["expectedCapabilities"]) == expected,
+            "dimensions": (req["width"], req["height"]) == (ok["width"], ok["height"]),
+            "publication": ok["status"] == "ok" and not ok["error"] and set(ok["publishedFiles"]) == publications
+                           and planes == {p for p in publications if p.endswith(".png")},
+            "subjects": requested == set(report.get("renderedIds", [])) == set(report.get("requestedIds", [])),
+            "failure": error["status"] != "ok" and bool(error.get("error")) and error["publishedFiles"] == []
+                       and set((error.get("error") or {}).get("missingCapabilities") or []) <= expected,
+        }
+        problems = [k for k, passed in checks.items() if not passed]
+        if problems:
+            raise ValueError(f"{feature} does not meet {problems}")
+        records[feature] = {"fixtures": paths, "checks": checks, "expectedCapabilities": sorted(expected),
+                            "publishedFiles": sorted(publications), "failureCode": error["error"]["code"]}
+    return records
+
+
+def field_cases(fixtures, schema):
+    """Mutate each published field independently, including optional metadata."""
+    definitions = schema["$defs"]
+    roots = {"render_request": "RenderRequestMessage", "render_reply": "RenderReplyMessage",
+             "job_receipt": "JobReceiptMessage"}
+    cases = {}
+    seen = set()
+
+    def example(name, obj, document, steps):
+        desc = definitions[name]
+        if not isinstance(obj, dict) or "properties" not in desc:
+            return
+        if name not in seen or name == "CartographyLayerRequest":
+            seen.add(name)
+            for kind, fields in [("type", desc["properties"]), ("missing", desc.get("required", [])),
+                                 ("extra", [] if desc.get("additionalProperties") else ["unrecognized"])]:
+                for field in fields:
+                    case = f"{name}.{field}.{kind}.json"
+                    # Check each layer option on a valid owner. Mutating an
+                    # absent option on a different layer tests only its name.
+                    if case in cases or (name == "CartographyLayerRequest" and kind == "type" and field not in obj):
+                        continue
+                    copy_doc = copy.deepcopy(document)
+                    target = copy_doc
+                    for step in steps:
+                        target = target[step]
+                    if kind == "missing":
+                        del target[field]
+                    else:
+                        # Every object field itself has required children.
+                        target[field] = {}
+                    cases[case] = copy_doc
+        for field, spec in desc["properties"].items():
+            child = obj.get(field)
+            if isinstance(child, list):
+                item = spec.get("items", {}).get("$ref")
+                if item:
+                    for idx, value in enumerate(child):
+                        example(item.split("/")[-1], value, document, steps + [field, idx])
+            elif isinstance(child, dict):
+                for option in spec.get("oneOf", [spec]):
+                    if "$ref" in option:
+                        example(option["$ref"].split("/")[-1], child, document, steps + [field])
+
+    for path in sorted(fixtures):
+        if path.startswith("valid/"):
+            document = fixtures[path]
+            example(roots[document["messageType"]], document, document, [])
+    missing = {name for name, obj in definitions.items() if "properties" in obj} - seen
+    if missing:
+        raise ValueError(f"No valid example reaches {sorted(missing)}")
+    return cases
 
 
 def normalize_keys(mapping: dict[str, Any], root: Path) -> dict[str, Any]:
@@ -672,26 +895,51 @@ def main() -> int:
             dest.write_text(text, encoding="utf-8")
         fixture_digests[rel] = hashlib.sha256(dest.read_bytes()).hexdigest()
 
+    schema = json.loads((contract_dir / "schema.json").read_text(encoding="utf-8"))
+    features = audit_features(fixtures,
+                              json.loads((contract_dir / "capability-matrix.json").read_text(encoding="utf-8")),
+                              schema)
+    mutations = field_cases(fixtures, schema)
+    audit_dir = out_dir / "field-cases"
+    audit_dir.mkdir(exist_ok=False)
+    for name, document in mutations.items():
+        (audit_dir / name).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
     # 2. Run Python schema reader
     py_proc = subprocess.run(
-        [str(py_exe), str(contract_dir / "python_validator.py"), str(fixtures_dir)],
+        [str(py_exe), str(contract_dir / "python_validator.py"), str(fixtures_dir), str(audit_dir)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         check=True,
     )
+    (out_dir / "python-decisions.json").write_text(py_proc.stdout, encoding="utf-8")
     py_results = normalize_keys(json.loads(py_proc.stdout), fixtures_dir)
 
     # 3. Run Rust schema reader (`studio-core --example validate_contract`)
     rust_proc = subprocess.run(
-        ["cargo", "run", "-q", "-p", "studio-core", "--example", "validate_contract", "--", str(fixtures_dir)],
+        ["cargo", "run", "-q", "--locked", "-p", "studio-core", "--example", "validate_contract", "--",
+         str(fixtures_dir), str(audit_dir)],
         cwd=str(wt),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         check=True,
     )
+    (out_dir / "rust-decisions.json").write_text(rust_proc.stdout, encoding="utf-8")
+    (out_dir / "rust-build.log").write_text(rust_proc.stderr, encoding="utf-8")
     rust_results = normalize_keys(json.loads(rust_proc.stdout), fixtures_dir)
+
+    fields = {}
+    for name in sorted(mutations):
+        path = (audit_dir / name).resolve()
+        py, native = py_results.pop(path.as_posix(), None), rust_results.pop(path.as_posix(), None)
+        fields[name] = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "python": py, "rust": native,
+                        "passed": bool(py and py == native and py["valid"] is False and py["ruleCodes"])}
+    (out_dir / "field-audit.json").write_text(json.dumps(fields, indent=2) + "\n", encoding="utf-8")
+    rejected = [name for name, result in fields.items() if not result["passed"]]
+    if rejected:
+        raise ValueError(f"Unverified field rejections: {rejected}")
 
     # 4. Compare every single fixture decision between Python and Rust
     all_keys = sorted(set(py_results.keys()) | set(rust_results.keys()))
@@ -739,9 +987,12 @@ def main() -> int:
             "totalFixtures": len(all_keys),
             "validFixtures": valid_count,
             "malformedFixtures": malformed_count,
+            "fieldRejections": len(fields),
+            "declaredFields": sum(name.endswith(".type.json") for name in fields),
             "readerDisagreements": 0,
             "identicalDecisions": True,
         },
+        "features": features,
         "fixtureDigests": fixture_digests,
         "decisions": {
             rel: {
@@ -764,6 +1015,7 @@ def main() -> int:
         "totalFixtures": len(all_keys),
         "validFixtures": valid_count,
         "malformedFixtures": malformed_count,
+        "fieldRejections": len(fields),
         "identicalPythonAndRustDecisions": True,
         "outDir": str(out_dir),
     }, indent=2))

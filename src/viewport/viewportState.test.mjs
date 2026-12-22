@@ -6,8 +6,8 @@ import * as forge from "@forge3d/web";
 import { buildPolygonMesh, placePolygons } from "./polygonMesh.ts";
 import { compileVectorPacket } from "../../node_modules/@forge3d/web/dist/vector-geometry.js";
 import { prepareFill, orderFills, addMapFills } from "./mapPolygons.ts";
-import { Color, Vector3 } from "three";
-import { buildObjects, updateFaces, submitObjectBatches, objectMaskBatches, helperVectors } from "./viewportObjects.ts";
+import { Color, Frustum, Matrix4, Vector3, WebGPUCoordinateSystem } from "three";
+import { buildObjects, orderedObjectDraws, updateFaces, submitObjectBatches, helperVectors } from "./viewportObjects.ts";
 import { TerrainDataset } from "@forge3d/web";
 import { queryTerrainDataset } from "./forge3dWebMapping.ts";
 import { worldPosition } from "./cartography.ts";
@@ -15,7 +15,7 @@ import {
   cameraInput, runtimeToStudio, studioToRuntime, terrainInput, terrainSamplePoint, terrainTransform,
 } from "./forge3dWebMapping.ts";
 import {
-  assetRevision, boundedTerrainResolution, cameraTarget, modellingGridVisible, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
+  assetRevision, boundedTerrainResolution, neighbourTerrainGrids, cameraTarget, modellingGridVisible, nativeRenderView, sameCursorTerrain, validateTerrainPreview,
   viewportDimensions, ViewportModel, viewportTerrainBackend,
 } from "./viewportState.ts";
 
@@ -386,7 +386,7 @@ function submittedCube(pose, placement, parent) {
   return {...record, ...record.draws[0], batch:scene.batches[0]};
 }
 
-test("dense display and UUID masks keep scene order across alternating material runs", () => {
+test("dense display and pick ranges keep scene order across alternating material runs", () => {
   const objects = Array.from({length:257},(_,i) => ({
     id:String(i), translation:[i,0,0], scale:[1,1,1], rotationDeg:[0,0,0],
     kind:{...meshObject.kind, material:{...meshObject.kind.material,
@@ -409,11 +409,10 @@ test("dense display and UUID masks keep scene order across alternating material 
   }
   assert.equal(scene.batches.length,1);
   assertOrder(scene.batches[0],records);
-  const masks = objectMaskBatches(forge,scene,id => id==="128");
-  assert.deepEqual(masks.map(b => b.materialIndex),[0,1,0]);
-  assertOrder(masks[0],records.slice(0,128));
-  assertOrder(masks[1],[records[128]]);
-  assertOrder(masks[2],records.slice(129));
+  assert.deepEqual(scene.pickOwners, records);
+  let end = 0;
+  assert.deepEqual(scene.pickRanges, [records.map((record,i) =>
+    [end += record.surface.geometry.attributes.position.count, i + 2])]);
 });
 
 function sampleAtlasChannel(texture, u, v, channel) {
@@ -460,6 +459,31 @@ test("Solid emission preserves the three Field bulb colours at default exposure"
     return [0,1,2].map(c => Math.round(255 * sampleAtlasChannel(emission,u,v,c)));
   });
   assert.deepEqual(pixels, [[238,227,123], [231,235,136], [232,229,123]]);
+});
+
+test("flying past a light and back keeps the submitted draw list stable", () => {
+  const light = {
+    id: "sun", translation: [0, 0, 0], scale: [1, 1, 1], rotationDeg: [0, 0, 0],
+    kind: { type: "light", kind: "directional", intensity: 1, color: [1, .75, .02] },
+  };
+  const scene = buildObjects(forge, [light], new Map([[light.id, light]]),
+    { translation: [0, 0, 0], scale: 1 }, new Color(), { mode: "solid", exposure: 1 });
+  const bulb = scene.records.get(light.id).draws[0];
+  const camera = x => new forge.Camera({ position: [x, 0, 5], target: [x, 0, 0], near: .05, far: 100 });
+  const start = camera(0);
+  updateFaces(scene, start.position, start);
+  submitObjectBatches(forge, scene, orderedObjectDraws(scene, start.forward), [0, 0, -1]);
+  assert.equal(scene.drawn.length, 1);
+  for (const x of [10, 0]) {
+    const view = camera(x);
+    const projection = view.viewProjectionMatrix(1);
+    const frustum = new Frustum().setFromProjectionMatrix(new Matrix4().fromArray(projection), WebGPUCoordinateSystem);
+    assert.equal(frustum.intersectsBox(bulb.bounds), x === 0);
+    assert.equal(updateFaces(scene, view.position, view), false);
+    const draws = orderedObjectDraws(scene, view.forward);
+    assert.equal(draws.length, scene.drawn.length);
+    assert.equal(draws[0], bulb);
+  }
 });
 
 test("Orbit keeps opaque light bulb geometry stable until the near plane clips it", () => {
@@ -887,7 +911,7 @@ test("the emitted fill preserves Field holes, saddle diagonal, shading and Float
     [[outer,rectangle(-2,-2,1,1).reverse()],8],
     [[outer,rectangle(-4,-4,1,1).reverse(),rectangle(-4,-2,1,1).reverse()],14],
   ]) {
-    const vertices = packet(part).vertices;
+    const vertices = [...packet(part).vertices];
     assert.equal(vertices.length,count*3);
     const field = buildPolygonMesh([part],color).geometry;
     assert.deepEqual(vertices.map(v=>v.slice(0,3)),Array.from(field.index.array,i=>
@@ -897,14 +921,29 @@ test("the emitted fill preserves Field holes, saddle diagonal, shading and Float
   saddle[0].forEach((p,i)=>{ p[1]=(i%2)*8+.01; });
   const shaded = packet(saddle);
   assert.equal(shaded.featureCount,1);
-  assert.ok(shaded.vertices.every(v=>v[20]===11));
+  const shadedRows = [...shaded.vertices];
+  assert.ok(shadedRows.every(v=>v[20]===11));
   // Every emitted vertex must remain on one of Field's two original planes.
-  for (const [x,y,z] of shaded.vertices)
+  for (const [x,y,z] of shadedRows)
     assert.ok(Math.abs(y-(.01+8*Math.abs(x-z)/1.5))<2e-6);
-  assert.ok(new Set(shaded.vertices.map(v=>v.slice(16,19).join(","))).size>3);
+  assert.ok(new Set(shadedRows.map(v=>v.slice(16,19).join(","))).size>3);
   const camera = {forward:[Math.SQRT1_2,-Math.SQRT1_2,0]};
   const ties = [0,1e-8].map((shift,i)=>prepareFill(String(i),color,[[rectangle(-1+shift,-1,2,2)]],grid));
   assert.deepEqual(ties.map(f=>f.center),[[0,0,0],[0,0,0]]);
   assert.deepEqual(orderFills(ties,camera),ties);
   assert.deepEqual(orderFills(ties.toReversed(),camera),ties.toReversed());
+});
+
+test("the viewport samples the slider's neighbouring terrain grids within each tier's range", () => {
+  assert.deepEqual(neighbourTerrainGrids(96, 8192, false), [128, 64]);
+  assert.deepEqual(neighbourTerrainGrids(256, 8192, false), [224]);
+  assert.deepEqual(neighbourTerrainGrids(32, 8192, false), [64]);
+  // Eco's slider stops at 64.
+  assert.deepEqual(neighbourTerrainGrids(64, 8192, true), [32]);
+  assert.deepEqual(neighbourTerrainGrids(32, 8192, true), [64]);
+  // A small GPU texture limit caps the finer grid.
+  assert.deepEqual(neighbourTerrainGrids(96, 100, false), [64]);
+  // Grids off the slider's steps (the 48 metadata grid, remote rungs) have no neighbours to guess.
+  assert.deepEqual(neighbourTerrainGrids(48, 8192, false), []);
+  assert.deepEqual(neighbourTerrainGrids(Number.NaN, 8192, false), []);
 });

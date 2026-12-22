@@ -1,3 +1,4 @@
+import { runtimeTar } from "./runtime-archive.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -21,7 +22,7 @@ const profiles = await mkdtemp(join(out, "profiles-"));
 const provenance = await verifyProvenance();
 const archive = await runtimeArchivePath();
 const extracted = await mkdtemp(join(out, "archive-"));
-execFileSync("tar", ["-xf", archive, "-C", extracted, "package/dist"]);
+execFileSync(runtimeTar, ["-xf", archive, "-C", extracted, "package/dist"]);
 const readJson = async path => JSON.parse(await readFile(path, "utf8"));
 const report = { studio: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
   artifact: provenance, shellSha256: sha256(await readFile(shell)), frames: {}, loaded: {}, errors: [], blocked: [] };

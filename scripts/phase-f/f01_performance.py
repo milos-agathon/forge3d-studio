@@ -6,9 +6,16 @@ import json
 import math
 from pathlib import Path
 from statistics import median
+import sys
 
 from f01_revalidate import require
 from phase_f_common import load, sha256_file, write
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase-e"))
+try:
+    import motion_audit
+finally:
+    sys.path.pop(0)
 
 SCENES = ("swiss", "bryce")
 TIERS = ("eco", "high")
@@ -68,7 +75,7 @@ def memory(raw, start, end, recorded):
 def audit_lane(folder, spec, lane, require_limits, *, targeted=False):
     scene, tier, renderer, mode = spec
     key = "-".join(spec)
-    active = mode == "active"
+    active = mode not in ("idle", "hover")
     require(lane["id"] == key and lane["preset"] == scene and lane["sufficient"] and len(lane["runs"]) == 5,
             f"Incomplete {key}")
     observed = lane["observed"]
@@ -76,6 +83,14 @@ def audit_lane(folder, spec, lane, require_limits, *, targeted=False):
             and ("WebGPU available" if renderer == "webgpu" else "compatibility editor") in observed["backend"],
             f"Wrong renderer or viewport in {key}")
     prep = load(folder / f"preparation-{key}.json")
+    warm = load(folder / f"warmup-{key}.json") if active else None
+    motion_audit.preparation(prep, warm, lane["preparationMotion"], renderer)
+    if active:
+        presentation = observed["presentation"]
+        require(0 < presentation["firstVisibleMs"] < presentation["firstInteractiveMs"]
+                and presentation["responseMs"] > 0 and presentation["change"] >= 4
+                and all((folder / f"{stage}-{key}.png").is_file() for stage in ("visible", "interactive")),
+                f"Unverified first camera response for {key}")
     peaks = [memory(prep, prep["preparationStart"], prep["preparationEnd"], lane["preparationMemory"])]
     intervals, wakes, interrupted, measurements = [], [], [], []
     expected = set()
@@ -106,7 +121,7 @@ def audit_lane(folder, spec, lane, require_limits, *, targeted=False):
             if active:
                 require(raw["inputs"] > 1 and nav > 1 and len(times) > 1 and times[0] <= 500
                         and raw["elapsedMs"] - times[-1] <= 500, f"Insufficient motion coverage in {trace}")
-                deltas = [b - a for a, b in zip(times, times[1:])]
+                deltas = motion_audit.drive(raw, record, renderer, "active", 30_000)
                 measurements.append(summarized(deltas, record["stats"]))
                 intervals.extend(deltas)
             else:
@@ -115,6 +130,8 @@ def audit_lane(folder, spec, lane, require_limits, *, targeted=False):
     require(len(interrupted) <= 3 and expected == {p.name for prefix in ("frame", "interrupted")
                                                  for p in folder.glob(f"{prefix}-{key}-*.json")},
             f"Unreconciled takes for {key}")
+    if active:
+        motion_audit.statistics(intervals, lane["stats"])
     peak_private = max(p["privatePeakBytes"] for p in peaks)
     peak_gpu = max(p["gpuCommittedPeakBytes"] for p in peaks)
     require(lane["peakPrivateBytes"] == peak_private and lane["peakGpuAllocationBytes"] == peak_gpu, "Peak drift")

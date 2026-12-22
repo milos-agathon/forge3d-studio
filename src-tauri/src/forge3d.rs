@@ -1125,7 +1125,7 @@ main()
 "##;
 
 /// Sample a local DEM in the same physical units as the Gallery preview.
-const PREVIEW_SCRIPT: &str = concat!(
+pub(crate) const PREVIEW_SCRIPT: &str = concat!(
     include_str!("studio_cog.py"),
     "\n",
     r#"
@@ -1706,6 +1706,15 @@ impl Forge3dState {
         self.probe(false)
     }
 
+    /// Wait for an engine check that is already running. Never starts one.
+    pub(crate) fn finish_running_probe(&self) {
+        drop(
+            self.probe_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+
     /// Probe the engine once and cache the result. Automatically invalidates
     /// cached results if the interpreter or native extension bytes changed.
     pub fn probe(&self, force: bool) -> EngineStatus {
@@ -1949,8 +1958,18 @@ impl Forge3dState {
             overlay: None,
         };
 
-        let engine = self.probe(false);
-        match sample_terrain(&engine, &path_text, 48) {
+        // Reading metadata needs no renderer. The full capability probe takes
+        // seconds on a cold start and would hold back the first scene. Fall
+        // back to it only if the first interpreter cannot read the DEM.
+        let engine = self.data_engine();
+        let sampled = crate::terrain_samples::sample(&engine, &path_text, 48).or_else(|error| {
+            let probed = self.probe(false);
+            if probed.python == engine.python && probed.python_path == engine.python_path {
+                return Err(error);
+            }
+            crate::terrain_samples::sample(&probed, &path_text, 48)
+        });
+        match sampled {
             Ok(value) => {
                 seed.span_metres_per_unit = non_metre_ground_unit(&value);
                 let width = value.get("width").and_then(|v| v.as_u64());
@@ -1985,12 +2004,8 @@ impl Forge3dState {
     }
 }
 
-/// The Bryce starter ships its NAIP orthophoto as the terrain's albedo. Only
-/// the untouched default Bryce scene gets it: an explicit `FORGE3D_STUDIO_DEM`
-/// override or another preset means the user brought their own DEM, and
 /// Resolve a bundled file: `FORGE3D_STUDIO_DEM` overrides the default sample,
-/// otherwise the named file is searched from the executable and the working
-/// directory.
+/// otherwise the named file uses the usual starter lookup.
 pub(crate) fn resolve_dem(relative: &str) -> Option<PathBuf> {
     if relative == DEFAULT_DEM_RELATIVE {
         if let Some(path) = std::env::var_os("FORGE3D_STUDIO_DEM") {
@@ -2003,24 +2018,34 @@ pub(crate) fn resolve_dem(relative: &str) -> Option<PathBuf> {
     resolve_bundled(relative)
 }
 
-/// Search the executable's and the working directory's ancestors for a file
-/// relative to the repo root (`assets/…`).
-pub(crate) fn resolve_bundled(relative: &str) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        roots.extend(exe.ancestors().take(6).map(Path::to_path_buf));
+fn bundled_file(
+    relative: &str,
+    exe: Option<&Path>,
+    current: Option<&Path>,
+    packaged: bool,
+) -> Option<PathBuf> {
+    // A Standard installation has no bundled starters. Neither a checkout
+    // above the installation nor a caller's working directory can supply them.
+    if packaged {
+        let file = exe?.parent()?.join(relative);
+        return file.is_file().then_some(file);
     }
-    if let Ok(current) = std::env::current_dir() {
-        roots.extend(current.ancestors().take(6).map(Path::to_path_buf));
-    }
-    for root in roots {
-        candidates.push(root.join(relative));
-    }
-    candidates
-        .into_iter()
+    // Loose development binaries may be several levels below the checkout.
+    exe.into_iter()
+        .chain(current)
+        .flat_map(|path| path.ancestors().take(6))
+        .map(|root| root.join(relative))
         .find(|candidate| candidate.is_file())
-        .or_else(|| crate::starters::cached(relative))
+}
+
+pub(crate) fn resolve_bundled(relative: &str) -> Option<PathBuf> {
+    bundled_file(
+        relative,
+        std::env::current_exe().ok().as_deref(),
+        std::env::current_dir().ok().as_deref(),
+        cfg!(windows) && tauri::utils::platform::bundle_type().is_some(),
+    )
+    .or_else(|| crate::starters::cached(relative))
 }
 
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -3892,6 +3917,35 @@ mod tests {
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);
+
+    #[test]
+    fn packaged_starters_ignore_ancestor_and_working_directory_assets() {
+        let root = std::env::temp_dir().join(format!(
+            "studio-starter-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDir(root.clone());
+        let install = root.join("output/build/extracted/Standard");
+        let exe = install.join("studio.exe");
+        let cwd = root.join("project");
+        let relative = "assets/starter.tif";
+        for dir in [&root, &cwd, &install] {
+            std::fs::create_dir_all(dir.join("assets")).unwrap();
+        }
+        std::fs::write(root.join(relative), b"checkout").unwrap();
+        std::fs::write(cwd.join(relative), b"cwd").unwrap();
+        let lookup = |packaged| super::bundled_file(relative, Some(&exe), Some(&cwd), packaged);
+        assert_eq!(lookup(false), Some(root.join(relative)));
+        assert_eq!(lookup(true), None);
+        assert_eq!(super::bundled_file(relative, None, Some(&cwd), true), None);
+        std::fs::write(install.join(relative), b"bundle").unwrap();
+        assert_eq!(lookup(true), Some(install.join(relative)));
+    }
 
     #[test]
     fn software_probe_has_a_bounded_cold_start_without_relaxing_hardware_or_preview_deadlines() {

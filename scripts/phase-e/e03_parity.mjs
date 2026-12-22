@@ -35,7 +35,7 @@ const editions = Object.fromEntries(["Offline", "Standard"].map(edition =>
   [edition, join(extracted, edition, "forge3d-studio-shell.exe")]));
 for (const exe of [shell, ...Object.values(editions)]) assert.equal(await sha256File(exe), provenance.shellSha256);
 const webPin = (await readJson(join(root, "package.json"))).dependencies["@forge3d/web"];
-assert.equal(webPin, "file:vendor/forge3d-web/forge3d-web-d0569a15-vp26-studio.tgz");
+assert.equal(webPin, "file:vendor/forge3d-web/forge3d-web-dd577fa3-p2async-studio.tgz");
 const candidateWheelSha256 = await sha256File(resolve(values["verify-wheel"]));
 assert.equal(candidateWheelSha256, "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb");
 const env = { ...process.env, FORGE3D_STUDIO_REPLAY_FRONTEND: join(pkg, "frontend"), FORGE3D_NO_BOOTSTRAP: "1",

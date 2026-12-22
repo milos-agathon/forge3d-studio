@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialSession } from "./initialSession";
 import { commandTiming, timingEnabled } from "../state/commandTiming";
 
 import type { StudioBridge } from "./index";
@@ -28,20 +29,27 @@ import type {
   VectorGeometry,
 } from "./types";
 
+// Keep progress events ordered. An inaccessible journal must never stop the editor.
+let healthQueue = Promise.resolve();
+
 /** The real bridge: Tauri IPC. Argument names match the Rust command params. */
 export const tauriBridge: StudioBridge = {
   kind: "tauri",
+  health(event) {
+    healthQueue = healthQueue.then(() => invoke<void>("diagnostic_event", { event })).catch(() => undefined);
+  },
+  supportReports: () => invoke("support_reports"),
 
   info: () => invoke<ShellInfo>("shell_info"),
 
   capabilityTable: () => invoke<CapabilityTable | null>("capability_table"),
 
   state: () => invoke<SessionState | null>("project_state"),
-  initialSession: () => invoke<[number, SessionState | null]>("initial_session"),
+  initialSession,
   sessionSnapshot: () => invoke("project_state", { withSessionId: true }),
 
-  newProject: (name, preset, guard) =>
-    invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard }),
+  newProject: (name, preset, guard, terrainResolution) =>
+    invoke<SessionState>("new_project", { name: name ?? null, preset: preset ?? null, ...guard, terrainResolution }),
 
   downloadStarter: (id, requestId) => invoke<void>("download_starter", {id, requestId}),
   cancelStarterDownload: requestId => invoke<boolean>("cancel_starter_download", {requestId}),

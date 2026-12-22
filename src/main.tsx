@@ -4,8 +4,6 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { bridge } from "./bridge/env";
 import { SessionProvider } from "./state/session";
-import "./fonts.css";
-import "./styles.css";
 
 const root = document.getElementById("root");
 if (!root) throw new Error("#root is missing from index.html");

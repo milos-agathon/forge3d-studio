@@ -1,4 +1,5 @@
 import { isEditable } from "./state/shortcuts";
+import { bridge } from "./bridge/env";
 import { useKeyboardHints } from "./components/keyboardHints";
 import { useEffect, useState } from "react";
 
@@ -14,6 +15,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
 import { Viewport3D } from "./viewport/Viewport3D";
 import type { RendererPreference } from "./viewport/forge3dWebMapping";
+import { keepLauncherDeviceReady } from "./bridge/initialSession";
 import { CloseIcon } from "./components/icons";
 import { useSession } from "./state/session-context";
 import { terrainCompatibilityMessages } from "./state/terrainCompatibility";
@@ -22,6 +24,9 @@ const rendererPreferenceKey = "studio.viewport.renderer";
 
 export default function App() {
   const { state, error, notice, actions, budget } = useSession();
+  useEffect(() => {
+    bridge.health?.({ type: "ready" });
+  }, []);
   const compatibility = state?.terrainCompatibility;
   // Properties sidebar visibility (N). UI state, like the timeline.
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -44,6 +49,12 @@ export default function App() {
       }
     } catch { /* Session preference still applies. */ }
   }, []);
+  useEffect(() => {
+    if (rendererPreference === "compatibility") { keepLauncherDeviceReady(undefined); return; }
+    // The controls paint first. Device creation blocks the GPU process briefly.
+    const idle = requestIdleCallback(() => keepLauncherDeviceReady(budget.power), { timeout: 1000 });
+    return () => cancelIdleCallback(idle);
+  }, [rendererPreference, budget.power]);
   const [rendererStatus, setRendererStatus] = useState("");
   const [webGpuRetry, setWebGpuRetry] = useState(0);
   const chooseRenderer = (value: RendererPreference) => {

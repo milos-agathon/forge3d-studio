@@ -110,17 +110,25 @@ This document freezes the boundary between **Forge3D Studio** (Rust shell + `stu
 
 ## 4. Feature Matrix and Implicit Capability Expansion
 
-Every feature maps to an explicit capability set computed from the frozen `RenderRequest`:
+Studio checks the capabilities required by the frozen request before dispatch.
+Still and keyed-frame exports require final quality. An in-memory preview may
+use either quality level. It must omit `output` or set it to null. A supplied
+export path must contain at least one non-whitespace character.
+
+At preview quality Studio leaves project export passes and denoising off, but
+still requests the depth mask for any visible plate. Both contract readers
+honor every explicit AOV or denoise request at either quality level because
+the service consumes those inputs even when it returns an in-memory image.
 
 1. **Ordinary still** (`kind="still"`, no meshes, no HDRI, `iblIntensity == 1.0`, no AOVs, no denoise, no visible plate) → `["render.terrain_still"]`.
 2. **Mesh** (non-empty `meshes`) → adds `["mesh.camera_projection", "frame.terrain_projection"]`.
 3. **HDRI** (`quality.sky == true` and `environment != null`) → adds `["sky.hdri_backdrop"]`.
 4. **Non-default IBL** (`|iblIntensity - 1.0| > 1e-6`, including `0.0`) → adds `["lighting.ibl_intensity"]`.
-5. **Albedo AOV** (`quality.mode == "final"` and `quality.aov.albedo == true`) → adds `["frame.in_memory_aov", "aov.albedo"]`.
-6. **Normal AOV** (`quality.mode == "final"` and `quality.aov.normal == true`) → adds `["frame.in_memory_aov", "aov.normal"]`.
-7. **Depth AOV** (`quality.mode == "final"` and `quality.aov.depth == true`) → adds `["frame.in_memory_aov", "aov.depth"]`.
-8. **Denoise** (`quality.mode == "final"` and `quality.denoise == true`) → implicitly expands to `["denoise.oidn_runtime", "frame.in_memory_aov", "aov.albedo", "aov.normal", "aov.depth"]`. **OIDN runtime availability alone is strictly insufficient** if the engine cannot supply the aligned in-memory AOV channels requested by Studio.
-9. **Plate** (any visible `cartography` layer with `type == "plate"` and `visible == true`) → implicitly expands to `["frame.in_memory_aov", "aov.depth"]` even when `quality.aov.depth == false`. A hidden plate (`visible == false`) does **not** require depth. Visible `vector`, `polygon`, `graticule`, or `labels` layers additionally expand `["frame.terrain_projection"]`.
+5. **Albedo AOV** (`quality.aov.albedo == true`) → adds `["frame.in_memory_aov", "aov.albedo"]`.
+6. **Normal AOV** (`quality.aov.normal == true`) → adds `["frame.in_memory_aov", "aov.normal"]`.
+7. **Depth AOV** (`quality.aov.depth == true`) → adds `["frame.in_memory_aov", "aov.depth"]`.
+8. **Denoise** (`quality.denoise == true`) → implicitly expands to `["denoise.oidn_runtime", "frame.in_memory_aov", "aov.albedo", "aov.normal", "aov.depth"]`. **OIDN runtime availability alone is strictly insufficient** if the engine cannot supply the aligned in-memory AOV channels requested by Studio.
+9. **Plate** (any visible `cartography` layer with `type == "plate"` and `visible == true`) → implicitly expands to `["frame.in_memory_aov", "aov.depth"]` even when `quality.aov.depth == false`, including in-memory previews. A hidden plate (`visible == false`) does **not** require depth. Visible `vector`, `polygon`, `graticule`, or `labels` layers additionally expand `["frame.terrain_projection"]`.
 10. **Keyed frame** (`kind == "keyed-frame"`) → adds `["render.keyed_frame"]` plus all capability expansions of that frame's frozen request.
 
 ---
@@ -143,7 +151,7 @@ Every `render_reply` and `job_receipt` carries a terminal `status` from the clos
 |---|---|---|---|
 | `ok` | All requested semantics fulfilled and published | Must be `null` | Non-empty for file outputs (exact match to `expectedFiles` on receipts); `[]` for in-memory previews |
 | `unsupported` | Requested capability missing on selected engine | Required (`capability_unsupported` or specific code, non-empty `missingCapabilities`) | **MUST be `[]`** (zero final files before publication) |
-| `partial` | Publication failed/collided mid-commit after validation | Required (`destination_collision` or `publication_io_error`) | **MUST be non-empty strict subset** of `expectedFiles` recording the exact already-published prefix; never deletes or overwrites pre-existing files |
+| `partial` | Publication stopped after at least one file was committed | Required (`destination_collision`, `publication_io_error` or, on a job receipt only, `cancelled`) | **MUST be a non-empty strict subset** of `expectedFiles` recording the exact already-published prefix. Never deletes or overwrites pre-existing files. |
 | `cancelled` | Explicitly cancelled before commit | Required (`cancelled`) | `[]` before publication (or exact already-committed sequence prefix on sequence receipts) |
 | `stale` | Session, revision, sequence, or engine identity changed | Required (`stale_session_or_engine`) | **MUST be `[]`** |
 | `malformed` | Wire payload, mesh report, or staged artifact failed validation | Required (`malformed_reply`) | **MUST be `[]`** |
@@ -156,3 +164,53 @@ Every `job_receipt` is immutably bound to:
 - `sequenceId` & `frameIndex` (mandatory when `kind == "keyed-frame"`)
 - `engineIdentity` (`pythonExecutable`, `packageVersion`, `forge3dFile`, `nativeExtensionPath`, `nativeExtensionSha256`, `adapter`, `backend`, `contractVersion`)
 - `requiredCapabilities`, `expectedFiles`, `publishedFiles`, `status`, `error`.
+
+The v1 schema also declares optional fields already emitted by Studio. Engine
+identity may include the wheel digest, driver version, adapter profile and
+version, native contract names, frame result version and the C07 match flag.
+A receipt may carry a mesh report with per-object names and reasons. When
+present, `meshesRendered` equals the count of distinct rendered IDs.
+`meshesSkipped` carries the renderer's explanations. Cartographic layers
+allow provider-specific metadata. Other objects reject undeclared fields.
+
+### 5.5 Reader conformance
+
+The two readers enforce the declared fields and check relationships that
+require render context. They compare plane dimensions with the output, expand
+capabilities from the actual request, reconcile object dispositions and check
+the terminal publication rules. A depth plane has one float channel in linear
+depth space and a finite nonpositive background sentinel. Successful replies
+include a beauty plane. A rendered ID occurs exactly once in the disposition
+list. Successful still and keyed-frame receipts require published files and
+all requested meshes. An in-memory preview has empty expected and published
+file lists. The error code must fit the terminal status. Only a capability
+failure can report unsupported, and cancellation, staleness and malformed
+output have their own codes. The shell can issue a failed job receipt when
+the renderer exits unexpectedly (`renderer_crashed`) or cannot accept a
+job (`renderer_busy`). These errors require `retryable: true`, no published
+files and a job receipt. A render reply cannot report either condition.
+
+Layer IDs must be unique. A layer declares its type, ID and visibility.
+The optional settings belong to a specific layer type. A plate can set
+its title and caption as strings, and its legend, scale bar and north
+arrow as booleans. A string such as `"false"` must fail validation.
+Relief uses the terrain itself. It adds no projection or depth requirement.
+The [layer stack example](../contracts/renderer-contract/v1/fixtures/valid/features/09c_layer_stack.request.json)
+includes the eight Studio handoff types. The schema gives the allowed
+fields and ranges for each, including RGBA components in [0, 1], line
+width in pixels, label size in pixels and grid interval in degrees.
+
+The expected list describes the output set. Publication may commit a
+sidecar or depth plane before the main image. A partial receipt lists the
+files in actual commit order. Both readers require a nonempty strict subset.
+Checking the precise commit order also needs the publication log.
+If the user cancels after a file is committed, the shell reports
+`status: partial` and `error.code: cancelled`. Cancellation before the
+first file is committed leaves the published list empty.
+
+Run `scripts/phase-a/a04_conformance.py` with `--verify-fixtures` and a fresh
+output directory. It compares both readers' decisions, reason codes and
+expanded capabilities on the checked-in documents. It also substitutes an
+invalid value for each field, removes each required field, and adds an
+unknown key to each closed object. The field audit records each mutation,
+digest and reader decision. Re-generating fixtures is a separate operation.

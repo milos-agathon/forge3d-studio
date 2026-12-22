@@ -297,7 +297,7 @@ await withExtractedApp({ exe: standardExe, profileDir: standardProfile, outDir: 
   extraEnv: offlineNetwork }, async cdp => {
   summary.standard.frontend = await checkPackagedFrontend(cdp);
   const presets = await invoke(cdp, "scene_presets", { availabilityOnly: true });
-  console.log("[E02-desktop] Offline presets:", presets.map(p => `${p.id}(avail=${p.available},dl=${p.downloadBytes})`).join(", "));
+  console.log("[E02-desktop] Fresh Standard presets:", presets.map(p => `${p.id}(avail=${p.available},dl=${p.downloadBytes})`).join(", "));
   summary.standard.freshPresets = presets.map(p => ({ id: p.id, available: p.available, downloadBytes: p.downloadBytes }));
   assertStarterIds(presets);
   for (const p of presets) {
@@ -377,7 +377,7 @@ await writeFile(bryceCachePath, Buffer.from("corrupted-bryce-bytes"));
 await withExtractedApp({ exe: standardExe, profileDir: standardProfile, outDir: join(out, "logs", "standard-corrupt"),
   extraEnv: offlineNetwork }, async cdp => {
   const presets = await invoke(cdp, "scene_presets", { availabilityOnly: true });
-  console.log("[E02-desktop] Offline presets:", presets.map(p => `${p.id}(avail=${p.available},dl=${p.downloadBytes})`).join(", "));
+  console.log("[E02-desktop] Standard presets after corrupting the cache:", presets.map(p => `${p.id}(avail=${p.available},dl=${p.downloadBytes})`).join(", "));
   const bryce = presets.find(p => p.id.includes("bryce"));
   assert.ok(bryce, "Bryce starter missing from catalog");
   assert.equal(bryce.available, false, "Corrupted Bryce cache entry must be rejected");
@@ -395,7 +395,7 @@ await copyFile(join(dirname(offlineExe), "assets", "tif", "Bryce_Canyon_1024.tif
 await withExtractedApp({ exe: standardExe, profileDir: standardProfile, outDir: join(out, "logs", "standard-cached-restart"),
   extraEnv: offlineNetwork }, async cdp => {
   const presets = await invoke(cdp, "scene_presets", { availabilityOnly: true });
-  console.log("[E02-desktop] Offline presets:", presets.map(p => `${p.id}(avail=${p.available},dl=${p.downloadBytes})`).join(", "));
+  console.log("[E02-desktop] Standard presets on cached restart:", presets.map(p => `${p.id}(avail=${p.available},dl=${p.downloadBytes})`).join(", "));
   const reopenedStarters = {};
   for (const p of presets) {
     assert.equal(p.available, true, `Cached Standard starter ${p.id} must be available after restart`);

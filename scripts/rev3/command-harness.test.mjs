@@ -152,3 +152,91 @@ test("an execution in flight is separate from queue state and rejects raw payloa
   assert.equal((await harness.getState()).executing, 0);
   assert.equal(calls.length, 1);
 });
+
+test("the adapter dispatches only the immutable request it validated before awaiting state", async () => {
+  const create = await createHarness();
+  const gate = Promise.withResolvers(), calls = [];
+  const harness = create({ read: () => gate.promise, execute: input => calls.push(input) }, ["mode"]);
+  const request = { version: 1, text: "mode material" };
+  const execution = harness.exec(request);
+  request.text = [{ id: "save" }];
+  request.atomic = true;
+  gate.resolve(makeState());
+  await execution;
+  assert.deepEqual(calls, [{ text: "mode material", atomic: false }]);
+  const invalid = [
+    { version: 1, get text() { return "mode material"; } },
+    Object.create({ version: 1, text: "mode material" }),
+    Object.defineProperty({ version: 1, text: "mode material" }, "steps", { value: [] }),
+    { version: 1, text: "mode material", [Symbol("steps")]: [] },
+    Object.assign([], { version: 1, text: "mode material" }),
+  ];
+  for (const payload of invalid) await assert.rejects(harness.exec(payload), { code: "invalid" });
+  assert.equal(calls.length, 1);
+});
+
+test("all collection cursors expire with the revision and duplicate identities are refused", async () => {
+  const create = await createHarness();
+  const state = makeState(), harness = create({ read: () => state }, []);
+  const { next } = await harness.list("objects", { limit: 1 });
+  state.session.revision++;
+  await assert.rejects(harness.list("objects", { cursor: next }), { code: "stale" });
+  state.jobs.push({ ...state.jobs[0] });
+  await assert.rejects(harness.list("jobs", { limit: 1 }), { code: "invalid" });
+});
+
+test("clipping a single long value advertises truncation and preserves a selection continuation", async () => {
+  const create = await createHarness();
+  const state = makeState(), harness = create({ read: () => state }, []);
+  const project = state.session.project;
+  project.name = "Map";
+  project.scene.objects[0].id = "水".repeat(90);
+  project.selection = [project.scene.objects[0].id];
+  const summary = await harness.getState();
+  assert.equal(summary.truncated, true);
+  assert.equal(summary.continuation.selection, true);
+  assert.equal((await harness.list("selection")).items[0].id, project.selection[0]);
+  project.selection = [];
+  state.camera.owner = "水".repeat(100);
+  assert.equal((await harness.getState()).truncated, true);
+  state.jobs[0].status = state.camera.owner;
+  assert.equal((await harness.list("jobs")).truncated, true);
+});
+
+test("every serialized multibyte page has a stable continuation and an exact inventory", async t => {
+  const create = await createHarness();
+  const state = makeState(), label = '"\\🗻\n\u0001地'.repeat(250);
+  const project = state.session.project;
+  const entries = Array.from({ length: 103 }, (_, n) => ({
+    id: String(n).padStart(3, "0"), name: label, type: label,
+  }));
+  project.scene.objects = project.cartography = state.jobs = entries;
+  project.selection = entries.map(({ id }) => id);
+  project.name = project.viewport.mode = state.backend = state.requestedTier = state.effectiveTier = label;
+  state.camera.owner = state.tab = state.tool = label;
+  const harness = create({ read: () => state }, registry.map(r => r.capability));
+  const summary = await harness.getState();
+  const bytes = value => Buffer.byteLength(JSON.stringify(value), "utf8");
+  assert.ok(bytes(summary) <= 2048);
+  const sizes = { state: [bytes(summary)] };
+  for (const kind of ["objects", "layers", "selection", "jobs", "help"]) {
+    const read = cursor => kind === "help" ? harness.help({ cursor }) : harness.list(kind, { cursor, limit: 32 });
+    const ids = [], expected = (kind === "help" ? registry : entries).map(entry => entry.id);
+    sizes[kind] = [];
+    let cursor;
+    do {
+      const page = await read(cursor);
+      assert.deepEqual(page, await read(cursor));
+      sizes[kind].push(bytes(page));
+      assert.ok(bytes(page) <= 2048);
+      assert.equal(page.version, 1);
+      if (page.next) assert.equal(page.truncated, true);
+      for (const item of page.items ?? page.commands) ids.push(item.id);
+      assert.ok(ids.length <= expected.length && sizes[kind].length <= expected.length);
+      cursor = page.next;
+    } while (cursor);
+    assert.deepEqual(ids, expected);
+    assert.equal(new Set(ids).size, ids.length);
+  }
+  t.diagnostic("UTF-8 bytes " + JSON.stringify(sizes));
+});

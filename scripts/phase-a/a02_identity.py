@@ -144,6 +144,11 @@ try:
             api["sky_accepts_hdri"] = False
             api["sky_hdri_error"] = str(exc)
         out["apiSurface"] = api
+        out["importedModules"] = {
+            key: str(pathlib.Path(mod.__file__).resolve())
+            for key, mod in list(sys.modules.items())
+            if (key == "forge3d" or key.startswith("forge3d.")) and getattr(mod, "__file__", None)
+        }
         out["ok"] = True
 except Exception as exc:
     out["error"] = f"{type(exc).__name__}: {exc}"
@@ -226,6 +231,26 @@ def parse_engine_check_output(stdout: str) -> dict[str, Any]:
     }
 
 
+def unexpected_origins(probe: dict[str, Any], python_exe: Path, expected_root: Path) -> list[str]:
+    """A matching native hash alone cannot identify Python code or its distribution."""
+    problems = []
+    actual = probe.get("sysExecutableResolved")
+    if not actual or Path(actual).resolve() != python_exe.resolve():
+        problems.append(f"Unexpected Python executable {actual}")
+    modules = probe.get("importedModules") or {}
+    if not modules:
+        problems.append("No imported module inventory")
+    for name, value in {
+        "forge3d.__file__": probe.get("forge3dFile"),
+        "native extension": probe.get("nativeExtensionPath"),
+        "distribution": (probe.get("distributionOrigin") or {}).get("distPath"),
+        **modules,
+    }.items():
+        if not value or not is_path_under(Path(value), expected_root):
+            problems.append(f"{name} ({value}) is outside selected root ({expected_root})")
+    return problems
+
+
 def probe_lane(
     python_exe: Path,
     pythonpath_entries: list[Path],
@@ -284,14 +309,9 @@ def probe_lane(
     elif not probe_json.get("ok"):
         reasons.append(f"import failed: {probe_json.get('error')}")
     else:
-        f3d_file = probe_json.get("forge3dFile")
-        nat_file = probe_json.get("nativeExtensionPath")
         nat_sha = probe_json.get("nativeExtensionSha256")
         if expected_root is not None:
-            if not f3d_file or not is_path_under(Path(f3d_file), expected_root):
-                reasons.append(f"forge3d.__file__ ({f3d_file}) is outside selected root ({expected_root})")
-            if not nat_file or not is_path_under(Path(nat_file), expected_root):
-                reasons.append(f"native extension ({nat_file}) is outside selected root ({expected_root})")
+            reasons.extend(unexpected_origins(probe_json, python_exe, expected_root))
         if expected_native_sha256 is not None and nat_sha != expected_native_sha256:
             reasons.append(f"native extension SHA-256 mismatch: expected {expected_native_sha256}, got {nat_sha}")
 

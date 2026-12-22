@@ -4,7 +4,8 @@ import { CommandFailure, parsePipeline, registry } from "../../src/state/agentCo
 const VERSION = 1;
 const MAX_BYTES = 2048;
 const byteSize = value => Buffer.byteLength(JSON.stringify(value));
-const short = (value, limit = 48) => typeof value === "string" ? [...value].slice(0, limit).join("") : null;
+const short = (value, limit = 48) => typeof value === "string"
+  ? [...value.slice(0, limit * 2)].slice(0, limit).join("") : null;
 const finite = value => Number.isFinite(value) ? value : null;
 const vec3 = value => Array.isArray(value) ? value.slice(0, 3).map(finite) : null;
 const states = ["queued", "running", "done", "cancelled", "failed"];
@@ -31,17 +32,24 @@ function compactState(state, executing) {
   const jobs = Object.fromEntries(states.map(status => [
     status, (state.jobs ?? []).filter(job => job.status === status).length,
   ]));
-  const name = short(project?.name, 64);
+  let clipped = false;
+  const compact = (value, limit) => {
+    const result = short(value, limit);
+    clipped ||= result !== (value ?? null);
+    return result;
+  };
+  const ids = selection.slice(0, 4).map(id => compact(id, 64));
+  const moreSelected = clipped || selection.length > ids.length;
   const summary = {
     version: VERSION, executing,
     sessionId: finite(session?.sessionId), revision: finite(session?.revision),
     projectSequence: finite(session?.projectSequence), dirty: !!session?.dirty,
-    name, counts, selection: selection.slice(0, 4).map(id => short(id, 64)),
-    mode: short(project?.viewport?.mode), tool: short(state.tool), tab: short(state.tab),
-    camera: { owner: short(state.camera?.owner), eye: vec3(state.camera?.eye), target: vec3(state.camera?.target) },
-    jobs, backend: short(state.backend), requestedProfile: short(state.requestedTier), effectiveProfile: short(state.effectiveTier),
-    continuation: { objects: counts.objects > 0, layers: counts.layers > 0, jobs: !!state.jobs?.length, selection: selection.length > 4 },
-    truncated: name !== (project?.name ?? null) || selection.length > 4,
+    name: compact(project?.name, 64), counts, selection: ids,
+    mode: compact(project?.viewport?.mode), tool: compact(state.tool), tab: compact(state.tab),
+    camera: { owner: compact(state.camera?.owner), eye: vec3(state.camera?.eye), target: vec3(state.camera?.target) },
+    jobs, backend: compact(state.backend), requestedProfile: compact(state.requestedTier), effectiveProfile: compact(state.effectiveTier),
+    continuation: { objects: counts.objects > 0, layers: counts.layers > 0, jobs: !!state.jobs?.length, selection: moreSelected },
+    truncated: clipped || moreSelected,
   };
   while (byteSize(summary) > MAX_BYTES && summary.selection.length) {
     summary.selection.pop();
@@ -81,6 +89,20 @@ function decodeCursor(cursor, kind, fingerprint) {
   return decoded[2];
 }
 
+// Capture the whole envelope once. Neither an accessor nor mutation during
+// the asynchronous state read may change what is dispatched after preflight.
+function commandInput(request) {
+  const invalid = () => new CommandFailure("invalid", "Pass a version 1 command string and an optional atomic flag.");
+  if (!request || typeof request !== "object" || Array.isArray(request)) throw invalid();
+  const fields = Object.getOwnPropertyDescriptors(request);
+  if (Reflect.ownKeys(fields).some(key => !["version", "text", "atomic"].includes(key) ||
+      !Object.hasOwn(fields[key], "value"))) throw invalid();
+  const text = fields.text?.value, atomic = fields.atomic?.value;
+  if (fields.version?.value !== VERSION || typeof text !== "string" ||
+      (atomic !== undefined && typeof atomic !== "boolean")) throw invalid();
+  return { text, atomic: atomic ?? false };
+}
+
 export function createCommandHarness(runtime, permittedCommands) {
   const allowed = new Set(permittedCommands);
   let executing = 0;
@@ -108,13 +130,8 @@ export function createCommandHarness(runtime, permittedCommands) {
       return page;
     },
     async exec(request) {
-      if (request?.version !== VERSION || typeof request.text !== "string" || Array.isArray(request) ||
-        Object.keys(request).some(k => !["version", "text", "atomic"].includes(k)) ||
-        (request.atomic !== undefined && typeof request.atomic !== "boolean")) {
-        throw new CommandFailure("invalid", "Pass a version 1 command string and an optional atomic flag.");
-      }
-      const atomic = request.atomic ?? false;
-      const steps = parsePipeline(request.text, atomic, allowed);
+      const { text, atomic } = commandInput(request);
+      const steps = parsePipeline(text, atomic, allowed);
       const { session } = await runtime.read();
       let dirty = !!session?.dirty;
       let savePath = session?.terrainCompatibility?.saveRequiresCopy ? null : session?.path;
@@ -145,7 +162,7 @@ export function createCommandHarness(runtime, permittedCommands) {
       }
       executing++;
       try {
-        return await runtime.execute({ text: request.text, atomic });
+        return await runtime.execute({ text, atomic });
       } finally {
         executing--;
       }
@@ -154,15 +171,19 @@ export function createCommandHarness(runtime, permittedCommands) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 32) throw new CommandFailure("invalid", "Request between 1 and 32 entries.");
       const state = await runtime.read();
       const entries = [...collection(state, kind)].sort((a, b) => a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
+      if (entries.some((entry, index) => entry.id == null || (index && entry.id === entries[index - 1].id))) {
+        throw new CommandFailure("invalid", "Collection entries require unique IDs.");
+      }
       const fingerprint = createHash("sha256").update(JSON.stringify([
-        state.session?.sessionId, state.session?.projectSequence, state.session?.snapshotSequence, entries,
+        state.session?.sessionId, state.session?.revision, state.session?.projectSequence, state.session?.snapshotSequence, entries,
       ])).digest("base64url");
       const offset = decodeCursor(cursor, kind, fingerprint);
       if (cursor && offset >= entries.length) throw new CommandFailure("invalid", "Invalid page offset.");
       const page = { version: VERSION, kind, total: entries.length, items: [], next: null, truncated: false };
       for (const entry of entries.slice(offset, offset + limit)) {
         const label = entry.name ?? entry.label ?? "";
-        const item = { id: entry.id, name: short(label, 64), kind: short(entry.kind?.type ?? entry.type ?? entry.status) };
+        const type = entry.kind?.type ?? entry.type ?? entry.status ?? null;
+        const item = { id: entry.id, name: short(label, 64), kind: short(type) };
         page.items.push(item);
         const end = offset + page.items.length;
         page.next = end < entries.length ? cursorFor(kind, fingerprint, end) : null;
@@ -170,7 +191,7 @@ export function createCommandHarness(runtime, permittedCommands) {
           page.items.pop();
           break;
         }
-        if (item.name !== label) page.truncated = true;
+        if (item.name !== label || item.kind !== type) page.truncated = true;
       }
       const end = offset + page.items.length;
       if (end < entries.length && end === offset) throw new CommandFailure("invalid", "A result exceeds the page byte limit.");

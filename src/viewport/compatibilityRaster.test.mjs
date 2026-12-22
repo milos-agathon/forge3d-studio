@@ -127,3 +127,31 @@ test("Float64 winners distinguish sub-Float32 depth and elevation in either subm
     assert.deepEqual([depth[pixel],picks.owners[pixel],picks.elevation[pixel],picks.inverseDepth[pixel]],[0,0,0,0]);
   }
 });
+
+test("the backdrop fills exactly the pixels no opaque surface covers", () => {
+  const data = Float32Array.from({ length: 8 * 4 * 4 }, (_, index) => 0.2 + (index % 5) / 4);
+  const sky = { width: 8, height: 4, data };
+  const environment = { ...lighting, backdrop: sky, backdropIntensity: 1 };
+  // Odd sizes exercise the partial 2 x 2 backdrop blocks at the right and bottom edges.
+  const odd = { width: 121, height: 99 };
+  const frame = (surfaces, light) => {
+    const image = { ...odd, data: new Uint8ClampedArray(odd.width * odd.height * 4) };
+    const depth = new Float64Array(odd.width * odd.height);
+    drawCompatibilityFrame(image, depth, camera, surfaces, light);
+    return { image, depth };
+  };
+  const texture = { width: 2, height: 1, data: Uint8Array.of(255, 255, 255, 255, 255, 255, 255, 0) };
+  const masked = { geometry: { positions: Float64Array.of(-1, -1, 0, 1, -1, 0, 0, 1, 0), uv: Float32Array.of(0, 0, 1, 0, 0.5, 1) },
+    material: { colour: [1, 0, 1, 1], unlit: true, doubleSided: true, alpha: "mask", texture } };
+  const sky0 = frame([], environment).image.data;
+  const { image, depth } = frame([masked], environment);
+  const flat = frame([masked], { ...environment, backdropIntensity: 0 }).image.data;
+  let covered = 0, open = 0;
+  for (let pixel = 0; pixel < depth.length; pixel++) {
+    const expected = depth[pixel] > 0 ? flat : sky0;
+    depth[pixel] > 0 ? covered++ : open++;
+    assert.deepEqual(Array.from(image.data.subarray(pixel * 4, pixel * 4 + 4)), Array.from(expected.subarray(pixel * 4, pixel * 4 + 4)), `pixel ${pixel}`);
+  }
+  // The mask keeps the left half of the texture: some pixels inside the triangle stay open sky.
+  assert.ok(covered > 100 && open > covered);
+});

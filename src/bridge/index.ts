@@ -4,6 +4,7 @@
  * app shows a "start the shell" notice instead of mounting the editor.
  */
 
+import type { HealthEvent } from "../state/viewportHealth";
 import type {
   AssetIntegrity,
   AutosaveStatus,
@@ -36,13 +37,16 @@ import type {
 
 export interface StudioBridge {
   readonly kind: "tauri" | "browser";
+  health?(event: HealthEvent): void;
+  supportReports?(): Promise<{ capBytes: number; persistent: boolean; reports: unknown[] }>;
   info(): Promise<ShellInfo>;
   /** Per-parameter capability table, from studio-core. */
   capabilityTable(): Promise<CapabilityTable | null>;
   state(): Promise<SessionState | null>;
   initialSession(): Promise<[generation: number, snapshot: SessionState | null]>;
   sessionSnapshot(): Promise<SessionState | Pick<SessionState, "sessionId">>;
-  newProject(name?: string | null, preset?: string | null, guard?: ReplacementGuard): Promise<SessionState>;
+  /** `terrainResolution` is the grid the viewport will request, so the shell can sample it early. */
+  newProject(name?: string | null, preset?: string | null, guard?: ReplacementGuard, terrainResolution?: number): Promise<SessionState>;
   scenePresets(availabilityOnly?: boolean): Promise<ScenePreset[]>;
   downloadStarter(id: string, requestId: string): Promise<void>;
   cancelStarterDownload(requestId: string): Promise<boolean>;

@@ -85,3 +85,17 @@ test("effective grid never exceeds the native sampler even for legacy 512 prefer
     assert.equal(profile.localGrid,profile.gridLimit);
   }
 });
+
+test("a transient launcher can cancel the automatic probe before it starts", () => {
+  assert.ok(policy.engineProbeDelay(false, false) > 0);
+  assert.equal(policy.engineProbeDelay(false, true, true), 0);
+});
+
+test("Eco protects starter selection for the same interval as project loading", () => {
+  assert.equal(policy.engineProbeDelay(true, false), 30_000);
+  assert.equal(policy.engineProbeDelay(true, true), 30_000);
+});
+
+test("opening a project from the High launcher restarts the delay", () => {
+  assert.equal(policy.engineProbeDelay(false, true, false), 5_000);
+});

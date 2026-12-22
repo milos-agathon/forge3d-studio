@@ -46,6 +46,43 @@ function host(options={}) {
     }};
 }
 
+test("terrain readiness follows the terrain surface, not the visible scene entry or a placeholder frame", async () => {
+  const h = host(), f = frame();
+  f.objects = [{id:"dem", visible:true, kind:{type:"terrain"}}];
+  const placeholder = h.show(f);
+  assert.ok(placeholder.size);
+  assert.equal(placeholder.terrainId, undefined);
+  const loaded = {...f, terrains:new Map([["dem", {zScale:1, preview:{
+    resolution:2, heights:[0,0,1,1], minElevation:0, maxElevation:1, spanXz:[1,1],
+  }}]])};
+  const terrain = h.show(loaded);
+  assert.equal(terrain.terrainId, "dem");
+  const {terrainReadiness} = await import("./presentation.ts");
+  const frames = [], hostElement = {dataset:{}};
+  const signal = terrainReadiness(hostElement, callback => frames.push(callback));
+  signal.present(h.canvas, placeholder.terrainId);
+  assert.equal(frames.length, 0);
+  signal.present(h.canvas, terrain.terrainId);
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  signal.reset(); // replacement before paint, even if the same canvas and id are reused
+  signal.present(h.canvas, terrain.terrainId);
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  frames.shift()();
+  signal.present(h.canvas, terrain.terrainId); // continuous navigation must not starve readiness
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, "true");
+  signal.present(h.canvas, undefined);
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  signal.present(h.canvas, terrain.terrainId);
+  frames.shift()();
+  h.canvas.hidden = true;
+  frames.shift()();
+  assert.equal(hostElement.dataset.terrainReady, undefined);
+  h.editor.dispose();
+});
+
 test("same-turn display keeps the previous pick plane through putImageData and rejects an uncommitted frame", () => {
   const h=host(), a=frame("A"), b=frame("B");
   h.show(a);
@@ -175,4 +212,32 @@ test("exhausted raster admission survives unrelated paints and explicit retry re
   h.editor.retry();
   assert.deepEqual(h.show(f).size, { width: 120, height: 100 });
   h.editor.dispose();
+});
+
+test("the peak includes the lanes' shared colour buffer, so it never reads below the retained bytes", () => {
+  const h = host({ lanes: 2 });
+  for (const [width, height] of [[120, 100], [160, 120]]) {
+    assert.ok(h.show(frame("A", width, height)));
+    const { retained, peak } = h.editor.memory();
+    assert.ok(retained > 0 && peak >= retained, JSON.stringify({ width, height, retained, peak }));
+  }
+  h.editor.dispose?.();
+});
+
+test("a refused frame's shared colour buffer and staged scene count in the peak", () => {
+  // A large mesh makes the staged scene dominate, so the peak must include it.
+  const triangles = 20000, positions = new Float64Array(triangles * 9);
+  for (let i = 0; i < triangles; i++) positions.set([-1, -1, -i / triangles, 1, -1, -i / triangles, 0, 1, -i / triangles], i * 9);
+  const options = { lanes: 2, readPrimitive: () => ({ positions }) };
+  const shown = host(options);
+  assert.ok(shown.show(frame()));
+  const scene = shown.editor.memory().scene;
+  shown.editor.dispose?.();
+  assert.ok(scene > 100000, String(scene));
+  const h = host(options);
+  h.refuse(10);
+  assert.throws(() => h.show(frame()), /memory budget/i);
+  const { retained, peak } = h.editor.memory();
+  assert.ok(retained > 0 && peak >= retained + scene, JSON.stringify({ retained, peak, scene }));
+  h.editor.dispose?.();
 });

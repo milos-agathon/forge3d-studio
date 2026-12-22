@@ -10,9 +10,15 @@ import { launchStudio } from "../vp03/desktop.mjs";
 import { until } from "../viewport-desktop.mjs";
 import { invoke } from "../vp30-33/page.mjs";
 import { qualifyAccessibility } from "./e05_a11y.mjs";
-import { nvidiaState, referenceHardwareMatches, watchAllocation, windows } from "./e05_host.mjs";
-import { applicationMemory, evaluateClaim, interruptionReason, nearestRankPercentile, rendererIntervals, summarizeIntervals } from "./stats.mjs";
+import { watchTerrain } from "./terrain_pixels.mjs";
+import { rehearseFaults } from "./live_motion_faults.mjs";
+import { nvidiaState, referenceHardwareMatches, watchProcessTree, windows } from "./e05_host.mjs";
+import { applicationMemory, evaluateClaim, evidenceSummary, inputResponse, interruptionReason, motionEvidence, nearestRankPercentile, queueBudgets, summarizeIntervals, threadBlocking, utilization } from "./stats.mjs";
 
+// The generated comparison runners replace this single declaration. The
+// collector itself has no mode switch that could weaken its acceptance rules.
+const comparison = null;
+const paired = comparison && comparison.mode !== "release";
 const { values } = parseArgs({
   options: {
     exe: { type: "string" },
@@ -22,25 +28,30 @@ const { values } = parseArgs({
     "start-samples": { type: "string", default: "10" },
     "accessibility-only": { type: "boolean", default: false },
     "motion-lane": { type: "string" },
+    "inject-stalls": { type: "boolean", default: false },
+    "motion-only": { type: "boolean", default: false },
     "reader-evidence": { type: "string" },
   },
 });
 assert.ok(values.exe && values.out, "Usage: node scripts/phase-e/e05_perf_a11y.mjs --exe <packaged-exe> --out <dir>");
 
+const diagnostic = values["motion-only"];
+assert.ok(!diagnostic || !values["accessibility-only"], "Choose one diagnostic mode");
+const includeStarts = !diagnostic && (!comparison || (paired && !comparison.quick));
 const exe = resolve(values.exe);
 const out = resolve(values.out);
 const runSeconds = Number(values["run-seconds"]);
 const runsPerLane = Number(values["runs-per-lane"]);
 const startSamples = Number(values["start-samples"]);
 assert.ok([runSeconds, runsPerLane, startSamples].every(value => Number.isSafeInteger(value) && value >= 1));
-const fullSample = !values["accessibility-only"] && !values["motion-lane"] &&
+const fullSample = !diagnostic && !values["accessibility-only"] && !values["motion-lane"] &&
   runSeconds >= 30 && runsPerLane >= 5 && startSamples >= 10;
 
 await mkdir(out, { recursive: true });
 const evidence = await mkdtemp(join(out, "e05-"));
 const writeJson = (name, value) => writeFile(join(evidence, name), JSON.stringify(value, null, 2) + "\n");
 const exeSha256 = createHash("sha256").update(await readFile(exe)).digest("hex");
-const candidateWheelSha256 = "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb";
+const candidateWheelSha256 = comparison?.wheel ?? "56a81fd4f90fc0293f6a8f7691050b3a451576eac8e94f34b218325993791dbb";
 const supportScope = {
   frozenAtUtc: new Date().toISOString(),
   exeSha256,
@@ -64,7 +75,11 @@ const supportScope = {
   sampling: {
     starts: "Fresh Studio and WebView2 profiles for cold launches, reused profiles after a priming launch for warm launches",
     startupWatchdogMs: Number(process.env.FORGE3D_STUDIO_QA_STARTUP_TIMEOUT_MS ?? 120_000),
-    frames: "Intervals between successful viewport frame submissions. These timestamps measure Studio renderer cadence.",
+    frames: "For active drives include start to first, every adjacent pair, and last to end. Renderer marks are submissions.",
+    blocking: "Long Tasks API, time after the first 50 ms of each task intersecting the drive. Null means UNMEASURED.",
+    utilization: "Windows process tree. CPU normalized to all logical processors. GPU is busiest WDDM engine. Null means UNMEASURED.",
+    gapLimitMs: 500,
+    warmUpMs: 2500,
     idleWakes: "Executed callbacks of the Studio viewport scheduler while the pointer is outside the viewport",
     memory: "Scene preparation, warm-up, and all measured motion takes",
     interruptions: "Repeat a hidden sample or an active sample with a recorded window blur. Retain all raw traces and memory peaks. Never retry based on timing or frame counts.",
@@ -98,7 +113,9 @@ function windowsInventory() {
 await writeJson("host-inventory.json", inventory);
 
 const summary = {
-  requirement: "E05",
+  requirement: comparison ? "Rev 3 6.7 supplemental measurements" : "E05",
+  comparisonOnly: !!comparison, preflight: !!comparison?.quick, mode: comparison?.mode,
+  diagnosticOnly: diagnostic,
   evidence,
   supportScope,
   hostInventory: inventory,
@@ -117,16 +134,22 @@ const profileKey = "studio.performance.tier";
 const rendererKey = "studio.viewport.renderer";
 const tracePrefix = "forge3d:viewport:";
 const presetsToQualify = { swiss: "swiss", bryce: "bryce" };
+const motions = !comparison ? ["active", "idle"] : paired
+  ? ["orbit", "pan", "fly", "hover", "idle"] : ["pan", "fly", "hover"];
 const laneSpecs = Object.keys(presetsToQualify).flatMap(scene =>
   ["eco", "high"].flatMap(tier => ["webgpu", "compatibility"].flatMap(renderer =>
-    ["active", "idle"].map(motion => ({ scene, tier, renderer, motion, id: [scene, tier, renderer, motion].join("-") })),
-  )));
+    motions.map(motion => ({ scene, tier, renderer, motion, id: [scene, tier, renderer, motion].join("-") })),
+  ))).filter(spec => !comparison?.quick ||
+    (spec.scene === "bryce" && spec.tier === "eco" && spec.renderer === "compatibility"));
 
 // The app marks scheduler wakes and confirmed submissions even in a packaged
 // build when enabled here. Preserve the real GPU calls and independently
 // observe how many made it to GPUQueue.submit during each captured take.
 const selectedLanes = laneSpecs.filter(spec => !values["motion-lane"] || spec.id === values["motion-lane"]);
 assert.ok(selectedLanes.length, "Unknown motion lane");
+const injectStalls = values["inject-stalls"];
+assert.ok(!injectStalls || (diagnostic && selectedLanes.length === 1 && runSeconds === 30 && runsPerLane === 1 &&
+  !["idle", "hover"].includes(selectedLanes[0].motion)), "Stall rehearsal requires one active diagnostic lane");
 
 // Wait for each scene's real terrain and imagery IPC before warming the
 // renderer. On Windows packaged Tauri can select either transport. Observe
@@ -136,6 +159,14 @@ function observePreparation() {
   const trace = window.e05GpuTrace;
   trace.assets = [];
   trace.events = [];
+  if (globalThis.PerformanceObserver?.supportedEntryTypes?.includes("longtask")) {
+    trace.longTasks = [];
+    trace.recordTasks = entries => {
+      for (const task of entries) trace.longTasks.push({ start: task.startTime, duration: task.duration });
+    };
+    trace.observer = new PerformanceObserver(list => trace.recordTasks(list.getEntries()));
+    trace.observer.observe({ type: "longtask", buffered: true });
+  }
   for (const kind of ["blur", "focus", "visibilitychange", "pointercancel", "lostpointercapture", "pointerup", "resize"]) {
     window.addEventListener(kind, event => {
       if ((kind === "blur" || kind === "focus") && event.target !== window) return;
@@ -186,6 +217,8 @@ const traceSource = `(() => {
   const submit = GPUQueue.prototype.submit;
   GPUQueue.prototype.submit = function (buffers) {
     const result = submit.call(this, buffers);
+    // Submission is not completion: keep the queue so a lane can wait for it.
+    trace.queue = this;
     if (trace.submissions !== null) trace.submissions.push(performance.now());
     return result;
   };
@@ -229,7 +262,7 @@ async function discardClose(cdp) {
   if (!cur) return;
   await invoke(cdp, "close_project", {
     withSessionId: true, expectedSession: cur.sessionId, expectedSequence: cur.projectSequence,
-    decision: { kind: "discard", target: { action: "close" } },
+    decision: comparison?.mode === "before" ? { kind: "discard" } : { kind: "discard", target: { action: "close" } },
   });
   assert.equal(await invoke(cdp, "project_state"), null);
 }
@@ -273,11 +306,13 @@ async function applyMeasurements(cdp, presets, hardwareMeasured) {
 
 async function openPreset(cdp, preset, spec) {
   const renderer = spec.renderer === "webgpu" ? "forge3d-web" : "compatibility";
-  await cdp.evaluate(`(() => {
+  const oldOrigin = await cdp.evaluate(`(() => {
     localStorage.setItem(${JSON.stringify(profileKey)}, ${JSON.stringify(spec.tier)});
     localStorage.setItem(${JSON.stringify(rendererKey)}, ${JSON.stringify(renderer)});
     localStorage.setItem("studio.viewport.mapGrid", "0");
+    return performance.timeOrigin;
   })()`);
+  const selectedEpochMs = performance.timeOrigin + performance.now();
   const state = await invoke(cdp, "new_project", { name: `E05 ${spec.id}`, preset });
   const required = ["terrain_preview"];
   // Only the WebGPU material pass prepares an imagery drape. Solid starters
@@ -285,6 +320,16 @@ async function openPreset(cdp, preset, spec) {
   if (spec.renderer === "webgpu" && state.project.viewport?.mode === "material" &&
       state.project.cartography?.some(l => l.type === "imagery" && l.visible)) required.push("raster_preview");
   await cdp.send("Page.reload");
+  let visibility;
+  const controller = new AbortController();
+  if (!["idle", "hover"].includes(spec.motion)) {
+    // Sample the visible surface as soon as the new document submits a frame.
+    // Do not add the IPC settling interval or the queue wait to first visibility.
+    await until(cdp, `performance.timeOrigin !== ${oldOrigin} && !!${canvas} &&
+      performance.getEntriesByName(${JSON.stringify(`${tracePrefix}frame:${spec.renderer}`)}).length > 0`);
+    visibility = watchTerrain(cdp, canvas, spec, evidence, selectedEpochMs, controller.signal)
+      .then(display => ({ display }), error => ({ error }));
+  }
   await until(cdp, `(() => {
     const backend = document.querySelector("[data-viewport-backend]")?.textContent?.trim() ?? "";
     const assets = window.e05GpuTrace?.assets ?? [];
@@ -295,8 +340,9 @@ async function openPreset(cdp, preset, spec) {
       document.querySelector(".app")?.dataset.profile === ${JSON.stringify(spec.tier)} &&
       !!document.querySelector('.viewport[data-terrain-ready="true"]') &&
       !!${canvas} && performance.getEntriesByName(${JSON.stringify(`${tracePrefix}frame:${spec.renderer}`)}).length > 0;
-  })()`);
-  return cdp.evaluate(`({
+  })()`).catch(error => { controller.abort(); throw error; });
+  const info = await cdp.evaluate(`({
+    selectedEpochMs: ${selectedEpochMs},
     assets: window.e05GpuTrace.assets,
     backend: document.querySelector("[data-viewport-backend]").textContent.trim(),
     tier: document.querySelector(".app").dataset.profile,
@@ -304,6 +350,7 @@ async function openPreset(cdp, preset, spec) {
     screen: [screen.width, screen.height], viewport: [innerWidth, innerHeight],
     canvas: [(${canvas}).width, (${canvas}).height],
   })`);
+  return { ...info, visibility, controller };
 }
 
 const startTrace = `(() => {
@@ -314,7 +361,42 @@ const startTrace = `(() => {
   return { atMs: performance.now(), originMs: performance.timeOrigin };
 })()`;
 
-async function driveOrbit(cdp, durationMs, trace = false) {
+const elevationLabel = 'document.querySelector(".viewport-readout__cursor dd")?.textContent';
+async function chooseMotion(cdp, action) {
+  if (action === "active" || action === "idle") return { action };
+  const button = 'document.querySelector(\'button[title^="Fly camera"]\')';
+  const fly = action === "fly";
+  await cdp.evaluate(`(() => {
+    const control = ${button};
+    if (control.getAttribute("aria-pressed") !== "${fly}") control.click();
+  })()`);
+  await until(cdp, `${button}?.getAttribute("aria-pressed") === "${fly}"`);
+  if (action !== "hover") return { action };
+
+  // A worker startup or focus change can displace the pointer. Require a
+  // settled foreground window and a visible elevation before the hover.
+  const condition = `(() => {
+    const t = window.e05GpuTrace, now = performance.now();
+    const last = Math.max(0, ...t.events.filter(e => ["blur","focus","visibilitychange"].includes(e.kind)).map(e => e.at),
+      ...t.assets.map(a => a.completed ?? now));
+    if (!document.querySelector(".status-engine.is-ready") || document.hidden ||
+        !document.hasFocus() || now - last < 3000 || now < 9000) return null;
+    return { at: now, ready: true, focused: true, visible: true, events: t.events };
+  })()`;
+  await until(cdp, condition);
+  const settled = await cdp.evaluate(condition);
+  assert.ok(settled, "Hover preparation lost focus");
+  const pos = await cdp.evaluate(`(() => {
+    const r = ${canvas}.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...pos });
+  await until(cdp, `/[0-9]/.test(${elevationLabel} ?? "")`);
+  return { action, pos, elevation: await cdp.evaluate(elevationLabel), settled };
+}
+
+async function driveMotion(cdp, durationMs, action) {
+  const pan = action === "pan", button = pan ? "right" : "left", buttons = pan ? 2 : 1;
   await cdp.send("Page.bringToFront");
   const position = await cdp.evaluate(`(() => {
     const surface = ${canvas};
@@ -322,54 +404,86 @@ async function driveOrbit(cdp, durationMs, trace = false) {
     if (document.hidden || !rect.width || !rect.height) throw Error("Viewport is hidden or empty before motion");
     window.e05GpuTrace.orbitPointer = null;
     document.addEventListener("pointerdown", event => {
-      window.e05GpuTrace.orbitPointer = { id: event.pointerId, type: event.pointerType };
+      window.e05GpuTrace.orbitPointer = { id: event.pointerId, type: event.pointerType, real: event.isTrusted, button: event.button };
     }, { once: true, capture: true });
     return [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5];
   })()`);
   const [cx, cy] = position;
   const send = (type, x, y, extra) => cdp.send("Input.dispatchMouseEvent", { type, x, y, ...extra });
   await send("mouseMoved", cx, cy);
-  await send("mousePressed", cx, cy, { button: "left", buttons: 1, clickCount: 1 });
+  await send("mousePressed", cx, cy, { button, buttons, clickCount: 1 });
   let motion;
   try {
     // Keep the native pointer press and release. Pace moves inside WebView2 so
     // DevTools round trips cannot bunch the input at the end of the sample.
     motion = await cdp.evaluate(`(async () => {
       const pointer = window.e05GpuTrace.orbitPointer;
-      if (!pointer) throw Error("The viewport did not receive the pointer press");
+      if (!pointer?.real || pointer.button !== ${pan ? 2 : 0}) throw Error("The viewport did not receive the pointer press");
       const surface = ${canvas};
-      const start = ${trace ? startTrace : "null"};
-      const began = start?.atMs ?? performance.now();
-      let x = ${cx}, y = ${cy}, inputs = 0;
-      await new Promise(resolve => {
-        function move() {
-          const elapsed = performance.now() - began;
-          if (elapsed >= ${durationMs}) { resolve(); return; }
-          const phase = elapsed / 750;
-          x = ${cx} + 45 * Math.sin(phase);
-          y = ${cy} + 14 * Math.sin(phase * 2);
-          surface.dispatchEvent(new PointerEvent("pointermove", {
-            bubbles: true, cancelable: true, pointerId: pointer.id, pointerType: pointer.type,
-            isPrimary: true, buttons: 1, button: -1, clientX: x, clientY: y,
-          }));
-          inputs++;
+      const start = ${startTrace};
+      const began = start.atMs, fly = ${action === "fly"};
+      let x = ${cx}, y = ${cy}, held;
+      const samples = [], keys = [];
+      function key(type, which) {
+        window.dispatchEvent(new KeyboardEvent(type, {
+          bubbles: true, cancelable: true, key: which, code: "Key" + which.toUpperCase()
+        }));
+        keys.push([performance.now() - began, type, which]);
+      }
+      try {
+        await new Promise(resolve => {
+          function move() {
+            const elapsed = performance.now() - began;
+            if (elapsed >= ${durationMs}) { resolve(); return; }
+            const phase = elapsed / 750;
+            x = ${cx} + 45 * Math.sin(phase);
+            y = ${cy} + 14 * Math.sin(phase * 2);
+            const next = Math.floor(elapsed / 500) % 2 === 0 ? "w" : "s";
+            if (fly && next !== held) {
+              if (held) key("keyup", held);
+              key("keydown", next);
+              held = next;
+            }
+            const at = performance.now();
+            window.e05GpuTrace.warmInput ??= at;
+            samples.push([at - began, x, y]);
+            surface.dispatchEvent(new PointerEvent("pointermove", {
+              bubbles: true, cancelable: true, pointerId: pointer.id, pointerType: pointer.type,
+              isPrimary: true, buttons: ${buttons}, button: -1, clientX: x, clientY: y,
+            }));
+            requestAnimationFrame(move);
+          }
           requestAnimationFrame(move);
-        }
-        requestAnimationFrame(move);
-      });
-      return { inputs, x, y, start, end: performance.now() };
+        });
+      } finally { if (held) key("keyup", held); }
+      // Take a second inventory before releasing the pointer. The later
+      // mark collection must agree at both edges, even on a 10 ms drive.
+      const end = performance.now();
+      const frames = performance.getEntriesByType("mark").filter(m =>
+        m.name.startsWith(${JSON.stringify(tracePrefix + "frame:")}) && m.startTime >= began && m.startTime <= end);
+      const endpoints = {
+        moves: { count: samples.length, first: samples[0]?.[0] ?? null, last: samples.at(-1)?.[0] ?? null },
+        frames: { count: frames.length, first: frames.length ? frames[0].startTime - began : null,
+          last: frames.length ? frames.at(-1).startTime - began : null },
+      };
+      return { inputs: samples.length, endpoints, samples, keys, contact: pointer, x, y, start, end };
     })()`);
   } finally {
-    await send("mouseReleased", motion?.x ?? cx, motion?.y ?? cy, { button: "left", buttons: 0, clickCount: 1 });
+    await send("mouseReleased", motion?.x ?? cx, motion?.y ?? cy, { button, buttons: 0, clickCount: 1 });
     await send("mouseMoved", 2, 2);
   }
   return motion;
 }
 
-async function frameTake(cdp, active, durationMs) {
-  const motion = active ? await driveOrbit(cdp, durationMs, true) : null;
+async function frameTake(cdp, action, durationMs) {
+  const hoverBefore = action === "hover" ? await cdp.evaluate(elevationLabel) : null;
+  const motion = ["hover", "idle"].includes(action) ? null : await driveMotion(cdp, durationMs, action);
   const start = motion?.start ?? await cdp.evaluate(startTrace);
-  if (!motion) await delay(durationMs);
+  if (!motion) {
+    await delay(durationMs);
+    await until(cdp, `performance.now() >= ${start.atMs + durationMs}`);
+  }
+  const hoverAfter = action === "hover" ? await cdp.evaluate(elevationLabel) : null;
   return cdp.evaluate(`(() => {
     const start = ${JSON.stringify(start)};
     const end = ${motion?.end ?? "performance.now()"};
@@ -382,9 +496,76 @@ async function frameTake(cdp, active, durationMs) {
       : null;
     trace.submissions = null;
     const events = trace.events.filter(event => event.at >= start.atMs && event.at <= end);
-    return { events, assets: trace.assets, beginEpochMs: start.originMs + start.atMs, endEpochMs: start.originMs + end, elapsedMs: end - start.atMs,
+    if (trace.observer) trace.recordTasks(trace.observer.takeRecords());
+    const tasks = trace.longTasks?.filter(t => t.start < end && t.start + t.duration > start.atMs)
+      .map(t => ({ ...t, start: t.start - start.atMs })) ?? null;
+    return { events, tasks, assets: trace.assets, beginEpochMs: start.originMs + start.atMs, endEpochMs: start.originMs + end, elapsedMs: end - start.atMs,
       submittedQueueAtMs: submissions, marks, inputs: ${motion?.inputs ?? 0} };
+  })()`).then(run => ({
+    ...run, action, hoverBefore, hoverAfter, endpoints: motion?.endpoints, contact: motion?.contact, keys: motion?.keys ?? [],
+    samples: motion?.samples ?? [], moveTimes: motion?.samples.map(([t]) => t) ?? [],
+  }));
+}
+
+// Scene loading leaves GPU work queued for many seconds after WebGPU reports
+// ready. Wait for it once so the warm-up measures the app, not the load.
+async function settleGpu(cdp, spec) {
+  if (spec.renderer !== "webgpu") return null;
+  const timing = await cdp.evaluate(`(async () => {
+    const queue = window.e05GpuTrace.queue, readyAtMs = performance.now();
+    if (!queue) throw Error("No WebGPU submission was seen before warm-up");
+    await queue.onSubmittedWorkDone();
+    return { readyAtMs, waitMs: performance.now() - readyAtMs };
   })()`);
+  return { ...timing, ...queueBudgets(timing.waitMs) };
+}
+
+const warmUpMs = 2500;
+
+function inspectTake(run, spec, active, durationMs) {
+  const interruption = interruptionReason(run.events, active);
+  const count = kind => run.marks.filter(mark => mark.kind === kind).length;
+  const navigationWakes = count("navigation"), wakes = count("wake");
+  const frames = run.marks.filter(mark => mark.kind === `frame:${spec.renderer}`).map(mark => mark.atMs);
+  const frameCount = frames.length;
+  const otherFrames = run.marks.filter(mark => mark.kind.startsWith("frame:")).length - frameCount;
+  const queueSubmissionCount = run.submittedQueueAtMs?.length ?? null;
+  const evidence = active ? motionEvidence(run, spec.renderer) : null;
+  const reasons = evidence?.reasons ?? [];
+  if (active) {
+    for (const [stream, times] of [["moves", run.moveTimes], ["frames", frames]]) {
+      const edges = run.endpoints?.[stream];
+      if (!edges || edges.count !== times.length || edges.first !== times[0] || edges.last !== times.at(-1)) {
+        reasons.push("incomplete " + stream + " endpoints");
+      }
+    }
+  }
+  if (interruption) reasons.push(interruption);
+  if (!Number.isFinite(run.elapsedMs) || run.elapsedMs < durationMs) reasons.push("short sample");
+  if (otherFrames) reasons.push("wrong renderer");
+  if (spec.motion === "hover" && (frameCount || navigationWakes || !/[0-9]/.test(run.hoverBefore ?? "") ||
+      run.hoverBefore !== run.hoverAfter)) reasons.push("hover changed or lost elevation");
+  if (spec.motion === "fly" && run.keys.length < 4) reasons.push("missing fly key sequence");
+  if (active && navigationWakes < 2) reasons.push("missing navigation wakes");
+  if (run.inputs !== run.moveTimes.length) reasons.push("incomplete input record");
+  if (spec.renderer === "webgpu" ? queueSubmissionCount === null || queueSubmissionCount < frameCount
+    : queueSubmissionCount > 0) reasons.push("inconsistent GPU submissions");
+  if (run.submittedQueueAtMs?.some((t, i, a) => !Number.isFinite(t) || t < 0 || t > run.elapsedMs || (i && t < a[i - 1]))) {
+    reasons.push("invalid GPU submission times");
+  }
+  const { entries, ...response } = inputResponse(run.samples ?? run.moveTimes.map(time => [time]), frames);
+  const blocking = threadBlocking(run.tasks, 0, run.elapsedMs);
+  Object.assign(run, response, { blocking, entries });
+  const intervals = active ? evidence.framesIntervals ?? [] : frames.slice(1).map((t, i) => t - frames[i]);
+  const sufficient = !reasons.length;
+  if (evidence) evidence.sufficient = sufficient;
+  const record = {
+    ...response, blocking, elapsedMs: run.elapsedMs, inputs: run.inputs, wakes, navigationWakes, frameCount, otherFrames,
+    queueSubmissionCount, idleWakes: active ? null : wakes, activeCoverage: !active || sufficient,
+    sufficient, interruption, reasons, evidence: evidence && evidenceSummary(evidence),
+    stats: intervals.length ? summarizeIntervals(intervals) : null,
+  };
+  return { evidence, record, intervals };
 }
 
 async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
@@ -400,49 +581,67 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
     await writeJson(`incomplete-load-${spec.id}.json`, { spec, state, error: String(error) });
     throw error;
   });
-  const active = spec.motion === "active";
+  const active = !["idle", "hover"].includes(spec.motion);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
-  if (active) await driveOrbit(cdp, 2500);
+  const gpuSettled = await settleGpu(cdp, spec).catch(error => { observed.controller?.abort(); throw error; });
+  const presentation = await observed.visibility;
+  delete observed.visibility;
+  delete observed.controller;
+  if (presentation?.error) throw presentation.error;
+  const display = presentation?.display;
+  // Warm-up and timed takes use the same sampler and the same interval rule.
+  observed.setup = await chooseMotion(cdp, spec.motion);
+  await display?.beforeInput();
+  const sample = durationMs => frameTake(cdp, spec.motion, durationMs);
+  if (!active && spec.motion === "hover") await delay(warmUpMs);
+  const response = display?.response().catch(error => { display.snapshot.reason = String(error); });
+  const warmUp = active ? await sample(warmUpMs) : null;
+  const warmUpEvidence = warmUp && inspectTake(warmUp, spec, true, warmUpMs).evidence;
+  // A warm-up that stalls is a frozen app, not preparation.
+  const warmUpSmooth = !active || warmUpEvidence.sufficient;
+  if (warmUp) await writeJson(`warmup-${spec.id}.json`, { ...warmUp, evidence: warmUpEvidence });
+  await response;
+  if (display) observed.presentation = display.snapshot;
   await delay(1200);
   const preparationEnd = await cdp.evaluate("performance.timeOrigin + performance.now()");
+  try {
+    await allocation.flushThrough?.(preparationEnd);
+  } catch (error) {
+    await writeJson(`sensor-error-${spec.id}-preparation.json`, {
+      preparationStart, preparationEnd, gpuSettled, warmUpEvidence, observed, error: String(error),
+    });
+    throw error;
+  }
   const preparation = applicationMemory(allocation.samples, preparationStart, preparationEnd,
     supportScope.sampling.maximumAllocationSampleGapMs);
   const { samples: preparationSamples, ...preparationMemory } = preparation;
-  await writeJson(`preparation-${spec.id}.json`, { preparationStart, preparationEnd, memorySamples: preparationSamples });
+  const preparationMotion = { gpuSettled, warmUp: warmUpEvidence && evidenceSummary(warmUpEvidence), warmUpSmooth,
+    blocking: warmUp?.blocking ?? null, inputToSubmitted: warmUp?.inputToSubmitted ?? null,
+    utilization: warmUp && utilization(allocation.samples, warmUp.beginEpochMs, warmUp.endEpochMs) };
+  await writeJson(`preparation-${spec.id}.json`, { preparationStart, preparationEnd, ...preparationMotion, memorySamples: preparationSamples });
+  if (!warmUpSmooth) console.warn(`[E05] ${spec.id} warm-up stalled: ${JSON.stringify(preparationMotion.warmUp)}`);
   const nvidiaBefore = nvidiaState();
   const intervals = [];
   const runs = [];
   const interrupted = [];
   while (runs.length < runsPerLane) {
-    const run = await frameTake(cdp, active, runSeconds * 1000);
-    const interruption = interruptionReason(run.events, active);
-    // Let the sampler flush a record started near the end of the take.
-    await delay(400);
+    const run = await sample(runSeconds * 1000);
+    const { record, intervals: takeIntervals } = inspectTake(run, spec, active, runSeconds * 1000);
+    const { interruption } = record;
+    // Never lose a completed motion trace because an independent host sensor failed.
+    try {
+      await allocation.flushThrough?.(run.endEpochMs);
+    } catch (error) {
+      await writeJson(`sensor-error-${spec.id}-${runs.length + 1}.json`, { ...run, record, error: String(error) });
+      throw error;
+    }
     const memory = applicationMemory(allocation.samples, run.beginEpochMs, run.endEpochMs,
       supportScope.sampling.maximumAllocationSampleGapMs);
-    const frames = rendererIntervals(run.marks, spec.renderer);
-    const wakes = run.marks.filter(mark => mark.kind === "wake").length;
-    const navigationWakes = run.marks.filter(mark => mark.kind === "navigation").length;
-    const otherFrames = run.marks.filter(mark => mark.kind.startsWith("frame:") && mark.kind !== `frame:${spec.renderer}`).length;
-    const submissionCount = run.submittedQueueAtMs?.length ?? null;
-    const frameCount = frames.frameTimes.length;
-    const activeCoverage = !active || (
-      frameCount > 1 && run.inputs > 1 && navigationWakes > 1 &&
-      frames.frameTimes.at(0) <= 500 && run.elapsedMs - frames.frameTimes.at(-1) <= 500
-    );
-    const submissionEvidence = spec.renderer === "webgpu" ? submissionCount >= frameCount :
-      submissionCount === null || submissionCount === 0;
-    const sufficient = !interruption && run.elapsedMs >= runSeconds * 1000 && otherFrames === 0 && activeCoverage && submissionEvidence;
     const trace = interruption ? `interrupted-${spec.id}-${interrupted.length + 1}.json` : `frame-${spec.id}-${runs.length + 1}.json`;
-    await writeJson(trace, { ...run, memorySamples: memory.samples });
+    record.utilization = utilization(allocation.samples, run.beginEpochMs, run.endEpochMs);
+    await writeJson(trace, { ...run, memorySamples: memory.samples, utilization: record.utilization });
     const { samples: _samples, ...memorySummary } = memory;
-    const record = {
-      interruption,
-      trace, elapsedMs: run.elapsedMs, inputs: run.inputs, wakes, navigationWakes, frameCount, otherFrames,
-      queueSubmissionCount: submissionCount, idleWakes: active ? null : wakes, activeCoverage, sufficient,
-      stats: frames.intervals.length ? summarizeIntervals(frames.intervals) : null,
-      memory: memorySummary,
-    };
+    Object.assign(record, { trace, memory: memorySummary });
     if (interruption) {
       interrupted.push(record);
       console.warn(`[E05] ${spec.id} interrupted by ${interruption}, retained ${trace}`);
@@ -450,10 +649,11 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
       await delay(1500);
       continue;
     }
-    intervals.push(...frames.intervals);
+    intervals.push(...takeIntervals);
     runs.push(record);
   }
-  const sufficient = runs.length === runsPerLane && runs.every(run => run.sufficient);
+  const sufficient = warmUpSmooth && (!display || Number.isFinite(display.snapshot.firstInteractiveMs)) &&
+    runs.length === runsPerLane && runs.every(run => run.sufficient);
   const memoryPhases = [preparationMemory, ...runs.concat(interrupted).map(run => run.memory)];
   const peak = (field, coverage) => memoryPhases.every(phase => phase[coverage])
     ? Math.max(...memoryPhases.map(phase => phase[field])) : null;
@@ -482,19 +682,25 @@ async function motionLane(app, spec, preset, allocation, hardwareMeasured) {
     });
   }
   return {
-    ...spec, preset, observed, sufficient, preparationMemory, nvidiaBefore, nvidiaAfter: nvidiaState(),
+    ...spec, preset, observed, sufficient, preparationMemory, preparationMotion, nvidiaBefore, nvidiaAfter: nvidiaState(),
+    discarded: interrupted.map(({ trace, interruption, frameCount, inputs }) => ({ trace, reason: interruption, frameCount, inputs })),
     stats: intervals.length ? summarizeIntervals(intervals) : null,
     peakPrivateBytes, peakGpuAllocationBytes, claims, runs, interrupted,
   };
 }
 
 async function measurePerformance() {
-  console.log(`[E05] Capturing ${startSamples} cold and ${startSamples} warm starts`);
-  summary.starts = await starts();
-  const app = await openApp("performance");
-  const allocation = watchAllocation(app.pid);
-  const { cdp } = app;
+  if (includeStarts) {
+    console.log(`[E05] Capturing ${startSamples} cold and ${startSamples} warm starts`);
+    summary.starts = await starts();
+  }
+  // Sample every Studio process from before launch until all have exited.
+  const allocation = watchProcessTree({ stopFile: join(evidence, "allocation-sampler.stop") });
+  let app;
   try {
+    await allocation.ready();
+    app = await openApp("performance");
+    const { cdp } = app;
     await cdp.send("Page.enable");
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: traceSource, runImmediately: true });
     await cdp.send("Page.bringToFront");
@@ -508,7 +714,12 @@ async function measurePerformance() {
     };
     assert.equal(studioEngine.identity?.wheelSha256, candidateWheelSha256, "E05 requires the verified C07 candidate wheel");
     assert.equal(studioEngine.readiness, "verified");
-    assert.equal(studioEngine.identity?.c07NativeMatch, true);
+    if (paired) {
+      assert.equal(studioEngine.adapterProfile, "forge3d.adapter.v1/pinned-control");
+    } else {
+      assert.equal(studioEngine.identity?.c07NativeMatch, true);
+    }
+    if (comparison) assert.equal(studioEngine.identity?.nativeExtensionSha256, comparison.native);
     const browserAdapter = await cdp.evaluate(`(async () => {
       const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
       const info = adapter?.info;
@@ -523,19 +734,37 @@ async function measurePerformance() {
       assert.ok(preset, `Offline ${name} starter unavailable`);
       return [name, preset.id];
     }));
-    await applyMeasurements(cdp, presets, hardwareMeasured);
+    if (includeStarts) await applyMeasurements(cdp, presets, hardwareMeasured);
     for (const spec of selectedLanes) {
       console.log(`[E05] Capturing ${spec.id}: ${runsPerLane} takes × ${runSeconds} s`);
       try {
         summary.motionAndFrameRuns[spec.id] = await motionLane(app, spec, presets[spec.scene], allocation, hardwareMeasured);
+        if (injectStalls) {
+          summary.faults = await rehearseFaults({
+            cdp, spec, frameTake, inspectTake, writeJson, allocation, warmUpMs, runSeconds,
+          });
+          if (!summary.faults.passed) summary.errors.push({ lane: spec.id, error: "Live fault rehearsal failed" });
+        }
       } catch (error) {
         summary.motionAndFrameRuns[spec.id] = { ...spec, sufficient: false, error: String(error.stack ?? error) };
-      } finally { await discardClose(cdp); }
+      } finally {
+        await writeJson("motion-progress.json", summary);
+        await discardClose(cdp);
+      }
     }
   } finally {
-    await allocation.close();
-    await writeJson("allocation-sampler.json", { samples: allocation.samples, errors: allocation.errors });
-    await app.close();
+    try { await app?.close(); } finally { await allocation.close(); }
+    const final = allocation.final();
+    summary.processLifetime = {
+      samples: allocation.samples.length, errors: allocation.errors,
+      phases: Object.fromEntries(["prelaunch", "running", "teardown"].map(phase =>
+        [phase, allocation.samples.filter(sample => sample.phase === phase).length])),
+      shutdownComplete: final !== null && final.residual.length === 0, residual: final?.residual ?? null,
+    };
+    await writeJson("allocation-sampler.json", { samples: allocation.samples, errors: allocation.errors, final });
+    if (!summary.processLifetime.shutdownComplete || allocation.errors.length) {
+      summary.errors.push({ lane: "process-tree", error: "Allocation sampling or teardown incomplete" });
+    }
   }
 }
 
@@ -544,27 +773,54 @@ if (!values["accessibility-only"]) {
   catch (error) { summary.errors.push({ lane: "performance", error: String(error.stack ?? error) }); }
 }
 await writeJson("performance-progress.json", summary);
-console.log("[E05] Checking accessibility, recovery, picks and DPI changes");
-try {
-  summary.accessibility = await qualifyAccessibility({
-    openApp, evidence, ceilings: supportScope.ceilings,
-    readerEvidence: values["reader-evidence"], exeSha256, writeJson,
-  });
-} catch (error) {
-  summary.errors.push({ lane: "accessibility", error: String(error.stack ?? error) });
+if (diagnostic) {
+  // A diagnostic is never sufficient for collector or release credit.
+  summary.diagnosticComplete = Boolean(summary.referenceHardwareMeasured && summary.errors.length === 0 &&
+    selectedLanes.every(({ id }) => summary.motionAndFrameRuns[id]?.sufficient));
+  summary.measurementsComplete = false;
+  summary.limitsMet = false;
+  await writeFile(join(out, "motion-diagnostic.json"), JSON.stringify(summary, null, 2) + "\n", { flag: "wx" });
+  console.log(JSON.stringify({ diagnosticComplete: summary.diagnosticComplete, errors: summary.errors, evidence }));
+  process.exitCode = summary.diagnosticComplete ? 0 : 1;
+} else if (comparison) {
+  const complete = Boolean(summary.referenceHardwareMeasured && summary.errors.length === 0 &&
+    (!includeStarts || (summary.starts?.coldMs.length === 10 && summary.starts?.warmMs.length === 10 &&
+      Object.keys(presetsToQualify).every(scene => summary.warmCommandAcknowledgements[scene]?.samples.length === 30))) &&
+    laneSpecs.every(spec => {
+      const lane = summary.motionAndFrameRuns[spec.id];
+      return lane?.sufficient && lane.runs.length === runsPerLane &&
+        lane.runs.every(run => run.elapsedMs >= runSeconds * 1000);
+    }));
+  summary.measurementsComplete = complete && fullSample && !comparison.quick;
+  summary.limitsMet = summary.measurementsComplete &&
+    Object.values(summary.motionAndFrameRuns).every(l => Object.values(l.claims).every(c => c.status === "qualified")) &&
+    Object.values(summary.warmCommandAcknowledgements).every(v => v.claim.status === "qualified");
+  await writeFile(join(out, "paired-samples.json"), JSON.stringify(summary, null, 2) + "\n", { flag: "wx" });
+  console.log(JSON.stringify({ complete, qualified: summary.limitsMet, errors: summary.errors }));
+  process.exitCode = complete && (comparison.quick || summary.limitsMet) ? 0 : 1;
+} else {
+  console.log("[E05] Checking accessibility, recovery, picks and DPI changes");
+  try {
+    summary.accessibility = await qualifyAccessibility({
+      openApp, evidence, ceilings: supportScope.ceilings,
+      readerEvidence: values["reader-evidence"], exeSha256, writeJson,
+    });
+  } catch (error) {
+    summary.errors.push({ lane: "accessibility", error: String(error.stack ?? error) });
+  }
+
+  const qualified = claim => claim?.status === "qualified";
+  summary.passed = Boolean(fullSample && summary.referenceHardwareMeasured && summary.errors.length === 0 &&
+    summary.starts?.coldMs.length >= 10 && summary.starts?.warmMs.length >= 10 &&
+    Object.keys(presetsToQualify).every(scene => qualified(summary.warmCommandAcknowledgements[scene]?.claim)) &&
+    laneSpecs.every(spec => {
+      const lane = summary.motionAndFrameRuns[spec.id];
+      return lane?.sufficient && lane.runs.length >= 5 &&
+        lane.runs.every(run => run.elapsedMs >= 30_000) && Object.values(lane.claims).every(qualified);
+    }) && summary.accessibility?.passed);
+
+  await writeJson("e05-summary.json", summary);
+  await writeFile(join(out, "e05-summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  console.log(`[E05] passed=${summary.passed}. Evidence: ${evidence}`);
+  process.exitCode = summary.passed ? 0 : 1;
 }
-
-const qualified = claim => claim?.status === "qualified";
-summary.passed = Boolean(fullSample && summary.referenceHardwareMeasured && summary.errors.length === 0 &&
-  summary.starts?.coldMs.length >= 10 && summary.starts?.warmMs.length >= 10 &&
-  Object.keys(presetsToQualify).every(scene => qualified(summary.warmCommandAcknowledgements[scene]?.claim)) &&
-  laneSpecs.every(spec => {
-    const lane = summary.motionAndFrameRuns[spec.id];
-    return lane?.sufficient && lane.runs.length >= 5 &&
-      lane.runs.every(run => run.elapsedMs >= 30_000) && Object.values(lane.claims).every(qualified);
-  }) && summary.accessibility?.passed);
-
-await writeJson("e05-summary.json", summary);
-await writeFile(join(out, "e05-summary.json"), JSON.stringify(summary, null, 2) + "\n");
-console.log(`[E05] passed=${summary.passed}. Evidence: ${evidence}`);
-process.exitCode = summary.passed ? 0 : 1;
