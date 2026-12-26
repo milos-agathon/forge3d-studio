@@ -127,6 +127,10 @@ def test_b03_composite_meshes_covers_all_dispositions(tmp_path, monkeypatch):
 
         class _FakeGeom:
             @staticmethod
+            def primitive_mesh(kind, **_options):
+                return SimpleNamespace(path="empty.glb")
+
+            @staticmethod
             def instance_mesh_gpu_render(mesh, transforms, width, height, *, camera=None):
                 if mesh.path.endswith("cam_reject.glb"):
                     raise TypeError("unexpected keyword argument 'camera'")
@@ -173,10 +177,13 @@ def test_b03_composite_meshes_covers_all_dispositions(tmp_path, monkeypatch):
             {"objectId": "m-5", "name": "Missing", "path": str(tmp_path / "absent.glb"), "transform": ident, "node": None},
             {"objectId": "m-6", "name": "CamReject", "path": str(cam_reject), "transform": ident, "node": None},
             {"objectId": "m-7", "name": "Empty", "path": str(empty_mask), "transform": ident, "node": None},
+            # A built-in shape that draws nothing is only out of frame.
+            {"objectId": "m-8", "name": "Off camera", "path": "primitive:cube", "transform": ident, "node": None},
+            {"objectId": "m-9", "name": "Unknown", "path": "primitive:torus", "transform": ident, "node": None},
         ]
         _, rep_mixed = r._composite_meshes(base_rgb, cam, [0, 0, 0], 100.0, mixed, 32, 32, [0.1, 1000.0])
-        assert rep_mixed["requestedIds"] == [f"m-{i}" for i in range(1, 8)]
-        assert rep_mixed["renderedIds"] == ["m-1", "m-2"]
+        assert rep_mixed["requestedIds"] == [f"m-{i}" for i in range(1, 10)]
+        assert rep_mixed["renderedIds"] == ["m-1", "m-2", "m-8"]
         by_id = {d["objectId"]: d["disposition"] for d in rep_mixed["dispositions"]}
         assert by_id == {
             "m-1": "rendered",
@@ -186,6 +193,8 @@ def test_b03_composite_meshes_covers_all_dispositions(tmp_path, monkeypatch):
             "m-5": "failed_import",
             "m-6": "unsupported_camera",
             "m-7": "skipped_empty_mask",
+            "m-8": "rendered",
+            "m-9": "failed_import",
         }
 
         # 4. Duplicate objectId is rejected

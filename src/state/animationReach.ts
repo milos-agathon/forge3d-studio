@@ -13,12 +13,13 @@
  *    directional light's `forward()` for the azimuth/elevation and its
  *    intensity/colour — the light's position and scale never reach it; other
  *    light kinds are invisible to the renderer entirely.
- *  - Meshes are not in the recipe at all.
+ *  - Meshes are handed over with their evaluated world transform
+ *    (`scene_meshes` in the shell). One node of a glTF is reported as skipped.
  *
  * Keep this in sync with `crates/studio-core/src/workspace.rs`; the shell
  * test in `timeline evaluate → handoff sun` pins the Rust half.
  */
-import type { Channel, SceneObject } from "../bridge/types";
+import type { Channel, MeshSource, SceneObject } from "../bridge/types";
 
 export type ChannelReach = "still" | "preview";
 
@@ -38,6 +39,8 @@ const SUN_REACH: ReadonlySet<Channel> = new Set([
   "rotationZ",
 ]);
 
+const isSingleNode = (source: MeshSource) => source.type === "gltf" && source.node !== null;
+
 /** Does keying `channel` on `object` change the exported frames? */
 export function channelReach(object: SceneObject, channel: Channel): ChannelReach {
   switch (object.kind.type) {
@@ -47,6 +50,8 @@ export function channelReach(object: SceneObject, channel: Channel): ChannelReac
     case "light":
       if (object.kind.kind === "directional" && SUN_REACH.has(channel)) return "still";
       return "preview";
+    case "mesh":
+      return channel !== "fovDeg" && !isSingleNode(object.kind.source) ? "still" : "preview";
     default:
       return "preview";
   }
@@ -80,7 +85,9 @@ export function reachHint(object: SceneObject): string {
       }
       return "Only the directional sun reaches the export; this light's keys are preview-only.";
     case "mesh":
-      return "A mesh does not reach the exported frames yet — its keys are preview-only.";
+      return isSingleNode(object.kind.source)
+        ? "One node of an imported file does not reach the export — its keys are preview-only."
+        : "Mesh keys reach the export — translation, rotation, scale.";
     default:
       return "This object's keys are preview-only; no frame channel consumes them.";
   }

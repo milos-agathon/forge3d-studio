@@ -142,6 +142,7 @@ the service consumes those inputs even when it returns an in-memory image.
 ### 5.2 Structured Mesh Dispositions
 - Every requested `meshes[].objectId` MUST appear **exactly once** in `meshReport.requestedIds` and **exactly once** in `meshReport.dispositions`. No duplicate or unknown IDs are permitted.
 - `meshReport.renderedIds` MUST equal the exact set of `objectId`s whose disposition is `"rendered"`.
+- A built-in shape (`path` = `primitive:cube`, `primitive:sphere` or `primitive:plane`) is `"rendered"` once it has been drawn, even when none of it is in frame. An imported file that draws no pixels stays `"skipped_empty_mask"`.
 - At the **final export boundary** (`still` or `keyed-frame`), any requested mesh without disposition `"rendered"` (unless explicitly excluded before request assembly) MUST fail the render before publication (`status: "failed"` or `"unsupported"`, `publishedFiles: []`).
 
 ### 5.3 Reply Statuses and Zero-Final-Files Policy
