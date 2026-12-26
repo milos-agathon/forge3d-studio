@@ -214,8 +214,8 @@ test("relink and cached dataset references preserve the target and file type", (
 });
 
 test("each layer constructor has a distinct validated input", () => {
-  const steps = parsePipeline('layer add imagery C:/a.png; layer add vector C:/a.gpkg; layer add polygon C:/a.geojson; layer add ramp vik; layer add graticule; layer add plate "Study area"');
-  assert.deepEqual(steps.map(step => step.value.kind), ["imagery", "vector", "polygon", "ramp", "graticule", "plate"]);
+  const steps = parsePipeline('layer add imagery C:/a.png; layer add vector C:/a.gpkg; layer add polygon C:/a.geojson; layer add buildings C:/a.geojson; layer add ramp vik; layer add graticule; layer add plate "Study area"');
+  assert.deepEqual(steps.map(step => step.value.kind), ["imagery", "vector", "polygon", "buildings", "ramp", "graticule", "plate"]);
   assert.throws(() => parsePipeline("layer add polygon C:/a.png"));
   assert.throws(() => parsePipeline("layer add ramp undefined"));
   assert.throws(() => parsePipeline("layer add graticule 42"));

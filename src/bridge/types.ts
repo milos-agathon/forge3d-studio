@@ -104,6 +104,7 @@ export interface CartographyLayer {
     | "imagery"
     | "vector"
     | "polygon"
+    | "buildings"
     | "labels"
     | "graticule"
     | "plate";

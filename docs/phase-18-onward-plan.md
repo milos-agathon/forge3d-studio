@@ -196,7 +196,46 @@ because its `source.path` is read as a glTF path.
 reports "supported" for what the studio actually renders (no validate/render
 contradiction); no Studio-side geometry reimplementation.
 
-**Status: engine anchors landed; Studio layer kind still open.** measured and scoped (`native-layers-findings.md` §3); not started.
+**Status: 20.1 landed engine-side; 20.2 landed Studio-side; 20.3 open.**
+
+20.1 (engine) is on engine `main` as `tests/test_mapscene_building_anchoring.py`:
+a GeoJSON source is no longer treated as a glTF path, the wall height is a
+real-world height anchored to the DEM (40 m stays 40 m on an 18 km terrain),
+and the country-scale batch moves pixels under TAA.
+
+20.2 (Studio, this increment): a `Buildings` cartography layer kind (an asset
+and an eye — no style, because the engine's building materials are its own),
+the `add_buildings_layer` command, a "Building footprints" dataset picker, and
+a service hand-off that builds `MapSceneBuildingLayer.from_geojson` into the
+recipe. The engine layer is built once per file version and cached, because the
+recipe is rebuilt for every preview frame as well as every still. The file must
+be on the DEM's CRS, the same rule as the polygon layer. It is read by the
+still's own reader before the layer is added or relinked, so a file without
+polygon footprints is refused there instead of failing every later render.
+CityJSON is refused the same way: `from_cityjson` counts the objects but does
+not read their geometry, and the pinned engine fails the whole still ("building
+geometry did not join the shared native GBuffer"). The registry's
+`sample-buildings` is CityJSON, so the picker leaves it out. An engine build without
+`MapSceneBuildingLayer` is refused with an actionable message, not an
+`AttributeError` from inside the render loop.
+
+Gates: core round-trip, validation and the handoff path are pinned in
+`crates/studio-core/tests/cartography.rs`; the shell's payload test starts
+from a project and runs it through `cartography_handoff` and `to_payload`, so
+a break anywhere in that chain fails (`src-tauri/src/render.rs`); the
+engine-free service tests cover the CRS refusal, the engine layer's identity,
+the missing-capability refusal, the real `render()` hand-off (captured
+`recipe_layers`, plus the eye filter), and the cache's LRU order. The pixel
+gate (footprints over the Fuji DEM: changed samples, height sensitivity, a
+bounded changed region, and the footprint's projected centre through the
+engine's own camera) is `@engine_required` and runs on the trusted GPU lane,
+which fails rather than skips when the adapter is absent. The floor is set
+from two measured engines — 1,298 of 262,144 samples (0.50%) with the pinned
+1.49.0, 1,964 (0.75%) with 1.53 — because the count moves with the engine's
+materials; zero means the layer never reached the recipe.
+
+20.3 (point clouds and 3D Tiles) stays open: the crop circle is the same —
+the cloud needs a DEM in its own CRS before a layer kind can be honest.
 
 ---
 
