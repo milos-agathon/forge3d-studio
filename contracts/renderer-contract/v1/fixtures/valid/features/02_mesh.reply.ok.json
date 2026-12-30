@@ -39,14 +39,21 @@
   ],
   "meshReport": {
     "requestedIds": [
-      "obj-hut-01"
+      "obj-hut-01",
+      "obj-cube-01"
     ],
     "renderedIds": [
-      "obj-hut-01"
+      "obj-hut-01",
+      "obj-cube-01"
     ],
     "dispositions": [
       {
         "objectId": "obj-hut-01",
+        "disposition": "rendered",
+        "reason": null
+      },
+      {
+        "objectId": "obj-cube-01",
         "disposition": "rendered",
         "reason": null
       }

@@ -560,7 +560,15 @@ fn validate_request(
                         })
                     && eobj
                         .get("node")
-                        .is_none_or(|n| n.is_null() || n.is_string());
+                        .is_none_or(|n| n.is_null() || n.is_string())
+                    && eobj.get("baseColor").is_none_or(|colour| {
+                        colour.as_array().is_some_and(|rgb| {
+                            rgb.len() == 3
+                                && rgb.iter().all(|v| {
+                                    as_finite_f64(Some(v)).is_some_and(|c| (0.0..=1.0).contains(&c))
+                                })
+                        })
+                    });
                 if !ok_entry {
                     rules.insert("INVALID_MESHES".to_owned());
                 } else if let Some(oid) = eobj.get("objectId").and_then(Value::as_str) {

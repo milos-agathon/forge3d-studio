@@ -82,6 +82,34 @@
         1.0
       ],
       "node": null
+    },
+    {
+      "objectId": "obj-cube-01",
+      "path": "primitive:cube",
+      "transform": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "node": null,
+      "baseColor": [
+        0.8,
+        0.1,
+        0.05
+      ]
     }
   ],
   "keyedFrame": null,

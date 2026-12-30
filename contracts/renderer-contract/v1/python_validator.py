@@ -454,6 +454,7 @@ def _validate_request(msg: dict[str, Any], rules: set[str]) -> list[str]:
                 path = entry.get("path")
                 tr = entry.get("transform")
                 node = entry.get("node")
+                colour = _shape_definitions()["MeshRequest"]["properties"]["baseColor"]
                 if not (
                     _is_non_empty_str(oid)
                     and _is_non_empty_str(path)
@@ -461,6 +462,7 @@ def _validate_request(msg: dict[str, Any], rules: set[str]) -> list[str]:
                     and len(tr) == 16
                     and all(_is_finite_number(x) for x in tr)
                     and (node is None or isinstance(node, str))
+                    and ("baseColor" not in entry or _matches_field(entry["baseColor"], colour))
                 ):
                     rules.add("INVALID_MESHES")
                 else:

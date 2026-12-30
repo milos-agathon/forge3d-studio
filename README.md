@@ -615,9 +615,10 @@ consumed is gone.
   still looks for `interactive_viewer` and reports what it finds as optional
   diagnostics in the status-bar tooltip. `FORGE3D_STUDIO_PYTHON` overrides the
   interpreter choice.
-- **Meshes in Rendered are neutral and drawn over the terrain.** Built-in cubes,
-  spheres and planes follow the same path as imported meshes. The sun's direction
-  lights them, but their material does not show, they cast no shadow, and terrain
+- **Meshes in Rendered are plain and drawn over the terrain.** Built-in cubes,
+  spheres and planes follow the same path as imported meshes and show their base
+  colour; imported models are one neutral shade. The sun's direction lights them,
+  but roughness, metallic and textures do not show, they cast no shadow, and terrain
   in front of them does not hide them. A nearer mesh covers a farther one, but
   meshes that cut through each other are not resolved.
 - **Object animation (Phase 6) is evaluated in the model and exported per
@@ -801,7 +802,7 @@ by the dependency-free `node` tests `npm test` runs.
 
 ## Not yet implemented (deliberately)
 
-- Mesh colours and materials in Rendered — every mesh draws in one neutral shade
+- Mesh materials in Rendered — built-in shapes show their base colour, imported models one neutral shade
 - Shared material library — **Phase 5** (environment/IBL controls, capability badges, the Material-preview albedo drape, and glTF node selection shipped)
 Relinking, the material inspector (terrain albedo, mesh base colour and
 texture), the render settings UI, the Phase 6 timeline, and the Phase 7 queue,

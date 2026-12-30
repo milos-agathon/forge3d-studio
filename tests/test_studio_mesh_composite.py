@@ -358,3 +358,43 @@ def test_a_nearer_shape_covers_a_farther_one_whatever_their_order():
         assert covered.sum() > 100 and (np.abs(frame(back) - empty).sum(axis=2) > 8)[covered].any(), "they overlap"
         for meshes in ((front, back), (back, front)):
             assert np.array_equal(frame(*meshes)[covered], alone[covered]), [mesh["name"] for mesh in meshes]
+
+
+def test_recolouring_a_mesh_swaps_only_the_colour():
+    service = _service()
+    # The engine's neutral shade, linear (0.85, 0.85, 0.9), at three brightnesses.
+    neutral = np.array([[0.85, 0.85, 0.9]])
+    drawn = np.rint(service.linear_to_srgb(neutral * np.array([[0.2], [0.6], [1.04]])) * 255).astype(np.uint8)
+    assert np.array_equal(service.recolour_mesh(drawn, neutral[0]), drawn)
+    red = service.recolour_mesh(drawn, (0.8, 0.0, 0.0))
+    expected = service.linear_to_srgb(np.array([0.2, 0.6, 1.04]) * 0.8) * 255
+    assert np.abs(red[:, 0] - expected).max() <= 1 and not red[:, 1:].any()
+
+
+@engine_required
+@pytest.mark.parametrize("colour", [(0.8, 0.05, 0.05), (0.0, 0.0, 0.0)])
+def test_a_shape_shows_its_base_colour_and_a_black_one_is_not_a_hole(colour):
+    service = _service()
+    renderer = service.StudioRenderer(str(REPO / "assets" / "tif" / "Mount_Fuji_30m.tif"), z_scale=1.0)
+    size = 6000.0
+
+    def frame(**mesh) -> np.ndarray:
+        reply = renderer.render({
+            "width": 256, "height": 256,
+            "camera": {"phiDeg": 90.0, "thetaDeg": 0.5, "radius": 24000.0, "target": [0.0, 0.0, 0.0], "fovDeg": 45.0},
+            "sun": {"azimuthDeg": 315.0, "elevationDeg": 40.0, "intensity": 3.0, "color": [1.0, 1.0, 1.0]},
+            "exposure": 1.35,
+            "quality": {"shadows": True},
+            "meshes": [{
+                "objectId": "c", "name": "Cube", "path": "primitive:cube", "node": None,
+                "transform": [size, 0, 0, 0, 0, 0, -size, 0, 0, size, 0, 8000.0, 0, 0, 0, 1], **mesh,
+            }],
+        })
+        return _decode(service, reply)[96:160, 96:160].reshape(-1, 3)
+
+    neutral, painted = frame(), frame(baseColor=list(colour))
+    # The whole patch is the cube's top, in one flat shade either way.
+    assert np.ptp(neutral, axis=0).max() <= 1
+    brightness = service.srgb_to_linear(neutral[0] / 255.0) / (0.85, 0.85, 0.9)
+    expected = service.linear_to_srgb(brightness * colour) * 255
+    assert np.abs(painted - expected).max() <= 1
