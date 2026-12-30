@@ -1516,8 +1516,9 @@ class StudioRenderer:
         width: int,
         height: int,
         clip: Sequence[float],
+        sun: Optional[Mapping[str, Any]] = None,
     ) -> tuple[np.ndarray, Dict[str, Any]]:
-        """Render the scene's imported meshes over the still with one camera.
+        """Render the scene's meshes over the still with one camera.
 
         Carries every requested `objectId`, `renderedIds`, and structured
         dispositions across the boundary (B03 / A04 §5.2). Duplicate or missing
@@ -1554,8 +1555,16 @@ class StudioRenderer:
             orbit = orbit_for_meshes(camera, target, radius, clip)
         except Exception as exc:  # noqa: BLE001
             orbit_error = str(exc)
+        turn = turn_sun_to_mesh_light(sun or {})
+        turned_orbit = orbit and {
+            **orbit, **{key: tuple(turn @ orbit[key]) for key in ("eye", "target", "up")}
+        }
 
         out = rgb.copy()
+        # Each mesh is drawn alone, without the others' depth. Where two overlap,
+        # the one whose farthest point is nearer shows: that keeps a near shape
+        # in front, and a shape on a ground plane visible.
+        reach = np.full(rgb.shape[:2], np.inf)
         rendered_ids: list[str] = []
         dispositions: list[Dict[str, Any]] = []
         skipped: list[str] = []
@@ -1586,7 +1595,8 @@ class StudioRenderer:
                 )
                 continue
             mesh_path = str(entry.get("path") or "").strip()
-            if not mesh_path or not Path(mesh_path).is_file():
+            builtin = mesh_path.startswith("primitive:")
+            if not builtin and (not mesh_path or not Path(mesh_path).is_file()):
                 msg = f"mesh file not found: {mesh_path or '<empty>'}"
                 skipped.append(f"{mesh_path}: {msg}")
                 dispositions.append(
@@ -1599,7 +1609,7 @@ class StudioRenderer:
                 )
                 continue
             try:
-                mesh = fio.import_gltf(mesh_path)
+                mesh = builtin_shape(f3d.geometry, mesh_path) if builtin else fio.import_gltf(mesh_path)
             except Exception as exc:  # noqa: BLE001
                 skipped.append(f"{mesh_path}: {exc}")
                 dispositions.append(
@@ -1612,9 +1622,10 @@ class StudioRenderer:
                 )
                 continue
             try:
-                transforms = np.asarray(entry["transform"], dtype=np.float32).reshape(1, 16)
+                transform = np.asarray(entry["transform"], dtype=np.float64).reshape(4, 4)
+                transform[:3] = turn @ transform[:3]
                 rgba = f3d.geometry.instance_mesh_gpu_render(
-                    mesh, transforms, width, height, camera=orbit
+                    mesh, transform.astype(np.float32).reshape(1, 16), width, height, camera=turned_orbit
                 )
             except TypeError as exc:
                 skipped.append(f"{mesh_path}: {exc}")
@@ -1646,7 +1657,9 @@ class StudioRenderer:
                 )
                 continue
             mask = np.any(rgba[..., :3] != 0, axis=2)
-            if not mask.any():
+            # An imported file that draws nothing may be broken or misplaced. A
+            # built-in shape is only out of frame, which must not fail an export.
+            if not mask.any() and not builtin:
                 skipped.append(f"{mesh_path}: nothing visible")
                 dispositions.append(
                     {
@@ -1657,8 +1670,11 @@ class StudioRenderer:
                     }
                 )
                 continue
-            src = rgba[..., :3][mask].astype(np.float32)
-            out[mask] = np.clip(src, 0, 255).astype(np.uint8)
+            points = np.asarray(mesh.positions) @ transform[:3, :3].T + transform[:3, 3]
+            farthest = np.linalg.norm(points - turned_orbit["eye"], axis=1).max()
+            mask &= farthest <= reach
+            reach[mask] = farthest
+            out[mask] = rgba[..., :3][mask]
             rendered_ids.append(oid)
             dispositions.append(
                 {
@@ -2132,7 +2148,7 @@ class StudioRenderer:
                 }
                 if request.get("meshes"):
                     rgb, mesh_report = self._composite_meshes(
-                        rgb, draw_camera, target, radius, request["meshes"], width, height, params.clip
+                        rgb, draw_camera, target, radius, request["meshes"], width, height, params.clip, sun
                     )
                 rgb = cartography.composite_overlays(rgb, scene.recipe, adapter=adapter)
 
@@ -3389,6 +3405,47 @@ def cloud_settings(payload) -> Optional[Any]:
     from forge3d.terrain_params import CloudSettings
 
     return CloudSettings(**recipe)
+
+
+def turn_sun_to_mesh_light(sun: Mapping[str, Any]) -> np.ndarray:
+    """The rotation that puts the scene's sun where the engine's mesh light is.
+
+    `instance_mesh_gpu_render` always lights along (0.3, 0.7, 0.2), so a face
+    turned away from that is flat grey whatever the sun. Turning the camera and
+    the meshes together leaves the picture as it was, lit by the scene's sun.
+    """
+    azimuth = math.radians(float(sun.get("azimuthDeg", 135.0)))
+    elevation = math.radians(float(sun.get("elevationDeg", 35.0)))
+    # Azimuth runs east to south (`sun_angles` in the core); +Y is north here.
+    toward_sun = np.array([
+        math.cos(elevation) * math.cos(azimuth),
+        -math.cos(elevation) * math.sin(azimuth),
+        math.sin(elevation),
+    ])
+    toward_light = -np.array([0.3, 0.7, 0.2]) / math.hypot(0.3, 0.7, 0.2)
+    x, y, z = np.cross(toward_sun, toward_light)
+    cosine = float(toward_sun @ toward_light)
+    if cosine < -0.999999:  # Opposite: no single shortest turn.
+        return np.eye(3)
+    cross = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    return np.eye(3) + cross + cross @ cross / (1.0 + cosine)
+
+
+def builtin_shape(geometry: Any, path: str) -> Any:
+    """The unit shape the viewport draws for a cube, sphere or plane."""
+    if path == "primitive:cube":
+        return geometry.primitive_mesh("box")
+    if path == "primitive:sphere":
+        return geometry.primitive_mesh("sphere", radius=0.5, rings=24, radial_segments=32)
+    if path == "primitive:plane":
+        from dataclasses import replace
+
+        mesh = geometry.primitive_mesh("plane")
+        # The engine's plane stands in XY; the viewport's lies flat in XZ.
+        x, y, _ = np.asarray(mesh.positions).T
+        flat = np.stack([x, np.zeros_like(x), -y], axis=1)
+        return replace(mesh, positions=flat, normals=np.full_like(flat, (0.0, 1.0, 0.0)))
+    raise ValueError(f"unknown built-in shape {path!r}")
 
 
 def orbit_for_meshes(

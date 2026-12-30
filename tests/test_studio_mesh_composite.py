@@ -251,3 +251,110 @@ def test_an_explicit_null_fov_renders_with_the_fallback(tmp_path):
     }
     reply = renderer.render(request)
     assert reply["meshReport"]["meshesRendered"] == 1
+
+
+@engine_required
+def test_built_in_shapes_reach_the_still_at_their_viewport_size():
+    """Seen from overhead, a cube, a sphere and a plane of one size span the
+    same width, and each fills its own share of that square."""
+    import math
+
+    service = _service()
+    renderer = service.StudioRenderer(str(REPO / "assets" / "tif" / "Mount_Fuji_30m.tif"), z_scale=1.0)
+    size, height, radius, fov = 4000.0, 8000.0, 24000.0, 45.0
+    request = {
+        "width": 256, "height": 256,
+        "camera": {"phiDeg": 90.0, "thetaDeg": 0.5, "radius": radius, "target": [0.0, 0.0, 0.0], "fovDeg": fov},
+        "sun": {"azimuthDeg": 315.0, "elevationDeg": 30.0, "intensity": 3.0, "color": [1.0, 0.97, 0.92]},
+        "exposure": 1.35,
+        "quality": {"shadows": True},
+    }
+    baseline = _decode(service, renderer.render(dict(request)))
+
+    def changed(shape: str, east: float = 0.0) -> np.ndarray:
+        # The shell's matrix: viewport Y-up units to Z-up metres, times the size.
+        transform = [size, 0, 0, east, 0, 0, -size, 0, 0, size, 0, height, 0, 0, 0, 1]
+        reply = renderer.render(dict(request, meshes=[
+            {"objectId": "s", "name": shape, "path": f"primitive:{shape}", "transform": transform, "node": None}
+        ]))
+        assert reply["meshReport"]["renderedIds"] == ["s"], reply["meshReport"]
+        return np.abs(_decode(service, reply) - baseline).sum(axis=2) > 8
+
+    def width_at(depth: float) -> float:
+        return size / (2.0 * depth * math.tan(math.radians(fov) / 2.0)) * 256
+
+    # The cube's near face is half its size closer to the camera.
+    for shape, width, fill in (
+        ("cube", width_at(radius - height - size / 2), 1.0),
+        ("sphere", width_at(radius - height), math.pi / 4),
+        ("plane", width_at(radius - height), 1.0),
+    ):
+        mask = changed(shape)
+        ys, xs = np.nonzero(mask)
+        assert abs(np.ptp(xs) + 1 - width) <= 3 and abs(np.ptp(ys) + 1 - width) <= 3, (shape, np.ptp(xs) + 1, width)
+        assert mask.sum() / width**2 == pytest.approx(fill, abs=0.08), shape
+
+    # Out of frame it changes nothing, and it must not fail an export.
+    assert not changed("cube", east=1_000_000.0).any()
+
+
+@engine_required
+@pytest.mark.parametrize("azimuth, lit_side", [(0.0, "right"), (180.0, "left")])
+def test_the_scene_sun_lights_the_meshes(azimuth, lit_side):
+    """The engine's mesh light is fixed. Seen from the south, a sphere must be
+    brighter on the side the scene's sun is on, and brighter on top."""
+    service = _service()
+    renderer = service.StudioRenderer(str(REPO / "assets" / "tif" / "Mount_Fuji_30m.tif"), z_scale=1.0)
+    size = 8000.0
+    reply = renderer.render({
+        "width": 256, "height": 256,
+        "camera": {"phiDeg": 270.0, "thetaDeg": 89.0, "radius": 24000.0, "target": [0.0, 0.0, 0.0], "fovDeg": 45.0},
+        "sun": {"azimuthDeg": azimuth, "elevationDeg": 40.0, "intensity": 3.0, "color": [1.0, 1.0, 1.0]},
+        "exposure": 1.35,
+        "quality": {"shadows": True},
+        "meshes": [{
+            "objectId": "s", "name": "Sphere", "path": "primitive:sphere", "node": None,
+            "transform": [size, 0, 0, 0, 0, 0, -size, 0, 0, size, 0, 0, 0, 0, 0, 1],
+        }],
+    })
+    grey = _decode(service, reply).mean(axis=2)
+    left, right = grey[118:138, 98:112].mean(), grey[118:138, 144:158].mean()
+    top, bottom = grey[98:108, 118:138].mean(), grey[148:158, 118:138].mean()
+    assert (left - right if lit_side == "left" else right - left) > 40, (left, right)
+    assert top - bottom > 20, (top, bottom)
+
+
+@engine_required
+def test_a_nearer_shape_covers_a_farther_one_whatever_their_order():
+    """Seen from the south. Scene order used to decide which shape was on top."""
+    service = _service()
+    renderer = service.StudioRenderer(str(REPO / "assets" / "tif" / "Mount_Fuji_30m.tif"), z_scale=1.0)
+
+    def shape(kind: str, size: float, north: float, height: float) -> dict:
+        return {
+            "objectId": kind, "name": kind, "path": f"primitive:{kind}", "node": None,
+            "transform": [size, 0, 0, 0, 0, 0, -size, north, 0, size, 0, height, 0, 0, 0, 1],
+        }
+
+    def frame(*meshes: dict) -> np.ndarray:
+        reply = renderer.render({
+            "width": 256, "height": 256,
+            "camera": {"phiDeg": 270.0, "thetaDeg": 60.0, "radius": 26000.0, "target": [0.0, 0.0, 4000.0], "fovDeg": 45.0},
+            "sun": {"azimuthDeg": 0.0, "elevationDeg": 40.0, "intensity": 3.0, "color": [1.0, 1.0, 1.0]},
+            "exposure": 1.35,
+            "quality": {"shadows": True},
+            "meshes": list(meshes),
+        })
+        assert set(reply["meshReport"]["renderedIds"]) == {mesh["objectId"] for mesh in meshes}
+        return _decode(service, reply)
+
+    empty = frame()
+    near_sphere, far_cube = shape("sphere", 4000.0, -5000.0, 6000.0), shape("cube", 6000.0, 6000.0, 5000.0)
+    # A cube standing on a plane is on top although the plane's centre is nearer.
+    plane, back_cube = shape("plane", 14000.0, 0.0, 4000.0), shape("cube", 2000.0, 5000.0, 5000.0)
+    for front, back in ((near_sphere, far_cube), (back_cube, plane)):
+        alone = frame(front)
+        covered = np.abs(alone - empty).sum(axis=2) > 8
+        assert covered.sum() > 100 and (np.abs(frame(back) - empty).sum(axis=2) > 8)[covered].any(), "they overlap"
+        for meshes in ((front, back), (back, front)):
+            assert np.array_equal(frame(*meshes)[covered], alone[covered]), [mesh["name"] for mesh in meshes]

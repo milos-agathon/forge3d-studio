@@ -640,22 +640,22 @@ pub fn parameter_capabilities() -> CapabilityTable {
             parameter(
                 "base colour",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — meshes do not reach Rendered yet (geometry export pending).",
+                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
             ),
             parameter(
                 "roughness",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — meshes do not reach Rendered yet (geometry export pending).",
+                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
             ),
             parameter(
                 "metallic",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — meshes do not reach Rendered yet (geometry export pending).",
+                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
             ),
             parameter(
                 "texture",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — meshes do not reach Rendered yet (geometry export pending).",
+                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
             ),
         ],
         terrain_material: vec![
@@ -1238,8 +1238,8 @@ mod tests {
         {
             assert_eq!(row.level, CapabilityLevel::Full, "{}", row.parameter);
         }
-        // Mesh materials show in Solid/Clay and in the Material preview, but
-        // geometry still does not reach Rendered.
+        // Mesh materials show in Solid/Clay and in the Material preview.
+        // Rendered draws the geometry without them.
         assert!(!table.mesh_material.is_empty());
         assert!(table
             .mesh_material

@@ -1744,7 +1744,7 @@ fn spawn_stderr(stderr: impl std::io::Read + Send + 'static, shared: Arc<Shared>
 /// core so the animation export and the viewport agree on it by construction.
 pub use studio_core::workspace::RenderView;
 
-/// A visible imported mesh in the renderer's metre frame, with the placement
+/// A visible mesh in the renderer's metre frame, with the placement
 /// the engine's instanced path consumes. The core's `mesh_render_matrix` is
 /// the one viewport -> render conversion; no consumer may invent another.
 #[derive(Debug, Clone, Serialize)]
@@ -1752,6 +1752,7 @@ pub use studio_core::workspace::RenderView;
 pub struct MeshHandoff {
     pub object_id: String,
     pub name: String,
+    /// The glTF file, or `primitive:cube`, `primitive:sphere`, `primitive:plane`.
     pub path: String,
     /// Row-major 4x4 from `workspace::mesh_render_matrix`.
     pub transform: [f32; 16],
@@ -1783,7 +1784,7 @@ pub struct RenderRequest {
     pub z_scale: f64,
     /// The map's layer stack, in draw order (the first is drawn first).
     pub cartography: Vec<studio_core::workspace::CartographyLayerHandoff>,
-    /// Visible imported meshes, in scene order.
+    /// Visible meshes, in scene order.
     pub meshes: Vec<MeshHandoff>,
     pub exposure: f64,
     pub shadows: bool,

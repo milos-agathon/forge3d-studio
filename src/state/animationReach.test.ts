@@ -68,6 +68,15 @@ const mesh: SceneObject = {
   },
 };
 
+const meshNode: SceneObject = {
+  ...base,
+  kind: {
+    type: "mesh",
+    source: { type: "gltf", asset: "asset", node: "Roof" },
+    material: { baseColor: [1, 1, 1], roughness: 0.6, metallic: 0, texture: null },
+  },
+};
+
 // --- camera: translation + rotation + fov reach; scale does not --------
 const expectStill = (object: SceneObject, still: Channel[], preview: Channel[]) => {
   for (const channel of ALL_CHANNELS) {
@@ -95,13 +104,16 @@ expectStill(
 // --- point light: nothing reaches (the renderer consumes the sun) ------
 expectStill(pointLight, [], ALL_CHANNELS);
 
-// --- mesh: nothing reaches ----------------------------------------------
-expectStill(mesh, [], ALL_CHANNELS);
+// --- mesh: the transform reaches, unless it is one node of a glTF -------
+const TRANSFORM_CHANNELS = ALL_CHANNELS.filter((channel) => channel !== "fovDeg");
+expectStill(mesh, TRANSFORM_CHANNELS, ["fovDeg"]);
+expectStill(meshNode, [], ALL_CHANNELS);
 
 // --- the hint text names the right things ------------------------------
 ok("camera hint mentions FOV", reachHint(camera).includes("FOV"));
 ok("sun hint mentions azimuth", reachHint(sun).includes("azimuth"));
-ok("mesh hint mentions preview-only", reachHint(mesh).includes("preview-only"));
+ok("mesh hint says its keys reach", reachHint(mesh).includes("reach the export"));
+ok("mesh node hint mentions preview-only", reachHint(meshNode).includes("preview-only"));
 
 if (failures > 0) {
   throw new Error(`animationReach.test: ${failures} assertion(s) failed`);

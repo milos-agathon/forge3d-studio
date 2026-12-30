@@ -606,8 +606,7 @@ consumed is gone.
 - **Imported meshes are transform-editable, relinkable, and node-selectable.**
   Solid draws them as clay; the Material preview draws their glTF materials,
   and Rendered composites them at their own scene transforms, not at the
-  camera aim. Built-in primitives still do not reach Forge3D (see Primitives
-  below).
+  camera aim.
 - **No shadows or PBR environment** in the Solid viewport; it is a modelling
   view, not the Forge3D render. The Material preview is where HDRI lighting and
   soft shadows live (Phase 4).
@@ -616,13 +615,15 @@ consumed is gone.
   still looks for `interactive_viewer` and reports what it finds as optional
   diagnostics in the status-bar tooltip. `FORGE3D_STUDIO_PYTHON` overrides the
   interpreter choice.
-- **Primitives still do not reach Forge3D.** The Phase 4 default scene is terrain
-  precisely because that path is complete; exporting primitive meshes as glTF is
-  the remaining piece of Rendered mode.
+- **Meshes in Rendered are neutral and drawn over the terrain.** Built-in cubes,
+  spheres and planes follow the same path as imported meshes. The sun's direction
+  lights them, but their material does not show, they cast no shadow, and terrain
+  in front of them does not hide them. A nearer mesh covers a farther one, but
+  meshes that cut through each other are not resolved.
 - **Object animation (Phase 6) is evaluated in the model and exported per
   frame.** Whole imported meshes reach Rendered at their evaluated scene
-  transforms, including keyed transforms during export; node-scoped imports
-  are reported as skipped and built-in primitives have no render geometry.
+  transforms, including keyed transforms during export, and so do built-in
+  shapes; node-scoped imports are reported as skipped.
 - **Rendered shows one still frame at a time.** Playback animates the Solid and
   Material viewports live; Rendered re-renders on edits, orbit/zoom, and camera
   changes (throttled), not per playback frame. Use **Export frames…** for the
@@ -702,7 +703,7 @@ v4; older builds reject a v4 file rather than silently dropping its tracks).
   `render_animation_frame()` evaluates the timeline before collecting those
   transforms, so keyed object motion appears in exported frames too. A
   node-scoped import is reported as skipped rather than silently rendered as a
-  whole asset; built-in primitives still have no render geometry.
+  whole asset. Built-in cubes, spheres and planes take the same path.
 
 ## Asset integrity
 
@@ -800,7 +801,7 @@ by the dependency-free `node` tests `npm test` runs.
 
 ## Not yet implemented (deliberately)
 
-- Geometry export for built-in primitives — imported glTF/GLB meshes do reach Rendered, primitives do not
+- Mesh colours and materials in Rendered — every mesh draws in one neutral shade
 - Shared material library — **Phase 5** (environment/IBL controls, capability badges, the Material-preview albedo drape, and glTF node selection shipped)
 Relinking, the material inspector (terrain albedo, mesh base colour and
 texture), the render settings UI, the Phase 6 timeline, and the Phase 7 queue,

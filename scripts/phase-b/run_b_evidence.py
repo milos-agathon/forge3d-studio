@@ -570,9 +570,11 @@ r._mesh_cache = {{}}
 good1, good2, broken, cam_rej, empty_m = (tmp / n for n in ("g1.glb", "g2.glb", "broken.glb", "camrej.glb", "empty.glb"))
 for p in (good1, good2, broken, cam_rej, empty_m):
     p.write_bytes(b"glTF")
+class _Mesh(tuple):
+    positions = np.zeros((1, 3))
 def _load(path):
     if path == str(broken): raise RuntimeError("corrupt glTF")
-    return ("mesh", path)
+    return _Mesh(("mesh", path))
 def _render_mesh(mesh, xform, w, h, camera=None):
     _, p = mesh
     if p == str(cam_rej): raise TypeError("camera unsupported")

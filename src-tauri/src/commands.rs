@@ -2014,9 +2014,9 @@ pub fn raster_preview(
     ))
 }
 
-/// Visible imported meshes for the render payload. Primitives and hidden
-/// objects are intentionally excluded before request assembly (A04 §5.2).
-/// Visible glTF meshes carry stable `objectId` and `name` so every requested
+/// Visible meshes for the render payload. Hidden objects are intentionally
+/// excluded before request assembly (A04 §5.2).
+/// Visible meshes carry stable `objectId` and `name` so every requested
 /// subject receives an exact disposition (B03); a missing asset record is
 /// preserved with an empty path rather than silently dropped.
 fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandoff> {
@@ -2033,16 +2033,27 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
             let ObjectKind::Mesh(mesh) = &object.kind else {
                 return None;
             };
-            let studio_core::MeshSource::Gltf { asset, node } = &mesh.source else {
-                return None;
+            let (path, node, size) = match &mesh.source {
+                studio_core::MeshSource::Gltf { asset, node } => {
+                    let path = project
+                        .assets
+                        .iter()
+                        .find(|item| item.id == *asset)
+                        .map(|item| item.path.clone())
+                        .unwrap_or_default();
+                    (path, node.clone(), 1.0)
+                }
+                // The service builds the unit shape; its size rides the matrix.
+                studio_core::MeshSource::Primitive { primitive } => {
+                    let shape = match primitive {
+                        studio_core::Primitive::Cube { .. } => "primitive:cube",
+                        studio_core::Primitive::Sphere { .. } => "primitive:sphere",
+                        studio_core::Primitive::Plane { .. } => "primitive:plane",
+                    };
+                    (shape.to_owned(), None, primitive.extent())
+                }
             };
-            let path = project
-                .assets
-                .iter()
-                .find(|item| item.id == *asset)
-                .map(|item| item.path.clone())
-                .unwrap_or_default();
-            let transform = studio_core::workspace::mesh_render_matrix_in_scene(
+            let mut transform = studio_core::workspace::mesh_render_matrix_in_scene(
                 &project.scene,
                 object,
                 terrain,
@@ -2051,12 +2062,18 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
             .unwrap_or([
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ]);
+            for (index, value) in transform.iter_mut().enumerate() {
+                // The fourth column is the position, which the size must not move.
+                if index % 4 != 3 {
+                    *value *= size;
+                }
+            }
             Some(crate::render::MeshHandoff {
                 object_id: object.id.to_string(),
                 name: object.name.clone(),
                 path,
                 transform,
-                node: node.clone(),
+                node,
             })
         })
         .collect()
@@ -7366,7 +7383,8 @@ mod tests {
             twin.id = studio_core::ids::new_id();
             twin.transform.translation.x = 48.0;
             pair_project.scene.objects.push(twin);
-            let pair = scene_meshes(&pair_project);
+            let mut pair = scene_meshes(&pair_project);
+            pair.retain(|mesh| mesh.object_id != visible_parent.to_string());
             assert_eq!(pair.len(), 2);
             std::fs::write(
                 Path::new(&dir).join("parent-meshes.json"),
@@ -7375,11 +7393,13 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            meshes.len(),
-            1,
+            meshes
+                .iter()
+                .map(|mesh| mesh.object_id.clone())
+                .collect::<Vec<_>>(),
+            [visible_parent.to_string(), child_visible.to_string()],
             "hidden subject and hidden parent descendants must be excluded"
         );
-        assert_eq!(meshes[0].object_id, child_visible.to_string());
         let terrain_obj = project.visible_terrain_object().unwrap();
         let expected = studio_core::workspace::mesh_render_matrix_in_scene(
             &project.scene,
@@ -7394,10 +7414,64 @@ mod tests {
             &terrain_obj.transform,
         )
         .unwrap();
-        assert_eq!(meshes[0].transform, expected);
+        assert_eq!(meshes[1].transform, expected);
         assert_ne!(
-            meshes[0].transform, local_only,
+            meshes[1].transform, local_only,
             "parent transform must be reflected in handoff matrix"
+        );
+    }
+
+    #[test]
+    fn built_in_shapes_are_handed_over_at_their_own_size() {
+        use studio_core::{MeshObject, ObjectKind, Primitive};
+
+        let mut project = studio_core::Project::starter(
+            "Shapes",
+            Some(studio_core::TerrainSeed {
+                title: None,
+                name: "dem.tif".to_owned(),
+                path: "C:/assets/dem.tif".to_owned(),
+                byte_size: 1024,
+                dimensions: Some([512, 512]),
+                elevation_range: Some([0.0, 100.0]),
+                world_origin_xz: None,
+                world_span_xz: Some([1200.0, 1200.0]),
+                span_metres_per_unit: None,
+                overlay: None,
+            }),
+        );
+        for primitive in [
+            Primitive::Cube { size: 2.0 },
+            Primitive::Sphere { radius: 1.5 },
+            Primitive::Plane { size: 4.0 },
+        ] {
+            project.scene.objects.push(studio_core::SceneObject {
+                id: studio_core::ids::new_id(),
+                name: "Shape".to_owned(),
+                kind: ObjectKind::Mesh(MeshObject::primitive(primitive)),
+                parent: None,
+                visible: true,
+                locked: false,
+                transform: studio_core::Transform {
+                    translation: studio_core::Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            });
+        }
+
+        // 1200 m across 12 viewport units: one unit is 100 m.
+        let handed: Vec<_> = scene_meshes(&project)
+            .into_iter()
+            .map(|mesh| (mesh.path, mesh.transform[0], mesh.transform[3]))
+            .collect();
+        assert_eq!(
+            handed,
+            [
+                ("primitive:cube".to_owned(), 200.0, 100.0),
+                ("primitive:sphere".to_owned(), 300.0, 100.0),
+                ("primitive:plane".to_owned(), 400.0, 100.0),
+            ],
+            "the size scales the shape, not its position"
         );
     }
 
