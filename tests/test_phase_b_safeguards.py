@@ -123,12 +123,12 @@ def test_b03_composite_meshes_covers_all_dispositions(tmp_path, monkeypatch):
             def import_gltf(path: str):
                 if path.endswith("broken.glb"):
                     raise ValueError("corrupt glTF buffer")
-                return SimpleNamespace(path=path)
+                return SimpleNamespace(path=path, positions=np.zeros((1, 3)))
 
         class _FakeGeom:
             @staticmethod
             def primitive_mesh(kind, **_options):
-                return SimpleNamespace(path="empty.glb")
+                return SimpleNamespace(path="empty.glb", positions=np.zeros((1, 3)))
 
             @staticmethod
             def instance_mesh_gpu_render(mesh, transforms, width, height, *, camera=None):

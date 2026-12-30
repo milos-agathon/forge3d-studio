@@ -618,7 +618,8 @@ consumed is gone.
 - **Meshes in Rendered are neutral and drawn over the terrain.** Built-in cubes,
   spheres and planes follow the same path as imported meshes. The sun's direction
   lights them, but their material does not show, they cast no shadow, and terrain
-  in front of them does not hide them.
+  in front of them does not hide them. A nearer mesh covers a farther one, but
+  meshes that cut through each other are not resolved.
 - **Object animation (Phase 6) is evaluated in the model and exported per
   frame.** Whole imported meshes reach Rendered at their evaluated scene
   transforms, including keyed transforms during export, and so do built-in

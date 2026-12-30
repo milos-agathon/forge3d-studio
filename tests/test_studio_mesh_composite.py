@@ -322,3 +322,39 @@ def test_the_scene_sun_lights_the_meshes(azimuth, lit_side):
     top, bottom = grey[98:108, 118:138].mean(), grey[148:158, 118:138].mean()
     assert (left - right if lit_side == "left" else right - left) > 40, (left, right)
     assert top - bottom > 20, (top, bottom)
+
+
+@engine_required
+def test_a_nearer_shape_covers_a_farther_one_whatever_their_order():
+    """Seen from the south. Scene order used to decide which shape was on top."""
+    service = _service()
+    renderer = service.StudioRenderer(str(REPO / "assets" / "tif" / "Mount_Fuji_30m.tif"), z_scale=1.0)
+
+    def shape(kind: str, size: float, north: float, height: float) -> dict:
+        return {
+            "objectId": kind, "name": kind, "path": f"primitive:{kind}", "node": None,
+            "transform": [size, 0, 0, 0, 0, 0, -size, north, 0, size, 0, height, 0, 0, 0, 1],
+        }
+
+    def frame(*meshes: dict) -> np.ndarray:
+        reply = renderer.render({
+            "width": 256, "height": 256,
+            "camera": {"phiDeg": 270.0, "thetaDeg": 60.0, "radius": 26000.0, "target": [0.0, 0.0, 4000.0], "fovDeg": 45.0},
+            "sun": {"azimuthDeg": 0.0, "elevationDeg": 40.0, "intensity": 3.0, "color": [1.0, 1.0, 1.0]},
+            "exposure": 1.35,
+            "quality": {"shadows": True},
+            "meshes": list(meshes),
+        })
+        assert set(reply["meshReport"]["renderedIds"]) == {mesh["objectId"] for mesh in meshes}
+        return _decode(service, reply)
+
+    empty = frame()
+    near_sphere, far_cube = shape("sphere", 4000.0, -5000.0, 6000.0), shape("cube", 6000.0, 6000.0, 5000.0)
+    # A cube standing on a plane is on top although the plane's centre is nearer.
+    plane, back_cube = shape("plane", 14000.0, 0.0, 4000.0), shape("cube", 2000.0, 5000.0, 5000.0)
+    for front, back in ((near_sphere, far_cube), (back_cube, plane)):
+        alone = frame(front)
+        covered = np.abs(alone - empty).sum(axis=2) > 8
+        assert covered.sum() > 100 and (np.abs(frame(back) - empty).sum(axis=2) > 8)[covered].any(), "they overlap"
+        for meshes in ((front, back), (back, front)):
+            assert np.array_equal(frame(*meshes)[covered], alone[covered]), [mesh["name"] for mesh in meshes]

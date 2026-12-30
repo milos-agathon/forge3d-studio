@@ -1561,6 +1561,10 @@ class StudioRenderer:
         }
 
         out = rgb.copy()
+        # Each mesh is drawn alone, without the others' depth. Where two overlap,
+        # the one whose farthest point is nearer shows: that keeps a near shape
+        # in front, and a shape on a ground plane visible.
+        reach = np.full(rgb.shape[:2], np.inf)
         rendered_ids: list[str] = []
         dispositions: list[Dict[str, Any]] = []
         skipped: list[str] = []
@@ -1666,8 +1670,11 @@ class StudioRenderer:
                     }
                 )
                 continue
-            src = rgba[..., :3][mask].astype(np.float32)
-            out[mask] = np.clip(src, 0, 255).astype(np.uint8)
+            points = np.asarray(mesh.positions) @ transform[:3, :3].T + transform[:3, 3]
+            farthest = np.linalg.norm(points - turned_orbit["eye"], axis=1).max()
+            mask &= farthest <= reach
+            reach[mask] = farthest
+            out[mask] = rgba[..., :3][mask]
             rendered_ids.append(oid)
             dispositions.append(
                 {
