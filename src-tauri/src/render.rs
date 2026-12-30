@@ -1754,6 +1754,9 @@ pub struct MeshHandoff {
     pub name: String,
     /// The glTF file, or `primitive:cube`, `primitive:sphere`, `primitive:plane`.
     pub path: String,
+    /// A built-in shape's colour, linear RGB. An imported file has its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_color: Option<[f32; 3]>,
     /// Row-major 4x4 from `workspace::mesh_render_matrix`.
     pub transform: [f32; 16],
     /// A node-scoped selection cannot be expressed by the mesh path; the
@@ -3902,6 +3905,7 @@ mod tests {
             path: "quad.glb".to_owned(),
             transform: [0.0; 16],
             node: None,
+            base_color: None,
         });
         let d_mesh = admit_render_request(
             &limited_1531,
@@ -4120,6 +4124,7 @@ mod tests {
             path: "a.glb".to_owned(),
             transform: [0.0; 16],
             node: None,
+            base_color: None,
         };
         let m2 = MeshHandoff {
             object_id: "obj-2".to_owned(),
@@ -4127,6 +4132,7 @@ mod tests {
             path: "b.glb".to_owned(),
             transform: [0.0; 16],
             node: None,
+            base_color: None,
         };
 
         // Zero-mesh scene passes with None or empty report, rejects unknown IDs

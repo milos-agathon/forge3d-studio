@@ -1674,7 +1674,9 @@ class StudioRenderer:
             farthest = np.linalg.norm(points - turned_orbit["eye"], axis=1).max()
             mask &= farthest <= reach
             reach[mask] = farthest
-            out[mask] = rgba[..., :3][mask]
+            pixels = rgba[..., :3][mask]
+            colour = entry.get("baseColor")
+            out[mask] = pixels if colour is None else recolour_mesh(pixels, colour)
             rendered_ids.append(oid)
             dispositions.append(
                 {
@@ -3429,6 +3431,18 @@ def turn_sun_to_mesh_light(sun: Mapping[str, Any]) -> np.ndarray:
         return np.eye(3)
     cross = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
     return np.eye(3) + cross + cross @ cross / (1.0 + cosine)
+
+
+def recolour_mesh(pixels: np.ndarray, colour: Sequence[float]) -> np.ndarray:
+    """The engine's neutral mesh pixels, in `colour` (linear RGB) instead.
+
+    `instance_mesh_gpu_render` draws (0.85, 0.85, 0.9) times one brightness that
+    never clips, so swapping the colour gives what the engine would have drawn.
+    Its `pbr` option takes a colour too, but leaves holes in metals and in black.
+    """
+    levels = srgb_to_linear(np.arange(256) / 255.0)[:, None]
+    table = linear_to_srgb(levels / (0.85, 0.85, 0.9) * np.asarray(colour, dtype=np.float64))
+    return np.rint(table * 255.0).astype(np.uint8)[pixels, (0, 1, 2)]
 
 
 def builtin_shape(geometry: Any, path: str) -> Any:

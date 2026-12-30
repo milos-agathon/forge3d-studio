@@ -222,7 +222,11 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
     # 2. mesh (including explicit null fovDeg fallback)
     r2 = base_request("req-mesh")
     r2["camera"]["fovDeg"] = None
-    r2["meshes"] = [{"objectId": "obj-hut-01", "path": "C:/assets/hut.glb", "transform": IDENTITY_4X4, "node": None}]
+    r2["meshes"] = [
+        {"objectId": "obj-hut-01", "path": "C:/assets/hut.glb", "transform": IDENTITY_4X4, "node": None},
+        {"objectId": "obj-cube-01", "path": "primitive:cube", "transform": IDENTITY_4X4, "node": None,
+         "baseColor": [0.8, 0.1, 0.05]},
+    ]
     r2["expectedCapabilities"] = ["frame.terrain_projection", "mesh.camera_projection", "render.terrain_still"]
     files["valid/features/02_mesh.request.json"] = r2
     files["valid/features/02_mesh.reply.ok.json"] = base_ok_reply(
@@ -230,9 +234,12 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
         ["C:/exports/still.png", "C:/exports/still.json"],
         [beauty_plane()],
         meshReport={
-            "requestedIds": ["obj-hut-01"],
-            "renderedIds": ["obj-hut-01"],
-            "dispositions": [{"objectId": "obj-hut-01", "disposition": "rendered", "reason": None}],
+            "requestedIds": ["obj-hut-01", "obj-cube-01"],
+            "renderedIds": ["obj-hut-01", "obj-cube-01"],
+            "dispositions": [
+                {"objectId": "obj-hut-01", "disposition": "rendered", "reason": None},
+                {"objectId": "obj-cube-01", "disposition": "rendered", "reason": None},
+            ],
         },
     )
     files["valid/features/02_mesh.reply.error.json"] = base_error_reply(
@@ -747,6 +754,8 @@ def build_all_fixtures() -> dict[str, dict[str, Any] | str]:
            ["C:/exports/still.json"])
     mutate("71_worker_exit_no_retry", "policies/receipt_renderer_crashed", ("error", "retryable"), False)
     mutate("72_busy_no_retry", "policies/receipt_renderer_busy", ("error", "retryable"), False)
+    # 73 is taken by the buildings layer, https://github.com/milos-agathon/forge3d-studio/pull/22.
+    mutate("74_mesh_base_colour", "features/02_mesh.request", ("meshes", 1, "baseColor"), [0.8, 1.2, 0.05])
     return files
 
 

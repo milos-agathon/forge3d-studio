@@ -264,8 +264,8 @@ pub enum ObjectKind {
 #[serde(rename_all = "camelCase")]
 pub struct MeshObject {
     pub source: MeshSource,
-    /// Studio-side material. The terrain renderer does not consume it, which the
-    /// capability report states explicitly rather than pretending otherwise.
+    /// Studio-side material. Rendered uses only the base colour, and only for
+    /// built-in shapes; the capability report says so.
     #[serde(default)]
     pub material: Material,
 }

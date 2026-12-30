@@ -640,22 +640,22 @@ pub fn parameter_capabilities() -> CapabilityTable {
             parameter(
                 "base colour",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
+                "Solid and the Material preview. Rendered shows it on built-in shapes and draws imported models in one neutral shade.",
             ),
             parameter(
                 "roughness",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
+                "Solid and the Material preview — Rendered draws no mesh with it.",
             ),
             parameter(
                 "metallic",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
+                "Solid and the Material preview — Rendered draws no mesh with it.",
             ),
             parameter(
                 "texture",
                 CapabilityLevel::Partial,
-                "Solid and the Material preview — Rendered draws every mesh in one neutral shade.",
+                "Solid and the Material preview — Rendered draws no mesh with it.",
             ),
         ],
         terrain_material: vec![
@@ -1239,7 +1239,7 @@ mod tests {
             assert_eq!(row.level, CapabilityLevel::Full, "{}", row.parameter);
         }
         // Mesh materials show in Solid/Clay and in the Material preview.
-        // Rendered draws the geometry without them.
+        // Rendered takes only the base colour, and only for built-in shapes.
         assert!(!table.mesh_material.is_empty());
         assert!(table
             .mesh_material

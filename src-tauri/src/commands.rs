@@ -2033,7 +2033,7 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
             let ObjectKind::Mesh(mesh) = &object.kind else {
                 return None;
             };
-            let (path, node, size) = match &mesh.source {
+            let (path, node, size, base_color) = match &mesh.source {
                 studio_core::MeshSource::Gltf { asset, node } => {
                     let path = project
                         .assets
@@ -2041,7 +2041,7 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
                         .find(|item| item.id == *asset)
                         .map(|item| item.path.clone())
                         .unwrap_or_default();
-                    (path, node.clone(), 1.0)
+                    (path, node.clone(), 1.0, None)
                 }
                 // The service builds the unit shape; its size rides the matrix.
                 studio_core::MeshSource::Primitive { primitive } => {
@@ -2050,7 +2050,8 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
                         studio_core::Primitive::Sphere { .. } => "primitive:sphere",
                         studio_core::Primitive::Plane { .. } => "primitive:plane",
                     };
-                    (shape.to_owned(), None, primitive.extent())
+                    let colour = Some(mesh.material.base_color);
+                    (shape.to_owned(), None, primitive.extent(), colour)
                 }
             };
             let mut transform = studio_core::workspace::mesh_render_matrix_in_scene(
@@ -2074,6 +2075,7 @@ fn scene_meshes(project: &studio_core::Project) -> Vec<crate::render::MeshHandof
                 path,
                 transform,
                 node,
+                base_color,
             })
         })
         .collect()
@@ -6483,6 +6485,7 @@ mod tests {
             name: "Tower".to_owned(),
             path: root.join("tower.glb").to_string_lossy().into_owned(),
             node: None,
+            base_color: None,
             transform: [
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
@@ -6529,6 +6532,7 @@ mod tests {
             name: "Cabin".to_owned(),
             path: root.join("cabin.glb").to_string_lossy().into_owned(),
             node: None,
+            base_color: None,
             transform: [
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
@@ -7422,7 +7426,7 @@ mod tests {
     }
 
     #[test]
-    fn built_in_shapes_are_handed_over_at_their_own_size() {
+    fn built_in_shapes_are_handed_over_with_their_size_and_colour() {
         use studio_core::{MeshObject, ObjectKind, Primitive};
 
         let mut project = studio_core::Project::starter(
@@ -7448,7 +7452,13 @@ mod tests {
             project.scene.objects.push(studio_core::SceneObject {
                 id: studio_core::ids::new_id(),
                 name: "Shape".to_owned(),
-                kind: ObjectKind::Mesh(MeshObject::primitive(primitive)),
+                kind: ObjectKind::Mesh(MeshObject {
+                    material: studio_core::Material {
+                        base_color: [0.8, 0.1, 0.05],
+                        ..Default::default()
+                    },
+                    ..MeshObject::primitive(primitive)
+                }),
                 parent: None,
                 visible: true,
                 locked: false,
@@ -7460,7 +7470,12 @@ mod tests {
         }
 
         // 1200 m across 12 viewport units: one unit is 100 m.
-        let handed: Vec<_> = scene_meshes(&project)
+        let meshes = scene_meshes(&project);
+        assert_eq!(
+            serde_json::to_value(&meshes[0]).unwrap()["baseColor"],
+            serde_json::json!([0.8_f32, 0.1_f32, 0.05_f32])
+        );
+        let handed: Vec<_> = meshes
             .into_iter()
             .map(|mesh| (mesh.path, mesh.transform[0], mesh.transform[3]))
             .collect();

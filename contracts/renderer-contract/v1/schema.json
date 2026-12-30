@@ -153,7 +153,13 @@
           "minItems": 16,
           "maxItems": 16
         },
-        "node": { "type": ["string", "null"] }
+        "node": { "type": ["string", "null"] },
+        "baseColor": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 3,
+          "maxItems": 3
+        }
       }
     },
     "CartographyLayerRequest": {
